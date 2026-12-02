@@ -274,3 +274,42 @@ async fn campaign_recovery_uses_settled_evidence_only_once_across_restarts() {
             .is_pending()
     );
 }
+
+#[tokio::test]
+async fn pending_decision_reaches_the_assessor_after_newer_work_lands() {
+    let home = tempfile::tempdir().unwrap();
+    let service = scoped_service(home.path());
+    let mut items: Vec<_> = ["sample", "other"]
+        .into_iter()
+        .map(|project| {
+            ledger_item(
+                &format!("decision-{project}"),
+                project,
+                WorkItemState::NeedsDecision,
+                1,
+                None,
+                Some(2),
+            )
+        })
+        .collect();
+    items.extend((0..31).map(|n| {
+        ledger_item(&format!("done-{n}"), "sample", WorkItemState::Landed, 3 + n, None, None)
+    }));
+    write_ledger(&service.work_items_path, items);
+    for project in ["", "sample"] {
+        let mut question = request("investigate");
+        question.project = project.into();
+        service.submit_instruction(question).await.unwrap();
+        let agent = FakeAgentGateway::always(assessment("report", "", "Examined decisions"));
+        service.executive_pass(agent.as_ref()).await.unwrap();
+        let calls = agent.invocations();
+        let (_, facts) = calls[0].prompt.rsplit_once("Current daemon evidence: ").unwrap();
+        let facts: serde_json::Value = serde_json::from_str(facts).unwrap();
+        assert_eq!(facts["recent_work_items"].as_array().unwrap().len(), 30);
+        let decisions = facts["work_items_needing_decisions"].as_array().unwrap();
+        assert_eq!(decisions.len(), if project.is_empty() { 2 } else { 1 });
+        assert!(decisions.iter().any(|item| item["project"] == "sample"
+            && item["id"] == "decision-sample"
+            && item["reason"] == "reason for decision-sample"));
+    }
+}
