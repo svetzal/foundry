@@ -38,6 +38,8 @@ use foundry_engine::engine::Engine;
 
 mod campaign_ops;
 pub(crate) mod eventing_ops;
+mod executive;
+mod executive_actions;
 mod initiative_completion;
 mod initiative_ops;
 mod pacing_ops;
@@ -79,7 +81,9 @@ pub struct StoreConfig {
     pub scheduler_reload: Arc<Notify>,
 }
 
+#[derive(Clone)]
 pub struct FoundryService {
+    executive: executive::Executive,
     campaigns_path: PathBuf,
     work_items_path: PathBuf,
     events_dir: PathBuf,
@@ -153,6 +157,9 @@ impl FoundryService {
     /// says otherwise.
     pub fn new(ctx: RuntimeContext, stores: StoreConfig) -> Self {
         Self {
+            executive: executive::Executive::new(
+                stores.work_items_path.with_file_name("executive.json"),
+            ),
             campaigns_path: stores.campaigns_path,
             work_items_path: stores.work_items_path,
             events_dir: stores.events_dir,
@@ -346,6 +353,35 @@ pub(crate) fn spawn_workflow(event: Event, ctx: &RuntimeContext) {
 
 #[tonic::async_trait]
 impl Foundry for FoundryService {
+    async fn submit_executive_instruction(
+        &self,
+        request: Request<crate::proto::SubmitExecutiveInstructionRequest>,
+    ) -> Result<Response<crate::proto::SubmitExecutiveInstructionResponse>, Status> {
+        let investigation = self.submit_instruction(request.into_inner()).await?;
+        Ok(Response::new(crate::proto::SubmitExecutiveInstructionResponse {
+            investigation: Some(investigation),
+        }))
+    }
+
+    async fn reply_executive_investigation(
+        &self,
+        request: Request<crate::proto::ReplyExecutiveInvestigationRequest>,
+    ) -> Result<Response<crate::proto::SubmitExecutiveInstructionResponse>, Status> {
+        let investigation = self.reply_to_investigation(request.into_inner()).await?;
+        Ok(Response::new(crate::proto::SubmitExecutiveInstructionResponse {
+            investigation: Some(investigation),
+        }))
+    }
+
+    async fn list_executive_investigations(
+        &self,
+        _: Request<crate::proto::ListExecutiveInvestigationsRequest>,
+    ) -> Result<Response<crate::proto::ListExecutiveInvestigationsResponse>, Status> {
+        Ok(Response::new(crate::proto::ListExecutiveInvestigationsResponse {
+            investigations: self.executive.list().await?,
+        }))
+    }
+
     async fn emit(&self, request: Request<EmitRequest>) -> Result<Response<EmitResponse>, Status> {
         eventing_ops::emit_rpc(&self.ctx, &self.work_items_path, request)
     }
@@ -2324,7 +2360,9 @@ mod tests {
     /// Everything else is a throwaway: these tests exercise only the two read
     /// RPCs, and they must observe the ledger through the service rather than
     /// through `WorkItemStore` directly.
-    fn test_service_with_work_items_path(work_items_path: std::path::PathBuf) -> FoundryService {
+    pub(super) fn test_service_with_work_items_path(
+        work_items_path: std::path::PathBuf,
+    ) -> FoundryService {
         let (event_tx, _rx) = broadcast::channel(64);
         let engine = Arc::new(Engine::new().with_event_broadcaster(event_tx.clone()));
         let trace_store = Arc::new(TraceStore::new(Duration::from_secs(60)));
@@ -2369,7 +2407,7 @@ mod tests {
 
     /// One ledger record with every field set explicitly, so a test can choose
     /// timestamps that disagree with insertion order.
-    fn ledger_item(
+    pub(super) fn ledger_item(
         id: &str,
         project: &str,
         state: foundry_sdk::work_item::WorkItemState,
@@ -2409,7 +2447,10 @@ mod tests {
     }
 
     /// Write a ledger file directly, so the service is the only reader.
-    fn write_ledger(path: &std::path::Path, items: Vec<foundry_sdk::work_item::WorkItem>) {
+    pub(super) fn write_ledger(
+        path: &std::path::Path,
+        items: Vec<foundry_sdk::work_item::WorkItem>,
+    ) {
         let store = foundry_sdk::work_item::WorkItemStore {
             version: foundry_sdk::work_item::WORK_ITEM_STORE_VERSION,
             items,

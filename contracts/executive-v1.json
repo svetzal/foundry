@@ -1,0 +1,38 @@
+{
+  "contract": "foundry.executive",
+  "version": 1,
+  "submit": {
+    "request_id": "ea510000-0000-4000-8000-000000000001",
+    "instruction": "Inspect the current maintenance outcome.",
+    "project": "sample",
+    "authority": ""
+  },
+  "receipt": {
+    "instruction": "Inspect the current maintenance outcome.",
+    "project": "sample",
+    "authority": "investigate",
+    "origin": "operator"
+  },
+  "conflicting_instruction": "Queue something different with the same receipt key.",
+  "invalid_authority": "unrestricted",
+  "attention": {
+    "id": "ea510000-0000-4000-8000-000000000002",
+    "origin": "observation",
+    "project": "sample",
+    "authority": "investigate",
+    "instruction": "Investigate the interrupted maintenance run.",
+    "state": "needs_attention",
+    "updates": [
+      {
+        "at": "2026-11-21T08:31:02Z",
+        "detail": "Can you verify that the provider login was restored?"
+      }
+    ]
+  },
+  "reply": {
+    "investigation_id": "ea510000-0000-4000-8000-000000000002",
+    "request_id": "ea510000-0000-4000-8000-000000000003",
+    "attention_at": "2026-11-21T08:31:02Z",
+    "evidence": "The same-account probe passed. Please verify the maintenance outcome."
+  }
+}

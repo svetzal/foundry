@@ -104,7 +104,41 @@ impl CliAgentAdapter for CodexAdapter {
 
         let mut args = build_codex_argv(model, effort, request.access, &last_message_path);
         args.splice(1..1, ["-c".into(), "tool_output_token_limit=2000".into()]);
-        if request.env.iter().any(|(k, _)| k == "FOUNDRY_WRITABLE_ROOT") {
+        if request.env.iter().any(|(k, v)| k == "FOUNDRY_AGENT_STAGE" && v == "executive") {
+            anyhow::ensure!(
+                request.access == AgentAccess::ReadOnly,
+                "executive judgement requires read-only access"
+            );
+            let mut isolation = vec![
+                "--ignore-user-config",
+                "--ignore-rules",
+                "--ephemeral",
+                "-c",
+                "approval_policy=never",
+                "-c",
+                "web_search=disabled",
+                "-c",
+                "mcp_servers={}",
+            ];
+            for feature in [
+                "shell_tool",
+                "unified_exec",
+                "apps",
+                "plugins",
+                "hooks",
+                "multi_agent",
+                "multi_agent_v2",
+                "browser_use",
+                "computer_use",
+                "code_mode",
+                "code_mode_host",
+                "tool_suggest",
+                "request_permissions_tool",
+            ] {
+                isolation.extend(["--disable", feature]);
+            }
+            args.splice(1..1, isolation.into_iter().map(String::from));
+        } else if request.env.iter().any(|(k, _)| k == "FOUNDRY_WRITABLE_ROOT") {
             args.retain(|a| a != "--dangerously-bypass-approvals-and-sandbox");
             args.splice(
                 1..1,

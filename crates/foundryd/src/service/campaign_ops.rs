@@ -276,7 +276,7 @@ fn validate_context_path(
 
 /// Validate a definition against the registry and return its project's
 /// registered checkout path.
-fn validate_campaign_definition(
+pub(super) fn validate_campaign_definition(
     campaign: &foundry_sdk::campaign::Campaign,
     registry: &Arc<RwLock<Registry>>,
 ) -> Result<PathBuf, Status> {
@@ -1019,6 +1019,16 @@ pub(super) fn advance(
     ctx: &super::RuntimeContext,
     request: Request<AdvanceCampaignRequest>,
 ) -> Result<Response<AdvanceCampaignResponse>, Status> {
+    advance_traced(campaigns_path, work_items_path, ctx, request, None)
+}
+
+pub(super) fn advance_traced(
+    campaigns_path: &Path,
+    work_items_path: &Path,
+    ctx: &super::RuntimeContext,
+    request: Request<AdvanceCampaignRequest>,
+    initial_trace: Option<&str>,
+) -> Result<Response<AdvanceCampaignResponse>, Status> {
     let req = request.into_inner();
     let name = req.name;
     // Opaque: an empty field is simply "no operator context". It is never
@@ -1118,11 +1128,12 @@ pub(super) fn advance(
     });
     let event = Event::new(EventType::CampaignAdvanceRequested, project, Throttle::Full, payload)
         .with_source(source)
-        .with_trace_id(Some(foundry_sdk::event::mint_trace_id()))
+        .with_trace_id(Some(
+            initial_trace.map_or_else(foundry_sdk::event::mint_trace_id, str::to_owned),
+        ))
         .with_span_ids(Some(foundry_sdk::event::mint_span_id()), None);
-    let event_id = event.id.clone();
 
-    super::spawn_workflow(event, ctx);
+    let event_id = super::executive_actions::start_advance(event, ctx, initial_trace)?;
     // Released only now, after the tracker records the workflow.
     drop(guard);
 

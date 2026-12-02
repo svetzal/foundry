@@ -66,6 +66,13 @@ The CLI emits events into the daemon. The engine routes each event to task
 blocks that declared interest. Blocks execute and may emit new events, forming
 chains. Every event and block execution is recorded in traces.
 
+## Executive investigations
+
+Open Executive in ops-visualizer to submit an instruction and follow its
+evidence. Choose investigation access for diagnosis, or select a registered
+project and the type of work the executive may start. See the
+[workflow reference](references/workflows.md#executive-investigations).
+
 ## Common Workflows
 
 ### 1. Iterate on a Project

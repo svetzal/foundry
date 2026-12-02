@@ -745,7 +745,7 @@ pub(super) async fn canonical_repository(path: &str) -> Result<std::path::PathBu
         .map_err(|error| Status::invalid_argument(format!("Tracker repository root: {error}")))
 }
 
-fn steering_work_in_flight(
+pub(super) fn steering_work_in_flight(
     name: &str,
     ledger: &foundry_sdk::work_item::WorkItemStore,
     tracked: &[crate::workflow_tracker::ActiveWorkflow],
@@ -789,6 +789,16 @@ pub(super) fn advance(
     work_items: &Path,
     ctx: &super::RuntimeContext,
     request: proto::AdvanceInitiativeRequest,
+) -> Result<proto::AdvanceInitiativeResponse, Status> {
+    advance_traced(path, work_items, ctx, request, None)
+}
+
+pub(super) fn advance_traced(
+    path: &Path,
+    work_items: &Path,
+    ctx: &super::RuntimeContext,
+    request: proto::AdvanceInitiativeRequest,
+    initial_trace: Option<&str>,
 ) -> Result<proto::AdvanceInitiativeResponse, Status> {
     use foundry_sdk::event::{Event, EventType};
     use foundry_sdk::initiative::InitiativeStatus;
@@ -849,19 +859,21 @@ pub(super) fn advance(
         .map_err(|error| Status::internal(error.to_string()))?,
     )
     .with_source(Some(foundry_sdk::work_source::WorkSource::initiative(&request.name, 0)))
-    .with_trace_id(Some(foundry_sdk::event::mint_trace_id()))
+    .with_trace_id(Some(
+        initial_trace.map_or_else(foundry_sdk::event::mint_trace_id, str::to_owned),
+    ))
     .with_span_ids(Some(foundry_sdk::event::mint_span_id()), None);
-    let event_id = event.id.clone();
+
     if let Some(member) = request.member {
         announce_owner_control(
             ctx,
             &request.name,
-            &event_id,
+            &event.id,
             request.operator_origin,
             foundry_sdk::payload::InitiativeOwnerControlAction::MemberOverride { member },
         )?;
     }
-    super::spawn_workflow(event, ctx);
+    let event_id = super::executive_actions::start_advance(event, ctx, initial_trace)?;
     Ok(proto::AdvanceInitiativeResponse {
         initiative: Some(to_proto(&guard.store, &view)),
         event_id,

@@ -61,6 +61,9 @@ pub struct OpsObservedPayload {
     /// `true` when at least one event in the window is classified as an anomaly.
     #[serde(default)]
     pub anomaly_present: bool,
+    /// Exact source facts which opened the anomaly gate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anomaly_ids: Vec<String>,
     /// The watermark that would be written if the chain completes. `None` when
     /// there are no new events.
     #[serde(default, skip_serializing_if = "Option::is_none")]

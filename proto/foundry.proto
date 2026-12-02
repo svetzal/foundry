@@ -1380,7 +1380,46 @@ message ListWorkItemEventsResponse {
 }
 
 // The Foundry service.
+message SubmitExecutiveInstructionRequest {
+    string request_id = 1;
+    string instruction = 2;
+    string project = 3;
+    // "investigate", "task", "campaign" or "initiative". An empty value means investigate.
+    string authority = 4;
+}
+
+message ReplyExecutiveInvestigationRequest {
+    string investigation_id = 1;
+    string request_id = 2;
+    string evidence = 3;
+    string attention_at = 4;
+}
+
+message ExecutiveUpdate {
+    string at = 1;
+    string detail = 2;
+}
+
+message ExecutiveInvestigation {
+    string id = 1;
+    string instruction = 2;
+    string project = 3;
+    string authority = 4;
+    string origin = 5;
+    string state = 6;
+    repeated ExecutiveUpdate updates = 7;
+    string work_item_id = 8;
+    string target_id = 9;
+}
+
+message SubmitExecutiveInstructionResponse { ExecutiveInvestigation investigation = 1; }
+message ListExecutiveInvestigationsRequest {}
+message ListExecutiveInvestigationsResponse { repeated ExecutiveInvestigation investigations = 1; }
+
 service Foundry {
+    rpc SubmitExecutiveInstruction(SubmitExecutiveInstructionRequest) returns (SubmitExecutiveInstructionResponse);
+    rpc ReplyExecutiveInvestigation(ReplyExecutiveInvestigationRequest) returns (SubmitExecutiveInstructionResponse);
+    rpc ListExecutiveInvestigations(ListExecutiveInvestigationsRequest) returns (ListExecutiveInvestigationsResponse);
     // Emit an event into the system. May trigger a workflow.
     rpc Emit(EmitRequest) returns (EmitResponse);
 
