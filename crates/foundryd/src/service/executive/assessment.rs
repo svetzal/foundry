@@ -1,5 +1,6 @@
 //! A judgement has no tool authority. The daemon owns each diagnostic and admission.
 use super::{FoundryService, Record};
+use foundry_sdk::work_item::WorkItemState;
 use foundry_sdk::{
     campaign::CampaignStore,
     gateway::{
@@ -73,8 +74,17 @@ impl FoundryService {
             let store = WorkItemStore::load(&ledger_path).map_err(|e| Status::internal(e.to_string()))?;
             let sources = CampaignStore::load(&campaign_path).map_err(|e| Status::internal(e.to_string()))?;
             let mut work_by_state = std::collections::BTreeMap::new();
+            let mut pending_decisions = Vec::new();
             for item in store.items.iter().filter(|i| scope.is_empty() || i.project == scope) {
                 *work_by_state.entry(item.state.tag()).or_insert(0u64) += 1;
+                if item.state == WorkItemState::NeedsDecision {
+                    pending_decisions.push(json!({
+                        "id":item.id, "project":item.project,
+                        "objective":clip(&item.objective,400), "reason":item.reason,
+                        "verdict":item.disposition.as_ref().and_then(|d| d.verdict.as_deref()),
+                        "preservation_ref":item.disposition.as_ref().and_then(|d| d.preservation_ref.as_deref())
+                    }));
+                }
             }
             let mut campaigns_by_state = std::collections::BTreeMap::new();
             for campaign in sources.campaigns.iter().filter(|c| scope.is_empty() || c.project == scope) {
@@ -90,7 +100,7 @@ impl FoundryService {
                 .take(20).map(|c|json!({"name":c.name,"mission":clip(&c.mission,400),"status":c.status})).collect();
             let initiatives: Vec<_> = sources.initiatives.iter().rev().filter(|i| scope.is_empty() || i.projects.contains(&scope))
                 .take(20).map(|i|json!({"name":i.name,"outcome":clip(&i.outcome,400),"status":i.status})).collect();
-            Ok(json!({"registered_projects":projects,"work_counts_by_state":work_by_state,"campaign_counts_by_state":campaigns_by_state,"initiative_counts_by_state":initiatives_by_state,"recent_work_items":items,"recent_campaigns":campaigns,"recent_initiatives":initiatives}))
+            Ok(json!({"registered_projects":projects,"work_counts_by_state":work_by_state,"campaign_counts_by_state":campaigns_by_state,"initiative_counts_by_state":initiatives_by_state,"work_items_needing_decisions":pending_decisions,"recent_work_items":items,"recent_campaigns":campaigns,"recent_initiatives":initiatives}))
         }).await.map_err(|e|Status::internal(e.to_string()))?
     }
 
