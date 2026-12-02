@@ -1,5 +1,17 @@
 # Foundry Workflow Reference
 
+## Executive investigations
+
+The Executive page queues an operator instruction with a stable request ID.
+Retries return its original receipt. An anomaly observed by the ops digest can
+also open an investigation with read-only authority.
+
+The executive assesses Foundry records, can run a provider diagnostic, and
+follows linked work through its outcome. An operator can authorize one task,
+a campaign with two cycles, or an initiative with a shared two-cycle budget.
+Use the link in the investigation to manage the resulting work. Reply to an
+executive question on its original investigation.
+
 ## Iterate Workflow
 
 Triggered by `foundry iterate <project>` or routed from a maintenance run when

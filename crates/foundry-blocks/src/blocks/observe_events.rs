@@ -280,6 +280,18 @@ fn observe(
 
     let new_watermark = events.iter().map(|e| e.occurred_at.clone()).max();
 
+    let anomaly_ids = events
+        .iter()
+        .filter(|e| is_anomaly(e))
+        .map(|e| e.id.clone())
+        .chain(
+            forced_event
+                .iter()
+                .chain(disk_event.iter())
+                .chain(attention.iter())
+                .map(|e| e.id.clone()),
+        )
+        .collect();
     let mut digests: Vec<OpsEventDigest> = events
         .into_iter()
         .map(|e| {
@@ -311,6 +323,7 @@ fn observe(
         new_event_count,
         anomaly_present,
         new_watermark,
+        anomaly_ids,
         events: digests,
     };
 

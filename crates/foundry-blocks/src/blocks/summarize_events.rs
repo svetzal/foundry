@@ -342,6 +342,7 @@ mod tests {
         let count = events.len() as u64;
         let anomaly = events.iter().any(|e| e.urgency.as_deref() == Some("P0"));
         OpsObservedPayload {
+            anomaly_ids: vec![],
             proceed,
             new_event_count: count,
             anomaly_present: anomaly,

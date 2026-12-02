@@ -1,0 +1,10 @@
+{
+  "contract": "foundry.operational-recovery",
+  "version": 1,
+  "cases": [
+    {"method": "RecoverCampaign", "request": {"name": "first", "recovery_id": "old_recovery", "evidence": ["Toolchain installed"]}, "error": {"status": "failed_precondition", "detail": "recovery identity is stale or already resolved"}},
+    {"method": "RecoverCampaign", "request": {"name": "first", "recovery_id": "recovery_environment", "evidence": []}, "error": {"status": "invalid_argument", "detail": "recovery requires non-empty evidence"}},
+    {"method": "RecoverCampaign", "request": {"name": "first", "recovery_id": "recovery_environment", "evidence": ["Toolchain installed and version checked"]}, "result": {"kind": "environment_unavailable", "waiting_reason": "campaign is paused; its owner controls are unchanged", "dispatched": false}},
+    {"method": "RecoverInitiative", "request": {"name": "shared", "recovery_id": "recovery_evidence", "evidence": ["Integration fixture corrected; request fresh verification"]}, "result": {"kind": "missing_evidence", "waiting_reason": "", "dispatched": true}}
+  ]
+}

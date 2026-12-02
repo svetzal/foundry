@@ -1,89 +1,15 @@
 //! Real typed client coverage for initiatives sharing the campaign store.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use foundry_blocks::trace_writer::TraceWriter;
-use foundry_engine::engine::Engine;
 use foundry_sdk::campaign::{Campaign, CampaignStore};
-use foundry_sdk::registry::Registry;
-use foundry_sdk::sentinel::SentinelStore;
-use foundryd::proto::{self, foundry_client::FoundryClient, foundry_server::FoundryServer};
-use foundryd::service::{FoundryService, RuntimeContext, StoreConfig};
-use foundryd::trace_store::TraceStore;
-use foundryd::workflow_tracker::WorkflowTracker;
+use foundryd::proto::{self, foundry_client::FoundryClient};
 use serde_json::json;
-use tokio::sync::{Notify, broadcast};
-use tokio_stream::wrappers::TcpListenerStream;
 
-async fn client(
-    home: &std::path::Path,
-) -> (FoundryClient<tonic::transport::Channel>, tokio::task::JoinHandle<()>) {
-    let (event_tx, _receiver) = broadcast::channel(64);
-    let writer = Arc::new(TraceWriter::new(home.join("traces").to_str().unwrap()));
-    let registry = Arc::new(RwLock::new(sample_registry(home)));
-    let event_writer =
-        Arc::new(foundry_engine::event_writer::EventWriter::new(home.join("events")));
-    let admission = foundryd::work_admission::DurableWorkAdmission::new(
-        home.join("work-items.json"),
-        registry.clone(),
-        foundry_sdk::pacing::PacingPaths {
-            limits: home.join("pacing.json"),
-            state: home.join("pacing-state.json"),
-        },
-        event_tx.clone(),
-        event_writer.clone(),
-        writer.clone(),
-    )
-    .with_campaigns_path(home.join("campaigns.json"));
-    let ctx = RuntimeContext {
-        engine: Arc::new(
-            Engine::new()
-                .with_event_writer(event_writer)
-                .with_event_broadcaster(event_tx.clone())
-                .with_work_admission(Arc::new(admission)),
-        ),
-        trace_store: Arc::new(TraceStore::with_trace_writer(
-            Duration::from_secs(60),
-            writer.clone(),
-        )),
-        workflow_tracker: Arc::new(WorkflowTracker::new()),
-        trace_writer: writer,
-        event_tx,
-        registry,
-    };
-    let service = FoundryService::new(
-        ctx,
-        StoreConfig {
-            campaigns_path: home.join("campaigns.json"),
-            work_items_path: home.join("work-items.json"),
-            events_dir: home.join("events"),
-            registry_path: home.join("registry.json"),
-            sentinels: Arc::new(RwLock::new(SentinelStore::default_seed())),
-            sentinels_path: home.join("sentinels.json"),
-            scheduler_reload: Arc::new(Notify::new()),
-        },
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        tonic::transport::Server::builder()
-            .add_service(FoundryServer::new(service))
-            .serve_with_incoming(TcpListenerStream::new(listener))
-            .await
-            .unwrap();
-    });
-    let client = FoundryClient::connect(format!("http://{addr}")).await.unwrap();
-    (client, server)
-}
-
-/// The daemon's registry: one project, `sample`, checked out at the Foundry home.
-fn sample_registry(home: &std::path::Path) -> Registry {
-    serde_json::from_value(json!({"version":2,"projects":[{
-        "name":"sample","path":home,"stack":"rust","agent":"codex","repo":"local/sample","branch":"main"}]}))
-    .unwrap()
-}
+#[path = "support/registered_service.rs"]
+mod registered_service;
+use registered_service::{client, sample_registry};
 
 fn seed(home: &std::path::Path) {
     let mut store = CampaignStore::default();
@@ -1692,6 +1618,34 @@ async fn status_notes_are_durable_observations_and_save_failure_is_atomic_throug
     server.abort();
 }
 
+fn recovery_contract() -> Vec<serde_json::Value> {
+    let contract: serde_json::Value =
+        serde_json::from_str(include_str!("../../../contracts/operational-recovery-v1.json"))
+            .unwrap();
+    contract["cases"].as_array().unwrap().clone()
+}
+
+fn recovery_request(case: &serde_json::Value, method: &str) -> proto::RecoverRequest {
+    assert_eq!(case["method"], method);
+    let request = &case["request"];
+    proto::RecoverRequest {
+        name: request["name"].as_str().unwrap().into(),
+        recovery_id: request["recovery_id"].as_str().unwrap().into(),
+        evidence: serde_json::from_value(request["evidence"].clone()).unwrap(),
+    }
+}
+
+fn verify_recovery_response(response: &proto::RecoverResponse, case: &serde_json::Value) {
+    assert_eq!(
+        json!({
+            "kind": response.recovery.as_ref().unwrap().kind,
+            "waiting_reason": response.waiting_reason,
+            "dispatched": !response.event_id.is_empty()
+        }),
+        case["result"]
+    );
+}
+
 #[tokio::test]
 async fn typed_campaign_recheck_preserves_owner_controls_and_refuses_stale_or_empty_evidence() {
     use foundry_sdk::recovery::RecoveryKind;
@@ -1717,37 +1671,25 @@ async fn typed_campaign_recheck_preserves_owner_controls_and_refuses_stale_or_em
     store.save(&path).unwrap();
     let (mut client, server) = client(home.path()).await;
     let before = std::fs::read(&path).unwrap();
-    for (id, evidence) in [
-        ("old_recovery", vec!["Toolchain installed".into()]),
-        ("recovery_environment", vec![]),
-    ] {
-        assert!(
-            client
-                .recover_campaign(proto::RecoverRequest {
-                    name: "first".into(),
-                    recovery_id: id.into(),
-                    evidence
-                })
-                .await
-                .is_err()
-        );
+    let cases = recovery_contract();
+    for (case, code) in cases.iter().zip([
+        tonic::Code::FailedPrecondition,
+        tonic::Code::InvalidArgument,
+    ]) {
+        let error = client
+            .recover_campaign(recovery_request(case, "RecoverCampaign"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), code);
+        assert!(error.message().contains(case["error"]["detail"].as_str().unwrap()), "{error}");
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
     let response = client
-        .recover_campaign(proto::RecoverRequest {
-            name: "first".into(),
-            recovery_id: "recovery_environment".into(),
-            evidence: vec!["Toolchain installed and version checked".into()],
-        })
+        .recover_campaign(recovery_request(&cases[2], "RecoverCampaign"))
         .await
         .unwrap()
         .into_inner();
-    assert!(
-        response.event_id.is_empty(),
-        "an owner pause must prevent reassessment dispatch"
-    );
-    assert!(response.waiting_reason.contains("paused"));
-    assert_eq!(response.recovery.unwrap().kind, "environment_unavailable");
+    verify_recovery_response(&response, &cases[2]);
     let mut restored = CampaignStore::load(&path).unwrap();
     let resolution = restored
         .find_mut("first")
@@ -1804,17 +1746,13 @@ async fn typed_initiative_recheck_retains_questions_holds_budgets_and_records_no
         .unwrap();
     store.save(&path).unwrap();
     let (mut client, server) = client(home.path()).await;
+    let cases = recovery_contract();
     let response = client
-        .recover_initiative(proto::RecoverRequest {
-            name: "shared".into(),
-            recovery_id: "recovery_evidence".into(),
-            evidence: vec!["Integration fixture corrected; request fresh verification".into()],
-        })
+        .recover_initiative(recovery_request(&cases[3], "RecoverInitiative"))
         .await
         .unwrap()
         .into_inner();
-    assert_ne!(response.event_id, "");
-    assert_eq!(response.recovery.unwrap().kind, "missing_evidence");
+    verify_recovery_response(&response, &cases[3]);
     let mut restored = CampaignStore::load(&path).unwrap();
     restored
         .find_initiative_mut("shared")

@@ -32,8 +32,15 @@ pub(super) struct Recheck {
 }
 
 pub(super) fn campaign(path: &Path, request: &proto::RecoverRequest) -> Result<Recheck, Status> {
-    let mut guard =
+    let guard =
         CampaignStore::lock_exclusive(path).map_err(|error| Status::internal(error.to_string()))?;
+    campaign_locked(guard, request)
+}
+
+pub(super) fn campaign_locked(
+    mut guard: foundry_sdk::campaign::CampaignStoreGuard,
+    request: &proto::RecoverRequest,
+) -> Result<Recheck, Status> {
     guard
         .store
         .recover_campaign(

@@ -69,6 +69,24 @@ impl Engine {
         }
     }
 
+    /// Admit a root to the normal scheduler and return its durable work-item receipt.
+    /// Call on the blocking pool because admission writes the ledger.
+    pub fn queue_work(&self, root: &Event) -> anyhow::Result<String> {
+        let admission = self
+            .admission
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("work admission is not configured"))?;
+        let Admission::Deferred { id, submitted } = admission.prepare(root, None)? else {
+            anyhow::bail!("the requested event is not schedulable work");
+        };
+        if let Some(submitted) = submitted {
+            self.emitter.persist_one(root);
+            self.emitter.persist_one(&submitted);
+            admission.wake_handle().notify_one();
+        }
+        Ok(id)
+    }
+
     /// Rejoin durable work after the host restores a waiting coordinator.
     pub async fn join_work(&self, id: &str) -> anyhow::Result<ProcessResult> {
         let admission = self

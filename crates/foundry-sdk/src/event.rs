@@ -542,6 +542,8 @@ pub enum EventType {
     OpsObserved,
     OpsSummaryCompleted,
     OpsDigestCompleted,
+    /// Durable executive investigation state changed.
+    ExecutiveInvestigationUpdated,
 
     // Post-maintenance failure triage formation (propose-only)
     /// Lifecycle end: post-maintenance failure triage completed.
@@ -728,6 +730,7 @@ impl EventType {
             | EventType::CommitDigestCompleted
             | EventType::OpsObserved
             | EventType::OpsSummaryCompleted
+            | EventType::ExecutiveInvestigationUpdated
             | EventType::OpsDigestCompleted
             | EventType::MaintenanceTriageCompleted
             | EventType::MaintenanceTriageDigestWritten

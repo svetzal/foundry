@@ -36,6 +36,7 @@
   - [Context-mixer2 formation audit](guide/campaign-formation-audit.md)
 - [Initiatives](guide/initiatives.md)
 - [Sentinels (Scheduled Triggers)](guide/sentinels.md)
+- [Executive](guide/executive.md)
 - [The Work Queue](guide/work-queue.md)
 - [Work Reconciler](guide/work-reconciler.md)
 - [Trusted-LAN Control Plane](guide/trusted-lan-control-plane.md)

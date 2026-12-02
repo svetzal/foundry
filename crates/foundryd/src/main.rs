@@ -224,7 +224,9 @@ async fn main() -> Result<()> {
     let (event_tx, _) = tokio::sync::broadcast::channel(256);
     spawn_event_audit_writer(&event_tx, Arc::clone(&event_writer));
 
+    let executive_agent = build_agent_gateway(&event_tx);
     let engine = register_blocks(
+        &executive_agent,
         &registry,
         event_writer,
         &event_tx,
@@ -296,6 +298,8 @@ async fn main() -> Result<()> {
     )
     .with_pacing(pacing, pacing_wake)
     .with_shell(Arc::new(foundry_blocks::gateway::ProcessShellGateway));
+
+    service.start_executive(executive_agent);
 
     tracing::info!("foundryd listening on {addr}");
 
@@ -855,6 +859,7 @@ fn build_agent_gateway(
 }
 
 fn register_blocks(
+    agent: &Arc<dyn foundry_blocks::gateway::AgentGateway>,
     registry: &Arc<RwLock<foundry_sdk::registry::Registry>>,
     event_writer: Arc<foundry_engine::event_writer::EventWriter>,
     event_tx: &tokio::sync::broadcast::Sender<foundry_sdk::event::Event>,
@@ -872,7 +877,6 @@ fn register_blocks(
             event_writer,
             trace_writer.clone(),
         )));
-    let agent = build_agent_gateway(event_tx);
     let shell: Arc<dyn foundry_blocks::gateway::ShellGateway> =
         Arc::new(foundry_blocks::gateway::ProcessShellGateway);
 
@@ -881,13 +885,13 @@ fn register_blocks(
     // registration order for a given trigger.
 
     register_core_blocks(&mut engine, registry);
-    register_release_blocks(&mut engine, &agent, registry);
+    register_release_blocks(&mut engine, agent, registry);
     register_gate_blocks(&mut engine, &shell, registry);
-    register_maintain_blocks(&mut engine, &agent, &shell, registry);
-    register_iterate_blocks(&mut engine, &agent, registry);
-    register_campaign_blocks(&mut engine, &agent, &shell, registry);
-    register_pipeline_blocks(&mut engine, &agent, registry, trace_writer, paths.audits_dir);
-    register_digest_blocks(&mut engine, &agent, &shell, registry, paths.digest);
+    register_maintain_blocks(&mut engine, agent, &shell, registry);
+    register_iterate_blocks(&mut engine, agent, registry);
+    register_campaign_blocks(&mut engine, agent, &shell, registry);
+    register_pipeline_blocks(&mut engine, agent, registry, trace_writer, paths.audits_dir);
+    register_digest_blocks(&mut engine, agent, &shell, registry, paths.digest);
 
     engine
 }
