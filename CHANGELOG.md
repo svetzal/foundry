@@ -7,6 +7,13 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.64.1] - 2026-12-03
+
+### Fixed
+
+- An executive work request can no longer finish on advice alone. The executive
+  reassesses the next action and shows when it could not start the work.
+
 ## [0.64.0] - 2026-12-03
 
 ### Added

@@ -30,6 +30,11 @@ When the executive asks a question, enter evidence in the reply field.
 The reply wakes the same investigation with its original permission. If a
 linked campaign or initiative needs a decision, use its own controls.
 
+When you request a task, campaign, or initiative, the executive checks whether
+it can start the work or follow an existing item. If it returns advice alone,
+Foundry asks it to choose an action. A second advice-only response leaves the
+request open for attention and states that no work started.
+
 A retried submission with the same request ID returns the original
 investigation. A new submission with a new ID is a separate instruction.
 
