@@ -7,6 +7,14 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.64.0] - 2026-12-03
+
+### Added
+
+- The executive investigates operational findings, answers operator questions
+  and tracks delegated work. It carries findings across repeat sightings and
+  considers outstanding decisions regardless of work item age.
+
 ## [0.63.0] - 2026-11-21
 
 ### Changed
