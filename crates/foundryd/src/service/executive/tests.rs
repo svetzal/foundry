@@ -208,6 +208,41 @@ async fn exercise_recheck_policy(
 }
 
 #[tokio::test]
+async fn recovery_request_survives_a_report_only_assessment_and_gets_a_linked_task() {
+    let home = tempfile::tempdir().unwrap();
+    let service = campaign_service(home.path());
+    let mut instruction = request("task");
+    instruction.instruction = "Recover the preserved work if possible.".into();
+    service.submit_instruction(instruction).await.unwrap();
+    let agent = FakeAgentGateway::sequence(vec![
+        assessment("report", "", "Restore the baseline before closing."),
+        assessment("dispatch", "", "Delegate the bounded repair."),
+    ]);
+    service.executive_pass(agent.as_ref()).await.unwrap();
+    let view = service.executive.list().await.unwrap().remove(0);
+    assert_eq!(view.state, "waiting");
+    assert_ne!(view.work_item_id, "");
+    assert_eq!(view.target_id, view.work_item_id);
+}
+
+#[tokio::test]
+async fn repeated_advice_cannot_complete_a_task_request() {
+    let home = tempfile::tempdir().unwrap();
+    let service = scoped_service(home.path());
+    service.submit_instruction(request("task")).await.unwrap();
+    service
+        .executive_pass(
+            FakeAgentGateway::always(assessment("report", "", "Inspect the failure.")).as_ref(),
+        )
+        .await
+        .unwrap();
+    let view = service.executive.list().await.unwrap().remove(0);
+    assert_eq!(view.state, "needs_attention");
+    assert_eq!(view.target_id, "");
+    assert!(view.updates.last().unwrap().detail.contains("No work was started"));
+}
+
+#[tokio::test]
 async fn campaign_recovery_uses_settled_evidence_only_once_across_restarts() {
     use foundry_sdk::{
         campaign::{CampaignCycle, CampaignStatus, CampaignStore},
