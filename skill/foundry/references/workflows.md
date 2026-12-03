@@ -12,6 +12,15 @@ a campaign with two cycles, or an initiative with a shared two-cycle budget.
 Use the link in the investigation to manage the resulting work. Reply to an
 executive question on its original investigation.
 
+Reconciliation findings keep one investigation per project, category, and
+affected item or ref. Repeated evidence updates its sighting count. Only a
+complete scan can resolve it. A later recurrence links to the previous case.
+
+The campaign settlement recheck pattern defaults to a recommendation. The
+daemon can submit matching cycle evidence only for projects listed in
+`campaign_settlement_recheck_projects` in its `executive-policy.json`.
+The original delegation, owner controls, and cycle budget still apply.
+
 ## Iterate Workflow
 
 Triggered by `foundry iterate <project>` or routed from a maintenance run when

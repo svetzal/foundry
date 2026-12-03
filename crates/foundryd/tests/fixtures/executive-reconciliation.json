@@ -1,0 +1,105 @@
+{
+  "findings": {
+    "wi_9a6a820b0e091adbaf58b790": {
+      "category": "unresolved",
+      "detail": "registered trunk refs/heads/main: patch equivalence: preserved commits have unmatched patches; content containment: trunk lacks preserved changes (merged tree 71df756139cbab7e7f7f43f3ac2c4d463479cc3c differs from trunk tree d5a12a4cb19ee4a9e0141ec7e0a4523a113d3c72); origin trunk refs/remotes/origin/main: patch equivalence: preserved commits have unmatched patches; content containment: trunk lacks preserved changes (merged tree 71df756139cbab7e7f7f43f3ac2c4d463479cc3c differs from trunk tree d5a12a4cb19ee4a9e0141ec7e0a4523a113d3c72)",
+      "identity": "wi_9a6a820b0e091adbaf58b790",
+      "project": "sample-rs"
+    },
+    "wi_2142fd35592fbf2c7bfb5945": {
+      "category": "unresolved",
+      "detail": "registered trunk refs/heads/main: patch equivalence: preserved commits have unmatched patches; content containment: trunk lacks preserved changes (merged tree 27ff19a30e32c6502e03d8844dcd3dbd52c43d92 differs from trunk tree 7b47c6c29e9f063850ff6833f5f05e1b4b15652a); origin trunk refs/remotes/origin/main: patch equivalence: preserved commits have unmatched patches; content containment: trunk lacks preserved changes (merged tree 27ff19a30e32c6502e03d8844dcd3dbd52c43d92 differs from trunk tree 7b47c6c29e9f063850ff6833f5f05e1b4b15652a)",
+      "identity": "wi_2142fd35592fbf2c7bfb5945",
+      "project": "slice2-consumer"
+    }
+  },
+  "reports": [
+    {
+      "at": "2026-12-02T02:30:03.132849Z",
+      "id": "evt_9ca488458c391a6334cbcfb7",
+      "items": [
+        "wi_9a6a820b0e091adbaf58b790"
+      ]
+    },
+    {
+      "at": "2026-12-02T05:30:00.680503Z",
+      "id": "evt_11ba5b9c191b254f573a4360",
+      "items": [
+        "wi_9a6a820b0e091adbaf58b790",
+        "wi_2142fd35592fbf2c7bfb5945"
+      ]
+    },
+    {
+      "at": "2026-12-02T08:30:00.673057Z",
+      "id": "evt_d5f0afc5af9cdf49f497ca6c",
+      "items": [
+        "wi_9a6a820b0e091adbaf58b790",
+        "wi_2142fd35592fbf2c7bfb5945"
+      ]
+    },
+    {
+      "at": "2026-12-02T11:30:00.682825Z",
+      "id": "evt_b5689f385ef631e2b13021b7",
+      "items": [
+        "wi_9a6a820b0e091adbaf58b790",
+        "wi_2142fd35592fbf2c7bfb5945"
+      ]
+    },
+    {
+      "at": "2026-12-02T14:30:00.694401Z",
+      "id": "evt_1790781e281376dca178cd33",
+      "items": [
+        "wi_9a6a820b0e091adbaf58b790",
+        "wi_2142fd35592fbf2c7bfb5945"
+      ]
+    },
+    {
+      "at": "2026-12-02T17:30:00.745941Z",
+      "id": "evt_dde26eb7fd2f668c4d8dbd35",
+      "items": [
+        "wi_9a6a820b0e091adbaf58b790",
+        "wi_2142fd35592fbf2c7bfb5945"
+      ]
+    },
+    {
+      "at": "2026-12-02T20:30:00.688080Z",
+      "id": "evt_fac8a0497fd728cef1a8443e",
+      "items": [
+        "wi_9a6a820b0e091adbaf58b790",
+        "wi_2142fd35592fbf2c7bfb5945"
+      ]
+    },
+    {
+      "at": "2026-12-02T23:30:00.780406Z",
+      "id": "evt_f7fce4bae6b9288581fc1ede",
+      "items": [
+        "wi_9a6a820b0e091adbaf58b790",
+        "wi_2142fd35592fbf2c7bfb5945"
+      ]
+    },
+    {
+      "at": "2026-12-03T02:30:00.718983Z",
+      "id": "evt_a554a309e977568f6e53835a",
+      "items": [
+        "wi_9a6a820b0e091adbaf58b790",
+        "wi_2142fd35592fbf2c7bfb5945"
+      ]
+    },
+    {
+      "at": "2026-12-03T05:30:00.760802Z",
+      "id": "evt_2e33e71ce3cc6237c02dca1c",
+      "items": [
+        "wi_9a6a820b0e091adbaf58b790",
+        "wi_2142fd35592fbf2c7bfb5945"
+      ]
+    },
+    {
+      "at": "2026-12-03T08:30:00.730848Z",
+      "id": "evt_e10fc25fc9580a5b2a2c250f",
+      "items": [
+        "wi_9a6a820b0e091adbaf58b790",
+        "wi_2142fd35592fbf2c7bfb5945"
+      ]
+    }
+  ]
+}

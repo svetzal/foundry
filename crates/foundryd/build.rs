@@ -9,6 +9,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "foundry.ExecutiveUpdate",
             "#[derive(serde::Serialize, serde::Deserialize)] #[serde(default)]",
         )
+        .type_attribute(
+            "foundry.ExecutiveFinding",
+            "#[derive(serde::Serialize, serde::Deserialize)] #[serde(default)]",
+        )
         .file_descriptor_set_path(format!("{out_dir}/foundry_descriptor.bin"))
         .compile_protos(&["../../proto/foundry.proto"], &["../../proto"])?;
     Ok(())

@@ -59,9 +59,14 @@ fn read_batch(dir: &Path, offsets: &mut Offsets, first_start: bool) -> Result<Ve
             }
             *offset += n as u64;
             // The daemon writes compact JSONL. Decode full events only for the observer.
-            if line.contains("\"event_type\":\"ops_observed\"") {
+            if line.contains("\"event_type\":\"ops_observed\"")
+                || line.contains("\"event_type\":\"work_reconcile_completed\"")
+            {
                 let event: Event = serde_json::from_str(&line).map_err(internal)?;
-                if event.event_type == EventType::OpsObserved {
+                if matches!(
+                    event.event_type,
+                    EventType::OpsObserved | EventType::WorkReconcileCompleted
+                ) {
                     observations.push(event);
                 }
             }

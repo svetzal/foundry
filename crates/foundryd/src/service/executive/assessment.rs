@@ -150,6 +150,13 @@ impl FoundryService {
                 ));
             }
             let assessment = Assessment::parse(&response.stdout)?;
+            if record.finding.is_some()
+                && !matches!(assessment.action.as_str(), "report" | "attention")
+            {
+                return Err(Status::unavailable(
+                    "Finding assessment requires a report or an operator question.",
+                ));
+            }
             let detail = clip(&assessment.detail, 3000);
             match assessment.action.as_str() {
                 "report" => {
@@ -161,7 +168,11 @@ impl FoundryService {
                     record.update(state, detail);
                 }
                 "attention" | "watch_maintenance" if record.view.target_id.is_empty() => {
-                    assessment.record_wait(record, &facts)?;
+                    if record.finding.is_some() {
+                        record.update("needs_attention", detail);
+                    } else {
+                        assessment.record_wait(record, &facts)?;
+                    }
                 }
                 "dispatch"
                     if record.view.target_id.is_empty()

@@ -14,9 +14,11 @@ pub(in crate::service) struct Executive {
     pub(super) wake: Arc<Notify>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Record {
     pub view: ExecutiveInvestigation,
+    #[serde(default)]
+    pub finding: Option<super::findings::Finding>,
     /// Map each accepted reply to its queued history entry for exact retry detection.
     #[serde(default)]
     pub replies: std::collections::BTreeMap<String, usize>,
@@ -24,6 +26,8 @@ pub(super) struct Record {
     #[serde(default)]
     pub dispatch_ready: bool,
     /// Native recovery identifiers and cycle outcomes already considered for this campaign.
+    #[serde(default)]
+    pub recommended_recheck: Option<(String, [u8; 32])>,
     #[serde(default)]
     pub recovery_checks: Vec<(String, [u8; 32])>,
     #[serde(default)]
@@ -41,6 +45,15 @@ pub(super) struct Record {
 }
 
 impl Record {
+    pub(super) fn queued(view: ExecutiveInvestigation) -> Self {
+        let mut record = Self {
+            view,
+            ..Self::default()
+        };
+        record.update("queued", "Queued for investigation.".into());
+        record
+    }
+
     pub fn update(&mut self, state: &str, detail: String) {
         if self.view.state == state && self.view.updates.last().is_some_and(|u| u.detail == detail)
         {
@@ -55,8 +68,10 @@ impl Record {
 }
 
 #[derive(Default, Serialize, Deserialize)]
-struct Journal {
-    investigations: Vec<Record>,
+pub(super) struct Journal {
+    #[serde(default)]
+    pub last_reconciliation: Option<(UtcDateTime, String)>,
+    pub investigations: Vec<Record>,
 }
 
 impl Executive {
@@ -79,8 +94,14 @@ impl Executive {
     }
 
     pub(in crate::service) async fn list(&self) -> Result<Vec<ExecutiveInvestigation>, Status> {
-        let mut views: Vec<_> =
-            self.read().await?.investigations.into_iter().rev().map(|r| r.view).collect();
+        let mut views: Vec<_> = self
+            .read()
+            .await?
+            .investigations
+            .into_iter()
+            .rev()
+            .map(Record::display_view)
+            .collect();
         // Keep work that needs a person visible above routine activity and history.
         views.sort_by_key(|v| match v.state.as_str() {
             "needs_attention" => 0,
@@ -99,9 +120,16 @@ impl Executive {
         &self,
         change: impl FnOnce(&mut Vec<Record>) -> Result<(T, bool), Status>,
     ) -> Result<T, Status> {
+        self.edit_journal(|journal| change(&mut journal.investigations)).await
+    }
+
+    pub(super) async fn edit_journal<T>(
+        &self,
+        change: impl FnOnce(&mut Journal) -> Result<(T, bool), Status>,
+    ) -> Result<T, Status> {
         let _guard = self.gate.lock().await;
         let mut journal = self.read().await?;
-        let (value, dirty) = change(&mut journal.investigations)?;
+        let (value, dirty) = change(&mut journal)?;
         if dirty {
             let temp = self.path.with_extension("json.tmp");
             let bytes =

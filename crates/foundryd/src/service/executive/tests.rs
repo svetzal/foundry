@@ -168,6 +168,45 @@ async fn a_missed_observation_is_recovered_once_from_the_event_journal() {
     assert_eq!(receipts[0].id, "obs-offline-fact");
 }
 
+fn campaign_service(home: &std::path::Path) -> FoundryService {
+    let mut service = scoped_service(home);
+    service.ctx = executive_actions::tests::context(home);
+    service.campaigns_path = home.join("campaigns.json");
+    service
+}
+
+async fn exercise_recheck_policy(
+    service: &FoundryService,
+    home: &std::path::Path,
+    target: &str,
+    agent: &FakeAgentGateway,
+) {
+    use foundry_sdk::campaign::CampaignStore;
+    assert!(
+        service.executive.list().await.unwrap()[0]
+            .updates
+            .last()
+            .unwrap()
+            .detail
+            .contains("recommendation-only")
+    );
+    let policy_path = home.join("executive-policy.json");
+    std::fs::write(&policy_path, r#"{"campaign_settlement_recheck_projects":["other"]}"#).unwrap();
+    service.executive_pass(agent).await.unwrap();
+    assert!(
+        CampaignStore::load(&service.campaigns_path)
+            .unwrap()
+            .find(target)
+            .unwrap()
+            .recovery
+            .as_ref()
+            .unwrap()
+            .is_pending()
+    );
+    std::fs::write(policy_path, r#"{"campaign_settlement_recheck_projects":["sample"]}"#).unwrap();
+    service.executive_pass(agent).await.unwrap();
+}
+
 #[tokio::test]
 async fn campaign_recovery_uses_settled_evidence_only_once_across_restarts() {
     use foundry_sdk::{
@@ -177,12 +216,7 @@ async fn campaign_recovery_uses_settled_evidence_only_once_across_restarts() {
         work_source::WorkSource,
     };
     let home = tempfile::tempdir().unwrap();
-    let open = || {
-        let mut service = scoped_service(home.path());
-        service.ctx = executive_actions::tests::context(home.path());
-        service.campaigns_path = home.path().join("campaigns.json");
-        service
-    };
+    let open = || campaign_service(home.path());
     let service = open();
     service.submit_instruction(request("campaign")).await.unwrap();
     service
@@ -236,6 +270,7 @@ async fn campaign_recovery_uses_settled_evidence_only_once_across_restarts() {
         r#"{"answers_request":true,"reason":"The ledger records a failed preflight with no preserved work."}"#,
     );
     service.executive_pass(agent.as_ref()).await.unwrap();
+    exercise_recheck_policy(&open(), home.path(), &target, agent.as_ref()).await;
     let mut campaigns = CampaignStore::load(&service.campaigns_path).unwrap();
     let r = campaigns.find(&target).unwrap().recovery.as_ref().unwrap();
     assert!(
@@ -312,4 +347,100 @@ async fn pending_decision_reaches_the_assessor_after_newer_work_lands() {
             && item["id"] == "decision-sample"
             && item["reason"] == "reason for decision-sample"));
     }
+}
+
+#[tokio::test]
+async fn recorded_reconciliations_assess_two_findings_and_count_nineteen_repeats() {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tests/fixtures/executive-reconciliation.json"))
+            .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let agent = FakeAgentGateway::always(assessment("report", "", "Evidence assessed."));
+    for snapshot in fixture["reports"].as_array().unwrap() {
+        let findings: Vec<_> = snapshot["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|id| &fixture["findings"][id.as_str().unwrap()])
+            .collect();
+        let mut event = reconciliation(&findings, true);
+        event.id = snapshot["id"].as_str().unwrap().into();
+        event.occurred_at = snapshot["at"].as_str().unwrap().parse().unwrap();
+        let service = scoped_service(home.path());
+        service.observe_executive_event(&event).await.unwrap();
+        service.observe_executive_event(&event).await.unwrap();
+        let digest = Event::new(
+            EventType::OpsObserved,
+            "system".into(),
+            Throttle::Full,
+            json!({
+                "proceed":true, "anomaly_present":true, "anomaly_ids":[event.id],
+                "events":[{"id":event.id,"domain":"infrastructure","event_type":"work_reconcile_anomaly",
+                    "occurred_at":snapshot["at"],"summary":"The same reconciliation in the ops digest."}]
+            }),
+        );
+        service.observe_executive_event(&digest).await.unwrap();
+        service.executive_pass(agent.as_ref()).await.unwrap();
+    }
+    let views = scoped_service(home.path()).executive.list().await.unwrap();
+    assert_eq!(views.len(), 2);
+    assert_eq!(agent.invocations().len(), 2);
+    let contract: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../../contracts/executive-v1.json")).unwrap();
+    let sample = views.iter().find(|view| view.project == "sample-rs").unwrap();
+    assert_eq!(json!(sample.finding), contract["replayed_finding"]);
+    assert_eq!(views.iter().map(|v| v.finding.as_ref().unwrap().sightings - 1).sum::<u64>(), 19);
+}
+
+fn reconciliation(findings: &[&serde_json::Value], success: bool) -> Event {
+    let report = foundry_sdk::payload::WorkReconcileCompletedPayload {
+        success,
+        findings: serde_json::from_value(json!(findings)).unwrap(),
+        unresolved: findings.len(),
+        ..Default::default()
+    };
+    Event::new(
+        EventType::WorkReconcileCompleted,
+        "system".into(),
+        Throttle::Full,
+        json!(report),
+    )
+}
+
+#[tokio::test]
+async fn changed_evidence_reassesses_and_verified_resolution_allows_recurrence() {
+    let home = tempfile::tempdir().unwrap();
+    let service = scoped_service(home.path());
+    let agent = FakeAgentGateway::always(assessment("report", "", "Evidence assessed."));
+    let mut finding = json!({"project":"sample","category":"unresolved","identity":"wi_sample","detail":"original"});
+    let original = reconciliation(&[&finding], true);
+    service.observe_executive_event(&original).await.unwrap();
+    service.executive_pass(agent.as_ref()).await.unwrap();
+    let mut stale = service.executive.records().await.unwrap().remove(0);
+    let id = stale.view.id.clone();
+    finding["detail"] = json!("changed");
+    service
+        .observe_executive_event(&reconciliation(&[&finding], true))
+        .await
+        .unwrap();
+    stale.update("completed", "stale assessment".into());
+    service.persist_executive(&stale).await.unwrap();
+    service.executive_pass(agent.as_ref()).await.unwrap();
+    service.observe_executive_event(&reconciliation(&[], false)).await.unwrap();
+    let open = service.executive.list().await.unwrap().remove(0);
+    assert_eq!(open.id, id);
+    assert!(!open.finding.unwrap().resolved);
+    assert!(open.instruction.contains("changed"));
+    service.observe_executive_event(&reconciliation(&[], true)).await.unwrap();
+    service.observe_executive_event(&original).await.unwrap();
+    assert!(service.executive.list().await.unwrap()[0].finding.as_ref().unwrap().resolved);
+    service
+        .observe_executive_event(&reconciliation(&[&finding], true))
+        .await
+        .unwrap();
+    service.executive_pass(agent.as_ref()).await.unwrap();
+    let views = service.executive.list().await.unwrap();
+    assert_eq!(views.len(), 2);
+    assert_eq!(views[0].finding.as_ref().unwrap().previous_investigation, id);
+    assert_eq!(agent.invocations().len(), 3);
 }

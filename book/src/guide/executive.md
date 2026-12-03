@@ -49,9 +49,41 @@ Each operator instruction can start one task, campaign, or initiative.
 Select a single run for one task. A campaign has two cycles. An initiative
 starts with a campaign in the selected project and a shared budget of two cycles.
 
-If a delegated campaign asks for a missing cycle outcome, the executive can
-supply the matching work-item result and request one recheck. You can open the
-campaign to inspect the evidence or supply new evidence yourself.
+## Reconciliation findings
+
+Each open finding identifies a project, a condition, and the affected work item
+or Git ref. The card shows how often Foundry saw it and when. **Assessed** means
+the executive has explained the evidence. The finding stays open until a
+successful, complete reconciliation shows the condition has cleared.
+
+An unchanged sighting updates the card without an assessment. Changed evidence
+starts another assessment on the same card. A recurrence after resolution
+links to the previous occurrence. Older report-level investigations remain
+in the history.
+
+## Campaign settlement rechecks
+
+Foundry can recommend supplying a missing cycle outcome when the delegated
+campaign's own ledger entry answers the entire recovery request. It checks
+the work item, the campaign, and the cycle. A failure before review can
+explain why no Git ref exists. A request that requires a preserved ref still
+needs that ref.
+
+By default the executive presents the evidence for the operator to use in
+the campaign recovery control. To authorize automatic rechecks for selected
+projects, set `executive-policy.json` beside the daemon's work-item ledger.
+For example:
+
+```json
+{"campaign_settlement_recheck_projects": ["sample-rs"]}
+```
+
+The executive reads this policy before applying the remedy. Automatic action
+requires an exact project match, an active campaign delegated by this
+instruction, and remaining cycle budget. Its history records the authorization
+and whether the campaign accepted the evidence. Follow the campaign to verify
+the outcome. Another request for the same settlement stops the automatic
+retry. An unreadable policy prevents automatic action.
 
 Use the source page to change its budget, pause a campaign, or answer a source
 question.

@@ -1400,6 +1400,16 @@ message ExecutiveUpdate {
     string detail = 2;
 }
 
+message ExecutiveFinding {
+    string category = 1;
+    string identity = 2;
+    string first_seen = 3;
+    string last_seen = 4;
+    uint64 sightings = 5;
+    bool resolved = 6;
+    string previous_investigation = 7;
+}
+
 message ExecutiveInvestigation {
     string id = 1;
     string instruction = 2;
@@ -1410,6 +1420,7 @@ message ExecutiveInvestigation {
     repeated ExecutiveUpdate updates = 7;
     string work_item_id = 8;
     string target_id = 9;
+    ExecutiveFinding finding = 10;
 }
 
 message SubmitExecutiveInstructionResponse { ExecutiveInvestigation investigation = 1; }
