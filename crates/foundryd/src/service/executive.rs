@@ -1,5 +1,6 @@
 //! Operator instructions and evidence-driven follow-through share one durable journal.
 mod assessment;
+mod findings;
 mod observations;
 mod recovery;
 mod reply;
@@ -84,18 +85,7 @@ impl FoundryService {
                         return Err(Status::failed_precondition("project is skipped"));
                     }
                 }
-                let mut record = Record {
-                    view,
-                    replies: std::collections::BTreeMap::default(),
-                    dispatch_ready: false,
-                    recovery_checks: Vec::new(),
-                    probe: None,
-                    retry_count: 0,
-                    maintenance_project: None,
-                    diagnosed_target_failure: None,
-                    retry_after: None,
-                };
-                record.update("queued", "Queued for investigation.".into());
+                let record = Record::queued(view);
                 let receipt = record.view.clone();
                 records.push(record);
                 Ok(((receipt, true), true))
@@ -125,6 +115,11 @@ impl FoundryService {
                     .iter_mut()
                     .find(|r| r.view.id == record.view.id)
                     .ok_or_else(|| Status::not_found("investigation disappeared"))?;
+                if existing.finding.as_ref().map(|f| (&f.detail, f.resolved, f.revision))
+                    != record.finding.as_ref().map(|f| (&f.detail, f.resolved, f.revision))
+                {
+                    return Ok((false, false));
+                }
                 if existing.replies != record.replies {
                     return Err(Status::aborted(
                         "new operator evidence superseded this assessment",
@@ -135,11 +130,14 @@ impl FoundryService {
                     || existing.probe != record.probe
                     || existing.retry_after != record.retry_after
                     || existing.diagnosed_target_failure != record.diagnosed_target_failure
+                    || existing.recommended_recheck != record.recommended_recheck
                     || existing.recovery_checks != record.recovery_checks
                     || existing.retry_count != record.retry_count
                     || existing.maintenance_project != record.maintenance_project;
                 if changed {
+                    let sighting = existing.finding.clone();
                     *existing = record.clone();
+                    existing.finding = sighting;
                 }
                 Ok((changed, changed))
             })
@@ -200,6 +198,7 @@ impl FoundryService {
             return Ok(());
         }
         match event.event_type {
+            EventType::WorkReconcileCompleted => self.observe_reconciliation(event).await?,
             EventType::OpsObserved => {
                 let evidence: OpsObservedPayload =
                     event.parse_payload().map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -209,6 +208,9 @@ impl FoundryService {
                             || (evidence.anomaly_ids.is_empty()
                                 && e.urgency.as_deref() == Some("P0"))
                     }) {
+                        if fact.event_type == "work_reconcile_anomaly" {
+                            continue; // The typed reconciliation completion owns these findings.
+                        }
                         self.queue_executive(ExecutiveInvestigation {
                             id: format!("obs-{}", fact.id),
                             instruction: format!(

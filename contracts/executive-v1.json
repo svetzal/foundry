@@ -34,5 +34,14 @@
     "request_id": "ea510000-0000-4000-8000-000000000003",
     "attention_at": "2026-11-21T08:31:02Z",
     "evidence": "The same-account probe passed. Please verify the maintenance outcome."
+  },
+  "replayed_finding": {
+    "category": "unresolved",
+    "identity": "wi_9a6a820b0e091adbaf58b790",
+    "first_seen": "2026-12-02T02:30:03.132849+00:00",
+    "last_seen": "2026-12-03T08:30:00.730848+00:00",
+    "sightings": 11,
+    "resolved": false,
+    "previous_investigation": ""
   }
 }
