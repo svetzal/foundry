@@ -204,7 +204,23 @@ async fn exercise_recheck_policy(
             .is_pending()
     );
     std::fs::write(policy_path, r#"{"campaign_settlement_recheck_projects":["sample"]}"#).unwrap();
+    let mut events = service.ctx.event_tx.subscribe();
     service.executive_pass(agent).await.unwrap();
+    // The accepted recheck spawns the campaign's advance in the background, and
+    // its admission writes the ledger later. Wait for that write, announced on
+    // the broadcast after the save, so callers never race it.
+    while crate::service::campaign_ops::find_campaign_work_in_flight(
+        target,
+        &foundry_sdk::work_item::WorkItemStore::load(&service.work_items_path).unwrap(),
+        &[],
+    )
+    .is_none()
+    {
+        match events.recv().await {
+            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+            Err(error) => panic!("event broadcast closed before the advance was admitted: {error}"),
+        }
+    }
 }
 
 #[tokio::test]
