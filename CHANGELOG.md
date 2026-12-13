@@ -7,6 +7,12 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- A failed `foundry init` no longer loses the installed skill. foundry-cli now
+  uses cmx-core 0.6, which puts the previous skill files and lock entries back
+  when any install step fails.
+
 ## [0.64.1] - 2026-12-03
 
 ### Fixed
