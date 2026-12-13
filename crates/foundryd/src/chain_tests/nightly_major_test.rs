@@ -767,6 +767,27 @@ async fn nightly_unmatched_preserved_history_still_suppresses_and_ledger_fault_d
 
 #[tokio::test]
 async fn nightly_child_landing_respects_owner_cancellation_and_retains_parent_evidence() {
+    // Production disposal reads the ambient Git config, and a Foundry agent
+    // session injects `remote.origin.pushurl` there. Run in a child without it.
+    if std::env::var_os("FOUNDRY_NIGHTLY_CLEANUP_CHILD").is_none() {
+        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "chain_tests::work_ledger_test::nightly_major_test::nightly_child_landing_respects_owner_cancellation_and_retains_parent_evidence", "--nocapture"])
+            .env("FOUNDRY_NIGHTLY_CLEANUP_CHILD", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
     let mut f = Nightly::new(r#"{"verdict":"complete"}"#);
     let summary = f.plan(Throttle::Full, UpdatePolicy::Major, true).await;
     let event = crate::service::eventing_ops::planned_major_dispatches(&summary).remove(0);
