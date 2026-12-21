@@ -7,6 +7,8 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.64.2] - 2026-12-21
+
 ### Fixed
 
 - A renewed agent login no longer needs a daemon restart. An authentication
