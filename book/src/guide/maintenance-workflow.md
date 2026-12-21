@@ -46,14 +46,21 @@ flowchart TD
 
 A failed maintain or retry session records why it failed. `execution_completed`
 carries `session_failure` with the summary and a `detail` tail of the agent
-CLI's stderr, or of the provider's error message when stderr was empty. `Route Gate Result` does not retry a terminal provider failure: an
-account limit, a disabled account, or failed authentication (a revoked or
-expired login, or an HTTP 401). Another attempt gets the same refusal until a
-person acts. The project completes at once with
+CLI's stderr, or of the provider's error message when stderr was empty.
+`Route Gate Result` does not retry a terminal provider failure: an account
+limit, a disabled account, or failed authentication (a revoked or expired
+login, or an HTTP 401). Another attempt gets the same refusal until a person
+acts. The project completes at once with
 `agent authentication failed; workflow stopped`, and its work item settles
 `failed` with the cause, for example `workflow failed: agent authentication
 failed: Failed to authenticate: OAuth session expired and could not be
 refreshed`.
+
+After such a failure Foundry rejects further sessions for that provider for 60
+seconds, with the same cause and `circuit breaker open for provider <name>`.
+Then it tries the provider again. If the provider still refuses, the 60 seconds
+start again. After you renew the login or raise the limit, you do not need to
+restart `foundryd`.
 
 `Classify Dependency Updates` decides, in code, which dependency moves
 maintenance may make, under the project's update policy. `Execute Maintain`

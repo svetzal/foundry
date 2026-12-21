@@ -9,6 +9,12 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A renewed agent login no longer needs a daemon restart. An authentication
+  failure, a disabled account or an account limit opened the provider's circuit
+  breaker until `foundryd` restarted, so an expired Claude login on the
+  production host kept failing nightly runs after it was renewed. The breaker
+  now expires after 60 seconds and every request goes through again. Another
+  terminal failure opens it for another 60 seconds with the new cause.
 - A failed `foundry init` no longer loses the installed skill. foundry-cli now
   uses cmx-core 0.6, which puts the previous skill files and lock entries back
   when any install step fails.

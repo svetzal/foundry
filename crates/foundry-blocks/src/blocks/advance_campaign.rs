@@ -1029,10 +1029,11 @@ fn provider_redispatch(
 /// Why a provider is unusable right now, or `None` when the failure is worth
 /// another attempt.
 ///
-/// An exhausted account or a tripped circuit breaker is not a hiccup: the
-/// breaker stays open for the life of the process, so every further attempt
-/// returns the same refusal. Escalating burns the campaign over something that
-/// has nothing to do with its work.
+/// An exhausted account or a tripped circuit breaker is not a hiccup. The
+/// retries here come 5 and 10 seconds apart, and a terminal failure keeps the
+/// breaker open for 60 seconds, so another attempt would normally get the same
+/// refusal. Escalating burns the campaign over something that has nothing to do
+/// with its work.
 fn provider_outage_reason(failure: Option<&AgentFailureMetadata>) -> Option<String> {
     failure
         .filter(|failure| failure.is_terminal_provider_failure())
@@ -5047,8 +5048,9 @@ mod tests {
     // --- provider outages pause rather than escalate ----------------------
 
     /// A tripped breaker killed a campaign at cycle 0, twice, before it had
-    /// done any work. The breaker stays open, so retrying is pointless and
-    /// escalating spends the campaign on something outside its own work.
+    /// done any work. The breaker outlasts the block's own retry delays, so
+    /// retrying is pointless and escalating spends the campaign on something
+    /// outside its own work.
     #[tokio::test(start_paused = true)]
     async fn open_provider_circuit_breaker_records_recovery_without_retrying() {
         let dir = tempfile::tempdir().unwrap();

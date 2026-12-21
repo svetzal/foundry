@@ -779,9 +779,10 @@ struct BlockPaths {
 ///
 /// The router also owns an in-memory provider circuit breaker: once a backend
 /// reports a terminal provider/account failure (hard spend-limit, revoked-auth),
-/// later requests for that provider are rejected for the lifetime of the daemon
-/// instead of spawning more doomed sessions. Breaker state is process-local;
-/// restarting `foundryd` clears it.
+/// later requests for that provider are rejected for 60 seconds instead of
+/// spawning more doomed sessions. The breaker then expires and requests go
+/// through again, so a renewed login needs no restart. Breaker state is
+/// process-local.
 fn build_agent_gateway(
     event_tx: &tokio::sync::broadcast::Sender<foundry_sdk::event::Event>,
 ) -> Arc<dyn foundry_blocks::gateway::AgentGateway> {

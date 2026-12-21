@@ -15,16 +15,35 @@
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use anyhow::{Result, anyhow};
+use tokio::time::Instant;
 
 use super::{AgentFailureMetadata, AgentGateway, AgentProvider, AgentRequest, AgentResponse};
 
+/// How long an open breaker rejects requests for its provider.
+///
+/// A refused login costs about two seconds and no tokens, so trying again every
+/// minute is cheap, and a renewed login is picked up without restarting
+/// `foundryd`.
+const BREAKER_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// A provider's terminal failure, and when to stop rejecting requests for it.
+struct OpenBreaker {
+    failure: AgentFailureMetadata,
+    expires_at: Instant,
+}
+
 /// An [`AgentGateway`] that routes to one of several registered backends.
+///
+/// A terminal provider failure opens that provider's circuit breaker, which
+/// rejects requests without an invocation for one minute. After that every
+/// request is admitted, until another terminal failure opens it again.
 pub struct RoutingAgentGateway {
     gateways: HashMap<AgentProvider, Arc<dyn AgentGateway>>,
     default: AgentProvider,
-    breakers: Arc<RwLock<HashMap<AgentProvider, AgentFailureMetadata>>>,
+    breakers: Arc<RwLock<HashMap<AgentProvider, OpenBreaker>>>,
 }
 
 impl RoutingAgentGateway {
@@ -51,20 +70,27 @@ impl RoutingAgentGateway {
         request.provider.unwrap_or(self.default)
     }
 
-    fn breaker_for(&self, provider: AgentProvider) -> Option<AgentFailureMetadata> {
+    /// The failure that blocks `provider` at `now`, dropping an expired breaker.
+    fn breaker_for(&self, provider: AgentProvider, now: Instant) -> Option<AgentFailureMetadata> {
         // Recover rather than discard: a poisoned breaker map must never read
         // as "no breaker open", which would re-enable a circuit-broken
         // provider.
-        let breakers = self.breakers.read().unwrap_or_else(|e| {
+        let mut breakers = self.breakers.write().unwrap_or_else(|e| {
             tracing::warn!(
                 "agent breaker lock poisoned; recovering guard to preserve open breakers"
             );
             e.into_inner()
         });
-        breakers.get(&provider).cloned()
+        let breaker = breakers.get(&provider)?;
+        if now < breaker.expires_at {
+            return Some(breaker.failure.clone());
+        }
+        breakers.remove(&provider);
+        tracing::info!(provider = %provider, "agent provider circuit breaker expired; trying the provider again");
+        None
     }
 
-    fn open_breaker(&self, provider: AgentProvider, failure: &AgentFailureMetadata) {
+    fn open_breaker(&self, provider: AgentProvider, failure: &AgentFailureMetadata, now: Instant) {
         if !failure.is_terminal_provider_failure() {
             return;
         }
@@ -74,7 +100,13 @@ impl RoutingAgentGateway {
             tracing::warn!("agent breaker lock poisoned; recovering guard to record breaker open");
             e.into_inner()
         });
-        breakers.insert(provider, failure.clone());
+        breakers.insert(
+            provider,
+            OpenBreaker {
+                failure: failure.clone(),
+                expires_at: now + BREAKER_COOLDOWN,
+            },
+        );
     }
 }
 
@@ -98,7 +130,7 @@ impl AgentGateway for RoutingAgentGateway {
         Box::pin(async move {
             match gateway {
                 Some(gateway) => {
-                    if let Some(open_failure) = self.breaker_for(provider) {
+                    if let Some(open_failure) = self.breaker_for(provider, Instant::now()) {
                         tracing::warn!(
                             provider = %provider,
                             project = %request.project,
@@ -124,7 +156,7 @@ impl AgentGateway for RoutingAgentGateway {
                     tracing::debug!(provider = %provider, project = %request.project, "routing agent invocation");
                     let response = gateway.invoke(request).await?;
                     if let Some(ref failure) = response.failure {
-                        self.open_breaker(provider, failure);
+                        self.open_breaker(provider, failure, Instant::now());
                     }
                     Ok(response)
                 }
@@ -144,7 +176,6 @@ mod tests {
         AgentAccess, AgentFailureKind, AgentFailureMetadata, ModelTier, ReasoningEffort,
     };
     use std::path::PathBuf;
-    use std::time::Duration;
 
     fn request_with(provider: Option<AgentProvider>) -> AgentRequest {
         AgentRequest {
@@ -226,7 +257,7 @@ mod tests {
         assert!(result.is_err());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn routing_circuit_breaker_skips_subsequent_calls_after_terminal_failure() {
         let terminal_failure = AgentFailureMetadata::new(AgentProvider::Claude)
             .terminal(AgentFailureKind::AccountLimit)
@@ -267,12 +298,113 @@ mod tests {
         );
     }
 
-    #[test]
-    fn breaker_survives_poisoned_read_lock() {
+    fn login_expired(message: &str) -> AgentResponse {
+        AgentResponse::terminal_failure(
+            AgentProvider::Claude,
+            AgentFailureKind::Authentication,
+            message,
+        )
+    }
+
+    fn router_over(claude: Arc<dyn AgentGateway>) -> RoutingAgentGateway {
+        RoutingAgentGateway::new(
+            HashMap::from([(AgentProvider::Claude, claude)]),
+            AgentProvider::Claude,
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_open_breaker_rejects_until_it_expires() {
+        let claude = FakeAgentGateway::sequence(vec![
+            login_expired("login expired"),
+            AgentResponse::success("working"),
+        ]);
+        let router = router_over(claude.clone());
+        let request = request_with(None);
+        router.invoke(&request).await.unwrap();
+
+        tokio::time::advance(Duration::from_secs(59)).await;
+        let rejected = router.invoke(&request).await.unwrap();
+        assert!(rejected.stderr.contains("circuit breaker open for provider claude"));
+        assert_eq!(claude.invocations().len(), 1);
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(router.invoke(&request).await.unwrap().stdout, "working");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_login_that_is_still_bad_reopens_the_breaker_with_the_fresh_cause() {
+        let claude = FakeAgentGateway::sequence(vec![
+            login_expired("login expired"),
+            login_expired("please run /login"),
+        ]);
+        let router = router_over(claude.clone());
+        let request = request_with(None);
+        router.invoke(&request).await.unwrap();
+
+        tokio::time::advance(BREAKER_COOLDOWN).await;
+        router.invoke(&request).await.unwrap();
+        // The new cooldown is a full one.
+        tokio::time::advance(Duration::from_secs(59)).await;
+        let rejected = router.invoke(&request).await.unwrap();
+
+        assert_eq!(rejected.stderr, "please run /login (circuit breaker open for provider claude)");
+        assert_eq!(claude.invocations().len(), 2);
+    }
+
+    /// Succeeds after a session of ten minutes.
+    struct SlowGateway;
+
+    impl AgentGateway for SlowGateway {
+        fn invoke<'a>(
+            &'a self,
+            _request: &'a AgentRequest,
+        ) -> Pin<Box<dyn std::future::Future<Output = Result<AgentResponse>> + Send + 'a>> {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(600)).await;
+                Ok(AgentResponse::success("done"))
+            })
+        }
+    }
+
+    /// The nightly fan-out can be the first use after a login is renewed. Its
+    /// other projects must not be rejected while the first one works.
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_breaker_admits_a_request_while_another_is_still_running() {
+        let router = router_over(Arc::new(SlowGateway));
+        let request = request_with(None);
+        let failure = login_expired("login expired").failure.unwrap();
+        router.open_breaker(AgentProvider::Claude, &failure, Instant::now());
+        tokio::time::advance(BREAKER_COOLDOWN).await;
+
+        let mut first = router.invoke(&request);
+        let still_running = tokio::time::timeout(Duration::from_secs(1), &mut first).await;
+        assert!(still_running.is_err());
+
+        assert!(router.invoke(&request).await.unwrap().success);
+        assert!(first.await.unwrap().success);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_open_breaker_does_not_affect_another_provider() {
+        let (router, claude, _opencode, codex) = router_with_all();
+        let failure = login_expired("login expired").failure.unwrap();
+        router.open_breaker(AgentProvider::Claude, &failure, Instant::now());
+
+        let rejected = router.invoke(&request_with(None)).await.unwrap();
+        let served = router.invoke(&request_with(Some(AgentProvider::Codex))).await.unwrap();
+
+        assert!(!rejected.success);
+        assert_eq!(served.stdout, "from-codex");
+        assert_eq!((claude.invocations().len(), codex.invocations().len()), (0, 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn breaker_survives_poisoned_lock() {
         let (router, ..) = router_with_all();
         let failure = AgentFailureMetadata::new(AgentProvider::Claude)
             .terminal(AgentFailureKind::AccountLimit);
-        router.open_breaker(AgentProvider::Claude, &failure);
+        router.open_breaker(AgentProvider::Claude, &failure, Instant::now());
 
         let breakers = Arc::clone(&router.breakers);
         let _ = std::thread::spawn(move || {
@@ -281,7 +413,7 @@ mod tests {
         })
         .join();
 
-        let recovered = router.breaker_for(AgentProvider::Claude);
+        let recovered = router.breaker_for(AgentProvider::Claude, Instant::now());
         assert_eq!(
             recovered.and_then(|f| f.failure_kind),
             Some(AgentFailureKind::AccountLimit),
@@ -289,8 +421,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn open_breaker_records_through_poisoned_lock() {
+    #[tokio::test(start_paused = true)]
+    async fn open_breaker_records_through_poisoned_lock() {
         let (router, ..) = router_with_all();
 
         let breakers = Arc::clone(&router.breakers);
@@ -302,9 +434,9 @@ mod tests {
 
         let failure = AgentFailureMetadata::new(AgentProvider::Claude)
             .terminal(AgentFailureKind::AccountLimit);
-        router.open_breaker(AgentProvider::Claude, &failure);
+        router.open_breaker(AgentProvider::Claude, &failure, Instant::now());
 
-        let recovered = router.breaker_for(AgentProvider::Claude);
+        let recovered = router.breaker_for(AgentProvider::Claude, Instant::now());
         assert_eq!(
             recovered.and_then(|f| f.failure_kind),
             Some(AgentFailureKind::AccountLimit),

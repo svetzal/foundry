@@ -98,15 +98,17 @@ Completion evidence:
 - Tests cover spawn failure, empty output, and a successful retry, each
   ending in `paused` rather than `escalated`.
 
-## P0 — Classify temporary provider limits without opening a lifetime breaker
+## P0 — Classify temporary usage-window limits apart from account limits
 
 **Observed:** 2026-07-20
 
 Claude's five-hour usage-window limit was reported and persisted as a monthly
-spend limit. Foundry classified it as a terminal provider failure and opened an
-in-memory circuit breaker for the lifetime of `foundryd`. The upstream window
-later cleared, but retries were rejected from cached breaker state until the
-daemon was restarted.
+spend limit, and Foundry classified it as a terminal provider failure.
+
+The circuit breaker no longer lasts until a restart (2026-12-21): it expires
+60 seconds after the last terminal failure. What remains is the
+classification. "Usage limit reached" still becomes `account_limit`, so
+a window that clears by itself stops the workflow as a terminal failure.
 
 Evidence: Parite campaign escalation events `evt_085ce385f41439ccad262d7b`,
 `evt_768c3c1fb4c44174983ee753`, and `evt_90e0d015e4025e9cd4724d5f`.
@@ -116,10 +118,8 @@ Completion evidence:
 - Provider failure metadata distinguishes temporary usage-window exhaustion
   from terminal account/authentication failures without claiming a monthly
   limit when that cannot be established.
-- Temporary limits open an expiring breaker or carry a retry-after boundary;
-  they do not poison the provider for the daemon's lifetime.
-- Deterministic tests cover window expiry, a successful post-expiry probe, and
-  genuinely terminal authentication/account failures.
+- Deterministic tests cover a usage-window limit and genuinely terminal
+  authentication/account failures.
 
 ## P0 — Do not spend campaign cycles when no agent execution starts
 
@@ -161,12 +161,15 @@ its implementation detail and restart `foundryd`. Campaign and status commands
 did not show breaker age, failure class, retry eligibility, or the recovery
 action.
 
+A restart is no longer needed since 2026-12-21: a breaker expires after 60
+seconds. Breaker state is still visible only in the log.
+
 Completion evidence:
 
 - A typed status surface reports each provider breaker's class, opened time,
-  expiry or permanence, last failure, and whether a probe/reset is allowed.
-- An explicit provider-scoped reset or probe operation replaces daemon restart
-  as the normal recovery path and emits an auditable event.
+  expiry and last failure.
+- An explicit provider-scoped reset operation closes a breaker before it
+  expires and emits an auditable event.
 - Resetting one provider cannot clear another provider's state or interrupt
   unrelated active workflows.
 
