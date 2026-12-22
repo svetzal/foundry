@@ -1226,11 +1226,91 @@ async fn sweep_fixture(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
     (checkout, aged_tree, young_tree)
 }
 
+const SWEEP_AFTER: Option<Duration> = Some(Duration::from_secs(7 * 24 * 60 * 60));
+
+fn record(root: &Path, items: Vec<foundry_sdk::work_item::WorkItem>) {
+    foundry_sdk::work_item::WorkItemStore { version: 1, items }
+        .save(&root.join("ledger.json"))
+        .unwrap();
+}
+
+/// Reconcile `checkout` against the recorded ledger with this sweep age.
+async fn sweep(
+    root: &Path,
+    checkout: &Path,
+    sweep_after: Option<Duration>,
+) -> WorkReconcileCompletedPayload {
+    let block = ReconcileWork::new(
+        registry_with_project("regression", checkout.to_str().unwrap()),
+        root.join("ledger.json"),
+        root.join("worktrees"),
+        root.join("events"),
+        root.join("digest"),
+    )
+    .with_sweep_after(sweep_after);
+    let trigger = make_trigger(
+        foundry_sdk::event::EventType::WorkReconcileStarted,
+        "system",
+        serde_json::json!({}),
+    );
+    let result = block.execute(&trigger).await.unwrap();
+    let report: WorkReconcileCompletedPayload =
+        result.events.last().unwrap().parse_payload().unwrap();
+    assert!(report.success, "{:?}", report.errors);
+    report
+}
+
+fn swept(report: &WorkReconcileCompletedPayload) -> Vec<String> {
+    report
+        .findings
+        .iter()
+        .filter(|f| f.category.starts_with("swept_"))
+        .map(|f| f.identity.clone())
+        .collect()
+}
+
+/// A running item with no recorded worktree always stands the sweep down.
+/// Only a kind that should have a worktree is a finding of its own.
+async fn assert_running_items_without_a_worktree_stand_the_sweep_down(
+    root: &Path,
+    checkout: &Path,
+    queued: &foundry_sdk::work_item::WorkItem,
+) {
+    use foundry_sdk::work_item::WorkItemKind;
+
+    for (kind, reported) in [
+        (WorkItemKind::Task, true),
+        (WorkItemKind::CampaignCycle, true),
+        (WorkItemKind::MajorUpgrade, true),
+        (WorkItemKind::Maintenance, false),
+        (WorkItemKind::Workflow, false),
+        (WorkItemKind::Release, false),
+        (WorkItemKind::Remediation, false),
+    ] {
+        let mut running = open_item(
+            "wi_running",
+            foundry_sdk::work_item::WorkItemState::Running,
+            foundry_sdk::time::UtcDateTime::now(),
+            None,
+        );
+        running.settled_at = None;
+        running.kind = kind;
+        record(root, vec![queued.clone(), running]);
+        let report = sweep(root, checkout, SWEEP_AFTER).await;
+        assert!(swept(&report).is_empty(), "{kind:?}: {:?}", report.findings);
+        assert_eq!(
+            report.findings.iter().any(|f| f.identity == "wi_running"),
+            reported,
+            "{kind:?}: {:?}",
+            report.findings
+        );
+    }
+}
+
 async fn assert_sweep_removes_only_aged_unreferenced_orphans() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
     let (checkout, aged_tree, young_tree) = sweep_fixture(root).await;
-    let worktrees = root.join("worktrees");
     // A queued item that starts from the held branch keeps it.
     let mut queued = open_item(
         "wi_queued",
@@ -1245,51 +1325,19 @@ async fn assert_sweep_removes_only_aged_unreferenced_orphans() {
         foundry_sdk::throttle::Throttle::Full,
         serde_json::json!({ "base_ref": "foundry-task/held" }),
     ));
-    let ledger = root.join("ledger.json");
-    foundry_sdk::work_item::WorkItemStore {
-        version: 1,
-        items: vec![queued],
-    }
-    .save(&ledger)
-    .unwrap();
-    let reconcile = |sweep_after| {
-        let block = ReconcileWork::new(
-            registry_with_project("regression", checkout.to_str().unwrap()),
-            ledger.clone(),
-            worktrees.clone(),
-            root.join("events"),
-            root.join("digest"),
-        )
-        .with_sweep_after(sweep_after);
-        async move {
-            let trigger = make_trigger(
-                foundry_sdk::event::EventType::WorkReconcileStarted,
-                "system",
-                serde_json::json!({}),
-            );
-            let result = block.execute(&trigger).await.unwrap();
-            let report: WorkReconcileCompletedPayload =
-                result.events.last().unwrap().parse_payload().unwrap();
-            assert!(report.success, "{:?}", report.errors);
-            report
-        }
-    };
-    let swept = |report: &WorkReconcileCompletedPayload| -> Vec<String> {
-        report
-            .findings
-            .iter()
-            .filter(|f| f.category.starts_with("swept_"))
-            .map(|f| f.identity.clone())
-            .collect()
-    };
+    record(root, vec![queued.clone()]);
 
     // With the sweep off, aged orphans are only reported.
-    let report = reconcile(None).await;
+    let report = sweep(root, &checkout, None).await;
     assert!(swept(&report).is_empty(), "{:?}", report.findings);
     assert!(aged_tree.exists());
     assert!(on_origin(root, "foundry-task/aged").await);
 
-    let report = reconcile(Some(Duration::from_secs(7 * 24 * 60 * 60))).await;
+    assert_running_items_without_a_worktree_stand_the_sweep_down(root, &checkout, &queued).await;
+    assert!(aged_tree.exists());
+    record(root, vec![queued]);
+
+    let report = sweep(root, &checkout, SWEEP_AFTER).await;
     assert_eq!(
         swept(&report),
         vec![
@@ -1322,7 +1370,7 @@ async fn assert_sweep_removes_only_aged_unreferenced_orphans() {
     assert!(on_origin(root, "feature/old").await);
 
     // The sweep is idempotent.
-    let report = reconcile(Some(Duration::from_secs(7 * 24 * 60 * 60))).await;
+    let report = sweep(root, &checkout, SWEEP_AFTER).await;
     assert!(swept(&report).is_empty(), "{:?}", report.findings);
 }
 

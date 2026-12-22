@@ -1071,7 +1071,10 @@ fetch, supersession can be proved against either the local registered trunk or
 `refs/remotes/origin/<branch>`; findings name the proving trunk and report when
 the two commits differ. Failed fetches or absent origin retain existing behaviour.
 Orphan, broken, unresolved and error findings reach the real ops observation
-anomaly path. See
+anomaly path. A running item with no recorded worktree is unresolved only when
+its kind runs in one (`WorkItemKind::is_task_shaped`); maintenance, releases,
+remediations and workflows use the registered checkout. Either way the sweep
+stands down while it runs. See
 `book/src/guide/work-reconciler.md`. `queue reconcile` requires the daemon;
 inspection, fetch, ledger and digest-write failures surface as gRPC INTERNAL.
 

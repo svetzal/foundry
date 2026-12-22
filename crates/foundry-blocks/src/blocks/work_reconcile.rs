@@ -547,13 +547,17 @@ impl ReconcileWork {
                 }
             } else if item.is_running() {
                 unknown_running = true;
-                finding(
-                    report,
-                    &project.name,
-                    "unresolved",
-                    &item.id,
-                    "active running item has no exact workspace evidence; inventory ownership unresolved",
-                );
+                // A run-shaped item works in the registered checkout, so it
+                // never has a worktree to record.
+                if item.kind.is_task_shaped() {
+                    finding(
+                        report,
+                        &project.name,
+                        "unresolved",
+                        &item.id,
+                        "active running item has no exact workspace evidence; inventory ownership unresolved",
+                    );
+                }
             }
             if item.state == WorkItemState::Preserved
                 && disposition.and_then(|d| d.preservation_ref.as_ref()).is_none()

@@ -1037,6 +1037,9 @@ Every run, scheduled or not, sweeps aged orphans: a Foundry worktree or
 that nothing changed for `FOUNDRY_ORPHAN_SWEEP_DAYS` (default 7, `0` off), is
 removed with no trunk proof and reported as `swept_worktree` or
 `swept_branch`. A run that cannot account for a running item sweeps nothing.
+A running task-shaped item with no recorded worktree is reported `unresolved`;
+running maintenance, releases, remediations and workflows use the registered
+checkout and are not reported.
 The canonical `work-reconciler` sentinel uses
 `30 */3 * * *` and pairs `work_reconcile_started` with `work_reconcile_completed`.
 Inventory reports exact IDs, paths, branch refs and registered-trunk status.

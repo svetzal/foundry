@@ -65,7 +65,11 @@ item IDs, full paths and refs:
 Running work is associated through recorded workspace fields or exact project
 and trace evidence in the durable event log, never by parsing item IDs out of
 workspace names. A running item without that evidence makes ownership unresolved;
-its possible workspace is not declared orphaned.
+its possible workspace is not declared orphaned. A running task, campaign cycle
+or major upgrade without it is also reported as `unresolved`, because those run
+in a worktree of their own. Maintenance, releases, remediations and other
+workflows run in the registered checkout and have no worktree to record, so
+they are not reported. The orphan sweep still stands down while one runs.
 
 Every open item (`preserved`, `needs_decision` or `failed`) that recorded a
 preservation ref is checked. Owner-cancelled and other settled items are not.

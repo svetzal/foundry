@@ -23,6 +23,11 @@ project adheres to [Semantic Versioning](https://semver.org/).
   every 15 minutes, and settles the follow-up once every workflow that went red
   has passed again. A newer commit that did not run the red workflow proves
   nothing.
+- The work reconciler no longer reports a running maintenance run, release,
+  remediation or workflow as an item with no workspace evidence. Those work in
+  the registered checkout and never have a worktree. The orphan sweep still
+  stands down while one runs, and a running task without a recorded worktree is
+  still reported.
 
 ## [0.64.2] - 2026-12-21
 

@@ -171,6 +171,25 @@ impl WorkItemKind {
             Self::FollowUp => "follow_up",
         }
     }
+
+    /// Whether items of this kind run as a task: in a disposable worktree of
+    /// their own, settled by the task run's terminal result.
+    ///
+    /// The task-shaped kinds all reach the engine through one root
+    /// (`ExecutionRequested`) and leave through one terminal
+    /// (`TaskRunCompleted`). The run-shaped kinds have their own roots and
+    /// terminals, and work in the registered checkout or in none.
+    #[must_use]
+    pub fn is_task_shaped(self) -> bool {
+        match self {
+            Self::Task | Self::CampaignCycle | Self::MajorUpgrade => true,
+            Self::Maintenance
+            | Self::Release
+            | Self::Remediation
+            | Self::Workflow
+            | Self::FollowUp => false,
+        }
+    }
 }
 
 impl WorkLane {
@@ -1519,7 +1538,7 @@ impl WorkItemStore {
         if let Some(trace) = trace_id {
             let index = self.items.iter().position(|item| {
                 item.is_running()
-                    && settles_from_task_run(item.kind)
+                    && item.kind.is_task_shaped()
                     && item.trace_id.as_deref() == Some(trace)
             })?;
             return self.items.get_mut(index);
@@ -1529,7 +1548,7 @@ impl WorkItemStore {
             .iter()
             .enumerate()
             .filter(|(_, item)| {
-                item.is_running() && settles_from_task_run(item.kind) && item.project == project
+                item.is_running() && item.kind.is_task_shaped() && item.project == project
             })
             .max_by_key(|(_, item)| item.started_at)
             .map(|(index, _)| index)?;
@@ -1617,23 +1636,6 @@ pub struct TrunkCiApplied {
 /// The reason a preserved item settles `landed` with when the task that
 /// resumed it lands.
 const RESUMED_WORK_LANDED_REASON: &str = "resumed work landed";
-
-/// Whether a task run's terminal result is what settles items of `kind`.
-///
-/// The task-shaped kinds all reach the engine through one root
-/// (`ExecutionRequested`) and leave through one terminal
-/// (`TaskRunCompleted`); the run-shaped kinds have their own roots and their
-/// own terminals.
-fn settles_from_task_run(kind: WorkItemKind) -> bool {
-    match kind {
-        WorkItemKind::Task | WorkItemKind::CampaignCycle | WorkItemKind::MajorUpgrade => true,
-        WorkItemKind::Maintenance
-        | WorkItemKind::Release
-        | WorkItemKind::Remediation
-        | WorkItemKind::Workflow
-        | WorkItemKind::FollowUp => false,
-    }
-}
 
 /// The process-wide lock that orders read-modify-write sequences against the
 /// ledger file.
