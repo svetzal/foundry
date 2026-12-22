@@ -241,9 +241,9 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "cmx-core"
-version = "0.6.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9340b4854e28c9ec9e0e63ff76bf12ea2629bd24a6141cf0dfeb0b839cf36cd5"
+checksum = "f3ef01f8dfb71d1a4078878cd1438db2230b8c7525425bf2b9d1a1696ca53a9c"
 dependencies = [
  "anyhow",
  "clap",
