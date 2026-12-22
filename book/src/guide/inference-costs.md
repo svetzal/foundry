@@ -39,9 +39,8 @@ Sources: [Fable 5.1](https://platform.claude.com/docs/en/models/fable-5-1/overvi
 [GPT-5.4](https://developers.openai.com/api/docs/models/gpt-5.4), and
 [GPT-5.4 Mini](https://developers.openai.com/api/docs/models/gpt-5.4-mini).
 
-OpenCode uses IDs such as `openai/gpt-5.4`. Lookup accepts that prefix, the
-`anthropic/` prefix, dated snapshots and bracketed context suffixes. An exact
-entry takes precedence over its normalised base model.
+Lookup accepts dated snapshots and bracketed context suffixes. An exact entry
+takes precedence over its normalised base model.
 
 ## Billing rules
 
@@ -90,8 +89,7 @@ are outside this token estimate unless included in a provider-reported cost.
 A Claude provider-reported cost remains authoritative even if the list book
 lacks a model. `unpriced_models` still exposes the incomplete list comparison.
 Interrupted sessions without terminal usage remain unmeasured. An unknown
-model is never treated as proof of free inference. OpenCode transcripts still
-have no supported terminal-usage parser and remain unmeasured.
+model is never treated as proof of free inference.
 
 ## Runtime price book
 

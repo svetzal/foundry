@@ -291,10 +291,6 @@ impl RateBook {
 
 /// Strip a bracketed mode suffix and a trailing `-YYYYMMDD` snapshot date.
 fn normalize_model_id(model: &str) -> String {
-    let model = model
-        .strip_prefix("openai/")
-        .or_else(|| model.strip_prefix("anthropic/"))
-        .unwrap_or(model);
     let without_mode = model.split('[').next().unwrap_or(model).trim_end();
     // OpenAI snapshots use -YYYY-MM-DD; Claude snapshots use -YYYYMMDD.
     if let Some((head, date)) = without_mode.rsplit_once('-')
@@ -531,7 +527,6 @@ mod tests {
         for provider in [
             crate::gateway::AgentProvider::Claude,
             crate::gateway::AgentProvider::Codex,
-            crate::gateway::AgentProvider::Opencode,
         ] {
             for model in crate::agent_config::ProviderModels::default_for(provider).models.values()
             {
@@ -569,15 +564,12 @@ mod tests {
     }
 
     #[test]
-    fn openai_snapshots_and_opencode_prefixes_preserve_exact_overrides() {
+    fn dated_snapshots_and_mode_suffixes_use_the_base_rate_unless_listed_exactly() {
         let mut book = RateBook::default_seed();
-        assert_eq!(book.lookup("openai/gpt-5.5-2026-04-23"), book.lookup("gpt-5.5"));
-        assert_eq!(
-            book.lookup("anthropic/claude-haiku-4-5-20251001[1m]"),
-            book.lookup("claude-haiku-4-5")
-        );
-        book.rates.insert("openai/gpt-5.5".into(), openai(1.0, 0.1, 2.0));
-        assert!((book.lookup("openai/gpt-5.5").unwrap().input - 1.0).abs() < f64::EPSILON);
+        assert_eq!(book.lookup("gpt-5.5-2026-04-23"), book.lookup("gpt-5.5"));
+        assert_eq!(book.lookup("claude-haiku-4-5-20251001[1m]"), book.lookup("claude-haiku-4-5"));
+        book.rates.insert("gpt-5.5-2026-04-23".into(), openai(1.0, 0.1, 2.0));
+        assert!((book.lookup("gpt-5.5-2026-04-23").unwrap().input - 1.0).abs() < f64::EPSILON);
         assert!(book.lookup("gpt-6.2-sol").is_none());
     }
 

@@ -535,9 +535,9 @@ fn load_or_seed_sentinels(path: &std::path::Path) -> Result<SentinelStore> {
     }
 }
 
-/// Load the agent model config, seeding it on first start and additively
-/// merging any provider/tier/effort keys missing from the user's file. Mirrors
-/// [`load_or_seed_sentinels`].
+/// Load the agent model config, seeding it on first start, merging in any
+/// provider/tier/effort keys missing from the user's file and dropping retired
+/// providers. Mirrors [`load_or_seed_sentinels`].
 fn load_or_seed_agent_config(path: &std::path::Path) -> Result<AgentConfigStore> {
     use foundry_sdk::agent_config::merge_default_seed_into as merge_agent_seed;
     match AgentConfigStore::load(path) {
@@ -552,7 +552,14 @@ fn load_or_seed_agent_config(path: &std::path::Path) -> Result<AgentConfigStore>
                 })?;
                 tracing::info!(
                     path = %path.display(),
-                    "filled missing agent config keys from default seed",
+                    "agent config brought up to date with the default seed",
+                );
+            }
+            for provider in store.unrecognised_providers() {
+                tracing::warn!(
+                    path = %path.display(),
+                    provider,
+                    "agent config names an unknown provider; its entry is kept in the file but has no effect",
                 );
             }
             Ok(store)
@@ -772,7 +779,7 @@ struct BlockPaths {
 /// model config, build a backend gateway for each supported provider, and wrap
 /// them in a [`foundry_blocks::gateway::RoutingAgentGateway`].
 ///
-/// All supported backends (claude, opencode, codex) are constructed up front.
+/// All supported backends (claude, codex) are constructed up front.
 /// Each request may carry a per-request provider override (`agent_provider` in
 /// the request event), which propagates through the chain; absent an override,
 /// the router uses `FOUNDRY_AGENT_PROVIDER` (defaulting to `claude`).
@@ -814,7 +821,7 @@ fn build_agent_gateway(
         });
     seed_token_rates(&foundry_sdk::paths::token_rates_path());
 
-    tracing::info!(default_provider = %default, "agent providers: claude, opencode, codex");
+    tracing::info!(default_provider = %default, "agent providers: claude, codex");
 
     let mut gateways: std::collections::HashMap<
         AgentProvider,
@@ -830,18 +837,6 @@ fn build_agent_gateway(
                 event_tx.clone(),
             )
             .with_models(agent_config.resolved(AgentProvider::Claude)),
-        ),
-    );
-    gateways.insert(
-        AgentProvider::Opencode,
-        Arc::new(
-            foundry_blocks::gateway::OpencodeAgentGateway::new_with_streaming(
-                make_shell(),
-                make_runner(),
-                sessions_dir.clone(),
-                event_tx.clone(),
-            )
-            .with_models(agent_config.resolved(AgentProvider::Opencode)),
         ),
     );
     gateways.insert(

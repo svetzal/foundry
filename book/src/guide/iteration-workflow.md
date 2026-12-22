@@ -322,6 +322,12 @@ The daemon writes the full default seed on first start. On each restart, it
 adds the provider, tier, and effort keys that are missing. It does not change
 your model or token edits.
 
+The providers are `claude` and `codex`. If the file names a different provider,
+the daemon logs a warning and ignores that entry. It keeps the entry in the
+file, so you can correct a spelling error. Your other settings stay in force.
+If the entry is for a provider that Foundry no longer supports, the daemon
+removes the entry from the file.
+
 #### Per-tier effort caps
 
 Several blocks ask for `high` effort on the `balanced` tier. Use a cap to

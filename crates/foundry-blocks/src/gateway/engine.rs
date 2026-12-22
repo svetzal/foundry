@@ -1,5 +1,5 @@
 //! Shared `CliAgentGateway<A>` engine — the single invoke lifecycle reused by
-//! all CLI-backed agent providers (Claude, Opencode, Codex).
+//! all CLI-backed agent providers (Claude, Codex).
 //!
 //! Every CLI-backed gateway has the same skeleton:
 //! 1. Generate a session ID and a log path.
@@ -38,7 +38,7 @@ pub(crate) trait CliAgentAdapter: Send + Sync {
     fn provider(&self) -> AgentProvider;
     /// `agent_type` string emitted in `AgentSessionStarted` (e.g. "claude-code").
     fn agent_type(&self) -> &'static str;
-    /// Binary to invoke (e.g. "claude", "opencode", "codex").
+    /// Binary to invoke (e.g. "claude", "codex").
     fn command(&self) -> &'static str;
     /// Build argv, environment, and any per-run file paths from the resolved
     /// model/effort strings and the request. Called before `stream_runner.run`.
@@ -52,7 +52,7 @@ pub(crate) trait CliAgentAdapter: Send + Sync {
     ) -> Result<Invocation>;
     /// Extract the result from a completed stream run. Responsible for:
     /// - provider-specific success/failure determination,
-    /// - authoritative stdout extraction (file read, export call, or stream scan),
+    /// - authoritative stdout extraction (file read or stream scan),
     /// - post-run cleanup (e.g. removing the `-o` file after reading it).
     fn interpret<'a>(
         &'a self,

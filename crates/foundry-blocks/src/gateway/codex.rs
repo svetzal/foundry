@@ -1,8 +1,8 @@
 //! `CodexAgentGateway` — drives the `codex` CLI (OpenAI-backed agentic runner)
 //! behind the provider-neutral [`AgentGateway`] trait.
 //!
-//! A third agent backend alongside `claude` and `opencode`, selectable per
-//! request (see [`crate::gateway::routing::RoutingAgentGateway`]) or as the
+//! An agent backend alongside `claude`, selectable per request
+//! (see [`crate::gateway::routing::RoutingAgentGateway`]) or as the
 //! daemon default via `FOUNDRY_AGENT_PROVIDER=codex`.
 //!
 //! The invocation contract (validated against `codex-cli` 0.134.0, `OpenAI` auth):
@@ -23,12 +23,12 @@
 //!   `{"type":"item.completed","item":{"type":"agent_message","text":…}}` event
 //!   when the output file is missing or empty.
 //! - `AgentAccess::ReadOnly` maps to `-s read-only`, which `codex` *enforces*
-//!   (the model's shell commands are sandboxed read-only) — a real guarantee
-//!   that `opencode`'s advisory `ReadOnly` lacks. `AgentAccess::Full` maps to
+//!   (the model's shell commands are sandboxed read-only), so it is a real
+//!   guarantee rather than advice to the model. `AgentAccess::Full` maps to
 //!   `--dangerously-bypass-approvals-and-sandbox`, matching the unsandboxed,
-//!   no-prompt posture the `claude` and `opencode` gateways use for mutating
-//!   work; the iterate/maintain safety net (commit only on passing gates) is
-//!   the actual guard.
+//!   no-prompt posture the `claude` gateway uses for mutating work; the
+//!   iterate/maintain safety net (commit only on passing gates) is the actual
+//!   guard.
 //! - `codex` has no `--agent` flag. When an agent-definition file is supplied
 //!   its body (frontmatter stripped) is prepended to the prompt as a persona
 //!   preamble — the provider-neutral equivalent of a system prompt.

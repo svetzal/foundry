@@ -7,6 +7,21 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Removed
+
+- The OpenCode agent provider. `--agent opencode` is refused as an unknown
+  provider; the valid ones are `claude` and `codex`. The daemon drops the
+  `opencode` entry from `~/.foundry/agents.json` the next time it starts and
+  keeps every other provider's models, effort tokens and caps. The price book no
+  longer accepts the `openai/` and `anthropic/` model prefixes, which only
+  OpenCode used.
+
+### Changed
+
+- An unknown provider name in `~/.foundry/agents.json` no longer discards the
+  whole file. The daemon logs a warning, ignores that entry and leaves it in the
+  file to be corrected.
+
 ## [0.65.0] - 2026-12-22
 
 ### Changed

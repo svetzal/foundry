@@ -194,45 +194,37 @@ mod tests {
         }
     }
 
-    fn router_with_all() -> (
-        RoutingAgentGateway,
-        Arc<FakeAgentGateway>,
-        Arc<FakeAgentGateway>,
-        Arc<FakeAgentGateway>,
-    ) {
+    fn router_with_all() -> (RoutingAgentGateway, Arc<FakeAgentGateway>, Arc<FakeAgentGateway>) {
         let claude = FakeAgentGateway::success_with("from-claude");
-        let opencode = FakeAgentGateway::success_with("from-opencode");
         let codex = FakeAgentGateway::success_with("from-codex");
         let mut map: HashMap<AgentProvider, Arc<dyn AgentGateway>> = HashMap::new();
         map.insert(AgentProvider::Claude, claude.clone());
-        map.insert(AgentProvider::Opencode, opencode.clone());
         map.insert(AgentProvider::Codex, codex.clone());
-        (RoutingAgentGateway::new(map, AgentProvider::Claude), claude, opencode, codex)
+        (RoutingAgentGateway::new(map, AgentProvider::Claude), claude, codex)
     }
 
     #[tokio::test]
     async fn routes_to_default_when_no_override() {
-        let (router, _claude, _oc, _cx) = router_with_all();
+        let (router, _claude, _cx) = router_with_all();
         let resp = router.invoke(&request_with(None)).await.unwrap();
         assert_eq!(resp.stdout, "from-claude");
     }
 
     #[tokio::test]
     async fn routes_to_requested_override() {
-        let (router, _claude, _oc, _cx) = router_with_all();
+        let (router, _claude, _cx) = router_with_all();
         let resp = router.invoke(&request_with(Some(AgentProvider::Codex))).await.unwrap();
         assert_eq!(resp.stdout, "from-codex");
 
-        let resp = router.invoke(&request_with(Some(AgentProvider::Opencode))).await.unwrap();
-        assert_eq!(resp.stdout, "from-opencode");
+        let resp = router.invoke(&request_with(Some(AgentProvider::Claude))).await.unwrap();
+        assert_eq!(resp.stdout, "from-claude");
     }
 
     #[tokio::test]
     async fn override_only_hits_the_selected_backend() {
-        let (router, claude, opencode, codex) = router_with_all();
+        let (router, claude, codex) = router_with_all();
         let _ = router.invoke(&request_with(Some(AgentProvider::Codex))).await.unwrap();
         assert_eq!(claude.invocations().len(), 0);
-        assert_eq!(opencode.invocations().len(), 0);
         assert_eq!(codex.invocations().len(), 1);
     }
 
@@ -387,7 +379,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_open_breaker_does_not_affect_another_provider() {
-        let (router, claude, _opencode, codex) = router_with_all();
+        let (router, claude, codex) = router_with_all();
         let failure = login_expired("login expired").failure.unwrap();
         router.open_breaker(AgentProvider::Claude, &failure, Instant::now());
 

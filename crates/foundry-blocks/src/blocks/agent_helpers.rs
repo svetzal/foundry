@@ -743,14 +743,13 @@ mod tests {
     #[test]
     fn parse_agent_provider_parses_known_providers() {
         assert_eq!(parse_agent_provider(Some("claude")), Some(AgentProvider::Claude));
-        assert_eq!(parse_agent_provider(Some("opencode")), Some(AgentProvider::Opencode));
         assert_eq!(parse_agent_provider(Some("codex")), Some(AgentProvider::Codex));
     }
 
     #[test]
     fn parse_agent_provider_is_case_insensitive() {
         assert_eq!(parse_agent_provider(Some("Claude")), Some(AgentProvider::Claude));
-        assert_eq!(parse_agent_provider(Some("OPENCODE")), Some(AgentProvider::Opencode));
+        assert_eq!(parse_agent_provider(Some("CODEX")), Some(AgentProvider::Codex));
     }
 
     #[test]

@@ -43,7 +43,7 @@ impl Sleeper for TokioSleeper {
 
 // Shared generic gateway engine — the single `invoke()` lifecycle reused by all
 // CLI-backed agent provider implementations. Per-provider variation lives in
-// `CliAgentAdapter` impls in this module and the `opencode`/`codex` submodules.
+// `CliAgentAdapter` impls in this module and the `codex` submodule.
 pub(crate) mod engine;
 use engine::{CliAgentAdapter, CliAgentGateway, Interpreted, Invocation, SessionContext};
 mod claude_boundary;
@@ -55,18 +55,13 @@ mod claude_boundary;
 pub use foundry_sdk::gateway::fakes;
 
 // Shared macro for the CLI-backed gateway newtype wrapper. `#[macro_use]` exports
-// the macro up to this module and down into all submodules (opencode, codex).
+// the macro up to this module and down into its submodules (codex).
 #[macro_use]
 mod macros;
 
-// The opencode-backed agent gateway (OpenAI via the `opencode` CLI). Lives in its
-// own module — a natural seam: a self-contained agent provider that could one day
-// move to an optional provider crate. `ClaudeAgentGateway` stays here unchanged.
-pub mod opencode;
-pub use opencode::OpencodeAgentGateway;
-
-// The codex-backed agent gateway (OpenAI via the `codex` CLI). Same seam as
-// opencode: a self-contained agent provider behind the `AgentGateway` trait.
+// The codex-backed agent gateway (OpenAI via the `codex` CLI). Lives in its own
+// module — a natural seam: a self-contained agent provider behind the
+// `AgentGateway` trait that could one day move to an optional provider crate.
 pub mod codex;
 pub use codex::CodexAgentGateway;
 
@@ -1632,7 +1627,7 @@ pub(crate) mod test_support {
     pub(crate) struct FakeRunner {
         pub(crate) transcript: Vec<String>,
         /// When `Some`, the `-o` path is recovered from argv and this message is written to it
-        /// (codex behaviour). When `None`, no `-o` file is written (opencode behaviour).
+        /// (codex behaviour). When `None`, no `-o` file is written.
         pub(crate) last_message: Option<String>,
         pub(crate) outcome: AgentStreamOutcome,
     }

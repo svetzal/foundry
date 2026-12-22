@@ -13,7 +13,7 @@ use serde_json::Value;
 /// router) that maps this value to a concrete CLI implementation, falling back
 /// to a process-level default when the request carries no override.
 ///
-/// The wire form is the lowercase variant name (`"claude"`, `"opencode"`,
+/// The wire form is the lowercase variant name (`"claude"`,
 /// `"codex"`), matching the historical `FOUNDRY_AGENT_PROVIDER` string values.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
@@ -23,8 +23,6 @@ pub enum AgentProvider {
     /// Anthropic Claude via the `claude` CLI.
     #[default]
     Claude,
-    /// `OpenAI` via the `opencode` CLI.
-    Opencode,
     /// `OpenAI` via the `codex` CLI.
     Codex,
 }
@@ -33,8 +31,8 @@ impl AgentProvider {
     /// Whether bounded invocations enforce the declared writable repository.
     ///
     /// Claude uses a scoped edit allowance, denied permission prompts and an
-    /// OS sandbox. Codex uses its workspace sandbox. Opencode has no proven
-    /// enforcement and must not run a campaign's bounded invocation.
+    /// OS sandbox. Codex uses its workspace sandbox. A provider without proven
+    /// enforcement must not run a campaign's bounded invocation.
     pub const fn enforces_writable_root(self) -> bool {
         matches!(self, Self::Claude | Self::Codex)
     }
@@ -43,7 +41,6 @@ impl AgentProvider {
     pub fn as_str(self) -> &'static str {
         match self {
             AgentProvider::Claude => "claude",
-            AgentProvider::Opencode => "opencode",
             AgentProvider::Codex => "codex",
         }
     }
@@ -163,7 +160,6 @@ mod stage_provider_tests {
     fn only_providers_with_enforced_boundaries_declare_writable_root_support() {
         assert!(AgentProvider::Claude.enforces_writable_root());
         assert!(AgentProvider::Codex.enforces_writable_root());
-        assert!(!AgentProvider::Opencode.enforces_writable_root());
     }
 }
 
@@ -182,7 +178,6 @@ impl std::str::FromStr for AgentProvider {
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
             "claude" => Ok(AgentProvider::Claude),
-            "opencode" => Ok(AgentProvider::Opencode),
             "codex" => Ok(AgentProvider::Codex),
             other => Err(format!("unknown agent provider: {other}")),
         }
@@ -1018,7 +1013,6 @@ mod provider_tests {
     #[test]
     fn parses_known_providers_case_insensitively() {
         assert_eq!("claude".parse::<AgentProvider>().unwrap(), AgentProvider::Claude);
-        assert_eq!("opencode".parse::<AgentProvider>().unwrap(), AgentProvider::Opencode);
         assert_eq!("codex".parse::<AgentProvider>().unwrap(), AgentProvider::Codex);
         assert_eq!("  CODEX ".parse::<AgentProvider>().unwrap(), AgentProvider::Codex);
     }
@@ -1037,7 +1031,7 @@ mod provider_tests {
     #[test]
     fn display_and_as_str_are_lowercase_wire_form() {
         assert_eq!(AgentProvider::Claude.as_str(), "claude");
-        assert_eq!(AgentProvider::Opencode.to_string(), "opencode");
+        assert_eq!(AgentProvider::Claude.to_string(), "claude");
         assert_eq!(AgentProvider::Codex.to_string(), "codex");
     }
 
@@ -1045,8 +1039,8 @@ mod provider_tests {
     fn serde_round_trips_lowercase() {
         let json = serde_json::to_string(&AgentProvider::Codex).unwrap();
         assert_eq!(json, "\"codex\"");
-        let back: AgentProvider = serde_json::from_str("\"opencode\"").unwrap();
-        assert_eq!(back, AgentProvider::Opencode);
+        let back: AgentProvider = serde_json::from_str("\"claude\"").unwrap();
+        assert_eq!(back, AgentProvider::Claude);
     }
 }
 

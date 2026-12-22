@@ -255,7 +255,7 @@ fn resolve_agent_override(agent: Option<&str>) -> Result<Option<String>> {
         Some(s) => s
             .parse::<foundry_sdk::gateway::AgentProvider>()
             .map(|p| Some(p.to_string()))
-            .map_err(|e| anyhow::anyhow!("{e} (valid: claude, opencode, codex)")),
+            .map_err(|e| anyhow::anyhow!("{e} (valid: claude, codex)")),
     }
 }
 
@@ -540,6 +540,14 @@ pub async fn validate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_retired_or_unknown_agent_is_rejected_with_the_valid_names() {
+        for name in ["opencode", "gemini"] {
+            let error = resolve_agent_override(Some(name)).unwrap_err().to_string();
+            assert_eq!(error, format!("unknown agent provider: {name} (valid: claude, codex)"));
+        }
+    }
 
     // -- is_run_complete tests --
 

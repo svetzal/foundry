@@ -36,7 +36,7 @@ struct TaskArgs {
     /// Concrete task description for the coding agent
     description: String,
 
-    /// Agent backend to run on: claude, opencode, or codex
+    /// Agent backend to run on: claude or codex
     /// (overrides the daemon default for this run)
     #[arg(long)]
     agent: Option<String>,
@@ -201,7 +201,7 @@ enum Commands {
         /// Project name from registry
         project: String,
 
-        /// Agent backend to run on: claude, opencode, or codex
+        /// Agent backend to run on: claude or codex
         /// (overrides the daemon default for this run)
         #[arg(long)]
         agent: Option<String>,
@@ -228,7 +228,7 @@ enum Commands {
         /// Project name from registry
         project: String,
 
-        /// Agent backend to run on: claude, opencode, or codex
+        /// Agent backend to run on: claude or codex
         /// (overrides the daemon default for this run)
         #[arg(long)]
         agent: Option<String>,
@@ -239,7 +239,7 @@ enum Commands {
         /// Project name from registry
         project: String,
 
-        /// Agent backend to run on: claude, opencode, or codex
+        /// Agent backend to run on: claude or codex
         /// (overrides the daemon default for this run)
         #[arg(long)]
         agent: Option<String>,

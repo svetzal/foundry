@@ -40,8 +40,8 @@ pub struct StreamRun<'a> {
     /// Bytes to write to the child's stdin, which is then closed.
     ///
     /// `None` leaves stdin closed outright (`Stdio::null()`). That is the
-    /// default because some agentic CLIs (notably `opencode run`) block forever
-    /// after bootstrap on an inherited stdin that never closes.
+    /// default because some agentic CLIs block forever after bootstrap on an
+    /// inherited stdin that never closes.
     ///
     /// Supply `Some(..)` to hand the child a payload too large for a single
     /// argv element: Linux caps one argument at `MAX_ARG_STRLEN` (131072
@@ -133,10 +133,10 @@ impl AgentStreamRunner for ProcessAgentStreamRunner {
             cmd.current_dir(working_dir)
                 .args(args)
                 // With no stdin payload, close stdin. Agentic CLIs run
-                // non-interactively here, but some (notably `opencode run`) block
-                // forever after bootstrap waiting on an inherited stdin that never
-                // closes. With a payload, pipe it in and close the pipe right after
-                // writing, which leaves the child seeing a normal EOF.
+                // non-interactively here, but some block forever after bootstrap
+                // waiting on an inherited stdin that never closes. With a payload,
+                // pipe it in and close the pipe right after writing, which leaves
+                // the child seeing a normal EOF.
                 .stdin(if stdin.is_some() {
                     std::process::Stdio::piped()
                 } else {
@@ -196,8 +196,8 @@ impl AgentStreamRunner for ProcessAgentStreamRunner {
             });
 
             // Buffer the log writes. Flushing to disk on every single line
-            // throttled how fast we drained opencode's stdout pipe; the pipe
-            // filled during output bursts and opencode blocked on the write,
+            // throttled how fast we drained the agent's stdout pipe; the pipe
+            // filled during output bursts and the agent blocked on the write,
             // hanging the whole run. BufWriter batches syscalls so the pipe is
             // drained promptly; we flush once at the end.
             let mut log_writer = tokio::io::BufWriter::new(log_file);

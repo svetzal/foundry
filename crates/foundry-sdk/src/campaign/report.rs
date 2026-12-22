@@ -196,7 +196,6 @@ pub fn aggregate(campaign: &Campaign, events: &[Value]) -> CampaignReport {
         let provider = p["provider"].as_str().unwrap_or_else(|| match p["agent_type"].as_str() {
             Some("claude-code") => "claude",
             Some("codex") => "codex",
-            Some("opencode") => "opencode",
             _ => "unknown",
         });
         account_session(

@@ -24,7 +24,7 @@ pub struct ChainContext {
     pub audit_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loop_context: Option<serde_json::Value>,
-    /// Per-request agent provider override (`"claude"` | `"opencode"` |
+    /// Per-request agent provider override (`"claude"` |
     /// `"codex"`). Set on the entry request and forwarded unchanged through the
     /// chain so every agent invocation in the run uses the same backend. Absent
     /// means "use the daemon's default provider".

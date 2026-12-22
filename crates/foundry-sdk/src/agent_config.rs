@@ -15,6 +15,12 @@
 //! untouched. New providers, tiers, effort levels, and replacement defaults
 //! therefore reach existing installs automatically.
 //!
+//! A provider name this build does not know never costs the operator the rest
+//! of the file. A retired provider's entry is dropped by the seed merge. Any
+//! other unknown name is probably a typo, so its entry has no effect but is
+//! written back exactly as found (see
+//! [`AgentConfigStore::unrecognised_providers`]).
+//!
 //! A provider may also declare optional per-tier `effort_caps` — a ceiling on
 //! the reasoning effort any request for that tier may use (for example
 //! `{"deep": "high", "balanced": "medium"}`). Caps are operator policy: the seed
@@ -24,12 +30,17 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::error::StoreError;
 use crate::gateway::{AgentProvider, ModelTier, ReasoningEffort};
 
 /// Current agent-config store format version.
 pub const AGENT_CONFIG_VERSION: u32 = 1;
+
+/// Providers Foundry once supported and seeded into operators' files. The seed
+/// merge deletes their entries.
+const RETIRED_PROVIDERS: [&str; 1] = ["opencode"];
 
 /// Per-provider resolution maps: tier→model id, effort→CLI token, and optional
 /// per-tier effort caps.
@@ -57,9 +68,9 @@ impl ProviderModels {
     /// The baked-in default maps for a provider — always complete for every
     /// tier and effort level.
     ///
-    /// Effort tokens reflect what each CLI accepts: opencode `--variant` and
-    /// codex `model_reasoning_effort` take the literal level; claude `--effort`
-    /// has no `minimal`/`max`, so those clamp to `low`/`high`.
+    /// Effort tokens reflect what each CLI accepts: codex
+    /// `model_reasoning_effort` has no `max`, so it clamps to `high`; claude
+    /// `--effort` has no `minimal`/`max`, so those clamp to `low`/`high`.
     pub fn default_for(provider: AgentProvider) -> Self {
         fn build(
             models: &[(ModelTier, &str)],
@@ -85,20 +96,6 @@ impl ProviderModels {
                     (ReasoningEffort::Medium, "medium"),
                     (ReasoningEffort::High, "high"),
                     (ReasoningEffort::Max, "high"),
-                ],
-            ),
-            AgentProvider::Opencode => build(
-                &[
-                    (ModelTier::Deep, "openai/gpt-5.5"),
-                    (ModelTier::Balanced, "openai/gpt-5.4"),
-                    (ModelTier::Fast, "openai/gpt-5.4-mini"),
-                ],
-                &[
-                    (ReasoningEffort::Minimal, "minimal"),
-                    (ReasoningEffort::Low, "low"),
-                    (ReasoningEffort::Medium, "medium"),
-                    (ReasoningEffort::High, "high"),
-                    (ReasoningEffort::Max, "max"),
                 ],
             ),
             // codex model_reasoning_effort accepts minimal|low|medium|high; clamp `max` to `high`.
@@ -148,12 +145,79 @@ impl ProviderModels {
 
 /// The on-disk agent model configuration — the source of truth for how abstract
 /// tiers and effort levels resolve to concrete provider model ids and tokens.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(try_from = "StoredConfig")]
 pub struct AgentConfigStore {
     /// Format version. Bumped on schema-breaking changes.
     pub version: u32,
     /// Per-provider resolution maps.
     pub providers: BTreeMap<AgentProvider, ProviderModels>,
+    /// Entries under provider names this build does not know, as found.
+    unrecognised: BTreeMap<String, Value>,
+}
+
+/// The file as read: provider names are free text until checked.
+#[derive(Deserialize)]
+struct StoredConfig {
+    version: u32,
+    providers: BTreeMap<String, Value>,
+}
+
+impl TryFrom<StoredConfig> for AgentConfigStore {
+    type Error = String;
+
+    /// A malformed entry for a known provider is an error. An entry for an
+    /// unknown provider is set aside, whatever it holds.
+    fn try_from(stored: StoredConfig) -> Result<Self, Self::Error> {
+        let mut providers = BTreeMap::new();
+        let mut unrecognised = BTreeMap::new();
+        for (name, entry) in stored.providers {
+            // Exact wire names only, so `Codex` cannot collide with `codex`.
+            match name.parse::<AgentProvider>().ok().filter(|p| p.as_str() == name) {
+                Some(provider) => {
+                    let models = serde_json::from_value(entry)
+                        .map_err(|error| format!("provider {name}: {error}"))?;
+                    providers.insert(provider, models);
+                }
+                None => {
+                    unrecognised.insert(name, entry);
+                }
+            }
+        }
+        Ok(Self {
+            version: stored.version,
+            providers,
+            unrecognised,
+        })
+    }
+}
+
+impl Serialize for AgentConfigStore {
+    /// Writes known and unrecognised providers back under one `providers` map.
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        #[serde(untagged)]
+        enum Entry<'a> {
+            Known(&'a ProviderModels),
+            Unrecognised(&'a Value),
+        }
+        #[derive(Serialize)]
+        struct Stored<'a> {
+            version: u32,
+            providers: BTreeMap<&'a str, Entry<'a>>,
+        }
+
+        let known = self.providers.iter().map(|(p, models)| (p.as_str(), Entry::Known(models)));
+        let unrecognised = self
+            .unrecognised
+            .iter()
+            .map(|(name, raw)| (name.as_str(), Entry::Unrecognised(raw)));
+        Stored {
+            version: self.version,
+            providers: known.chain(unrecognised).collect(),
+        }
+        .serialize(serializer)
+    }
 }
 
 impl AgentConfigStore {
@@ -208,18 +272,21 @@ impl AgentConfigStore {
 
     /// The canonical seed — complete default maps for every known provider.
     pub fn default_seed() -> Self {
-        let providers = [
-            AgentProvider::Claude,
-            AgentProvider::Opencode,
-            AgentProvider::Codex,
-        ]
-        .into_iter()
-        .map(|p| (p, ProviderModels::default_for(p)))
-        .collect();
+        let providers = [AgentProvider::Claude, AgentProvider::Codex]
+            .into_iter()
+            .map(|p| (p, ProviderModels::default_for(p)))
+            .collect();
         Self {
             version: AGENT_CONFIG_VERSION,
             providers,
+            unrecognised: BTreeMap::new(),
         }
+    }
+
+    /// Provider names in the file that this build does not know. Their entries
+    /// have no effect; saving the store keeps them as they were read.
+    pub fn unrecognised_providers(&self) -> impl Iterator<Item = &str> {
+        self.unrecognised.keys().map(String::as_str)
     }
 
     /// The fully-resolved maps for a provider: the baked defaults with any
@@ -239,8 +306,9 @@ impl AgentConfigStore {
     }
 }
 
-/// Seed merge: fill any provider, tier, or effort key missing from `store` and
-/// migrate retired canonical Claude model aliases to their replacements.
+/// Seed merge: fill any provider, tier, or effort key missing from `store`,
+/// drop retired providers, and migrate retired canonical Claude model aliases
+/// to their replacements.
 ///
 /// Returns `true` when anything changed (the caller should persist). Only
 /// previously shipped canonical aliases are replaced; all other hand-edited
@@ -248,11 +316,10 @@ impl AgentConfigStore {
 /// are never added, removed, or rewritten.
 pub fn merge_default_seed_into(store: &mut AgentConfigStore) -> bool {
     let mut changed = false;
-    for provider in [
-        AgentProvider::Claude,
-        AgentProvider::Opencode,
-        AgentProvider::Codex,
-    ] {
+    for retired in RETIRED_PROVIDERS {
+        changed |= store.unrecognised.remove(retired).is_some();
+    }
+    for provider in [AgentProvider::Claude, AgentProvider::Codex] {
         let defaults = ProviderModels::default_for(provider);
         let entry = store.providers.entry(provider).or_insert_with(|| {
             changed = true;
@@ -311,11 +378,7 @@ mod tests {
 
     #[test]
     fn default_for_is_complete_for_every_tier_and_effort() {
-        for provider in [
-            AgentProvider::Claude,
-            AgentProvider::Opencode,
-            AgentProvider::Codex,
-        ] {
+        for provider in [AgentProvider::Claude, AgentProvider::Codex] {
             let pm = ProviderModels::default_for(provider);
             for tier in ModelTier::ALL {
                 assert!(pm.models.contains_key(&tier), "{provider} missing tier {tier}");
@@ -336,10 +399,6 @@ mod tests {
             "claude-haiku-4-5-20251001"
         );
 
-        let oc = ProviderModels::default_for(AgentProvider::Opencode);
-        assert_eq!(oc.model(ModelTier::Deep, AgentProvider::Opencode), "openai/gpt-5.5");
-        assert_eq!(oc.model(ModelTier::Fast, AgentProvider::Opencode), "openai/gpt-5.4-mini");
-
         let codex = ProviderModels::default_for(AgentProvider::Codex);
         assert_eq!(codex.model(ModelTier::Balanced, AgentProvider::Codex), "gpt-5.4");
     }
@@ -353,10 +412,10 @@ mod tests {
     }
 
     #[test]
-    fn opencode_passes_effort_levels_through() {
-        let oc = ProviderModels::default_for(AgentProvider::Opencode);
-        assert_eq!(oc.effort_token(ReasoningEffort::Minimal, AgentProvider::Opencode), "minimal");
-        assert_eq!(oc.effort_token(ReasoningEffort::Max, AgentProvider::Opencode), "max");
+    fn codex_accepts_minimal_effort_and_clamps_max() {
+        let codex = ProviderModels::default_for(AgentProvider::Codex);
+        assert_eq!(codex.effort_token(ReasoningEffort::Minimal, AgentProvider::Codex), "minimal");
+        assert_eq!(codex.effort_token(ReasoningEffort::Max, AgentProvider::Codex), "high");
     }
 
     #[test]
@@ -378,6 +437,7 @@ mod tests {
         let store = AgentConfigStore {
             version: AGENT_CONFIG_VERSION,
             providers: BTreeMap::new(),
+            unrecognised: BTreeMap::new(),
         };
         let resolved = store.resolved(AgentProvider::Claude);
         assert_eq!(resolved.model(ModelTier::Deep, AgentProvider::Claude), "claude-opus-5");
@@ -393,6 +453,7 @@ mod tests {
         let mut store = AgentConfigStore {
             version: AGENT_CONFIG_VERSION,
             providers,
+            unrecognised: BTreeMap::new(),
         };
 
         let changed = merge_default_seed_into(&mut store);
@@ -403,7 +464,6 @@ mod tests {
         assert_eq!(store.providers[&AgentProvider::Codex].models[&ModelTier::Fast], "gpt-5.4-mini");
         // Missing providers added.
         assert!(store.providers.contains_key(&AgentProvider::Claude));
-        assert!(store.providers.contains_key(&AgentProvider::Opencode));
 
         // Idempotent: a second merge changes nothing.
         assert!(!merge_default_seed_into(&mut store));
@@ -519,7 +579,6 @@ mod tests {
         assert_eq!(codex.effort_caps.len(), 1);
         assert_eq!(codex.effort_caps[&ModelTier::Balanced], ReasoningEffort::Medium);
         assert!(store.providers[&AgentProvider::Claude].effort_caps.is_empty());
-        assert!(store.providers[&AgentProvider::Opencode].effort_caps.is_empty());
     }
 
     #[test]
@@ -531,9 +590,94 @@ mod tests {
         assert!(json.contains("\"minimal\""), "json: {json}");
         let back: AgentConfigStore = serde_json::from_str(&json).unwrap();
         assert_eq!(
-            back.resolved(AgentProvider::Opencode)
-                .model(ModelTier::Deep, AgentProvider::Opencode),
-            "openai/gpt-5.5"
+            back.resolved(AgentProvider::Codex).model(ModelTier::Deep, AgentProvider::Codex),
+            "gpt-5.5"
         );
+    }
+
+    /// A complete operator file: custom models, effort tokens and caps for both
+    /// providers, plus `extra` as a further entry under `providers`.
+    fn operator_file(extra: Option<(&str, Value)>) -> Value {
+        let mut file = serde_json::json!({
+            "version": 1,
+            "providers": {
+                "claude": {
+                    "models": {"deep": "my-opus", "balanced": "my-sonnet", "fast": "my-haiku"},
+                    "effort": {"minimal": "low", "low": "low", "medium": "high", "high": "high", "max": "max"},
+                    "effort_caps": {"deep": "high"}
+                },
+                "codex": {
+                    "models": {"deep": "gpt-6-astra", "balanced": "gpt-6.1-sol", "fast": "gpt-6-luna"},
+                    "effort": {"minimal": "minimal", "low": "low", "medium": "medium", "high": "high", "max": "xhigh"},
+                    "effort_caps": {"deep": "high", "balanced": "medium"}
+                }
+            }
+        });
+        if let Some((name, entry)) = extra {
+            file["providers"][name] = entry;
+        }
+        file
+    }
+
+    fn read(file: &Value) -> AgentConfigStore {
+        serde_json::from_str(&file.to_string()).unwrap()
+    }
+
+    #[test]
+    fn a_retired_provider_is_dropped_and_every_other_setting_is_kept() {
+        let retired = serde_json::json!({
+            "models": {"deep": "openai/gpt-5.5"},
+            "effort": {"max": "max"}
+        });
+        let mut store = read(&operator_file(Some(("opencode", retired))));
+
+        assert_eq!(
+            store
+                .resolved(AgentProvider::Codex)
+                .model(ModelTier::Deep, AgentProvider::Codex),
+            "gpt-6-astra"
+        );
+        assert!(merge_default_seed_into(&mut store), "the file must be rewritten without it");
+        assert_eq!(serde_json::to_value(&store).unwrap(), operator_file(None));
+        assert_eq!(store.unrecognised_providers().count(), 0);
+        assert!(!merge_default_seed_into(&mut store));
+    }
+
+    #[test]
+    fn an_unknown_provider_is_reported_and_costs_no_other_setting() {
+        // `Codex` is not the wire name, and its entry is not even well formed.
+        for (name, entry) in [
+            ("cluade", serde_json::json!({"models": {"deep": "my-opus"}})),
+            ("Codex", serde_json::json!({"models": {"deepest": 7}, "note": null})),
+        ] {
+            let file = operator_file(Some((name, entry)));
+            let mut store = read(&file);
+
+            assert_eq!(store.unrecognised_providers().collect::<Vec<_>>(), [name]);
+            assert!(!merge_default_seed_into(&mut store), "nothing to rewrite");
+            assert_eq!(serde_json::to_value(&store).unwrap(), file);
+        }
+    }
+
+    #[test]
+    fn an_unknown_provider_survives_a_rewrite_made_for_another_reason() {
+        let mut file =
+            operator_file(Some(("cluade", serde_json::json!({"models": {"deep": "x"}}))));
+        file["providers"].as_object_mut().unwrap().remove("claude");
+        let mut store = read(&file);
+
+        assert!(merge_default_seed_into(&mut store));
+
+        let written = serde_json::to_value(&store).unwrap();
+        assert_eq!(written["providers"]["cluade"], file["providers"]["cluade"]);
+        assert_eq!(written["providers"]["codex"], file["providers"]["codex"]);
+        assert_eq!(written["providers"]["claude"]["models"]["deep"], "claude-opus-5");
+    }
+
+    #[test]
+    fn a_malformed_entry_for_a_known_provider_is_still_an_error() {
+        let json = r#"{"version":1,"providers":{"codex":{"models":{"deepest":"x"}}}}"#;
+        let error = serde_json::from_str::<AgentConfigStore>(json).unwrap_err().to_string();
+        assert!(error.contains("provider codex"), "error: {error}");
     }
 }
