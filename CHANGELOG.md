@@ -7,6 +7,8 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.66.0] - 2026-12-22
+
 ### Removed
 
 - The OpenCode agent provider. `--agent opencode` is refused as an unknown
