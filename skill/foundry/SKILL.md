@@ -674,6 +674,13 @@ On every start `foundryd` settles each item still `running` as `failed` with the
 reason `daemon restarted`, so after a restart look in `foundry queue open` for
 work that needs re-dispatching.
 
+Failed maintenance runs and validations close themselves. The project's next
+good maintenance run settles them `landed` (`superseded by maintenance <id>,
+which completed`); a good `foundry validate` closes only failed validations. A
+run that failed over an advisory (`workflow failed; advisory <cve> is
+unresolved`) stays open until a later run's own post-push audit comes back
+clean.
+
 ### Close, cancel, hold or release an item
 
 ```bash

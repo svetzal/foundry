@@ -161,9 +161,12 @@ which is why the ledger says an item **settles** rather than completes.
 
 A workflow that fails settles `failed` with the last failed agent session's
 summary as its reason (`workflow failed: <summary>`, at most 300 characters of
-summary), so `foundry queue open` and `foundry queue show` name the cause. A
-failure that no agent session explains keeps the reason `workflow failed;
-inspect its trace`.
+summary), so `foundry queue open` and `foundry queue show` name the cause. A run
+that left an advisory unresolved, because its last audit still reported it or
+its remediation failed, settles with `workflow failed; advisory <cve> is
+unresolved` and records the advisory on the item as `unresolved_advisory`. A
+failure that neither explains keeps the reason `workflow failed; inspect its
+trace`.
 
 `landed` and `cancelled` are **terminal** — nothing more is owed.
 `preserved`, `needs_decision` and `failed` are **open** — settled, but still
@@ -217,6 +220,30 @@ no agent is. On every start `foundryd` settles each item still `running` as
 `failed`, with the reason `daemon restarted`. This is deliberate: reporting
 long-dead work as running is worse than reporting it as failed, and a failed
 item is visible in `foundry queue open` where you can decide what to do with it.
+
+### A later good run closes earlier failures
+
+When a project's maintenance run settles `landed`, Foundry also settles `landed`
+every maintenance run and every validation of that project that settled `failed`
+before the good run was submitted. The reason names the good run: `superseded by
+maintenance <id>, which completed`. A good `foundry validate` closes the
+project's earlier failed validations (`superseded by validation <id>, which
+completed`), and never a maintenance run. Each closed item emits
+`work_item_settled`.
+
+A good run does not by itself prove that an advisory is gone. A run that failed
+with an advisory unresolved closes only when the later run's own post-push audit
+(`release_tag_audited`) ran and reported nothing. A run that pushed nothing, a
+project with auditing off, and an audit with a `scan_error` are not that
+evidence, so the failure stays open.
+
+Some failed items name no cause (`workflow failed; inspect its trace`). Foundry
+reads that run's stored trace. The item closes if the trace shows no unresolved
+advisory. If the trace is gone, the item waits for a clean audit.
+
+A dry run closes nothing. `preserved` and `needs_decision` items never close
+this way, and items of other kinds (tasks, releases, remediations) stay as they
+are.
 
 ## The seven lifecycle events
 

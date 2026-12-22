@@ -23,7 +23,7 @@ use crate::time::UtcDateTime;
 use serde::{Deserialize, Serialize};
 
 use crate::error::StoreError;
-use crate::event::Event;
+use crate::event::{Event, EventType};
 use crate::payload::{TaskRunCompletedPayload, TaskVerdict};
 use crate::trunk_ci::{TrunkCiConclusion, TrunkCiState, TrunkCiWatch};
 use crate::work_source::WorkSource;
@@ -587,6 +587,12 @@ pub struct WorkItem {
     /// before the watch existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ci: Option<TrunkCiWatch>,
+    /// The advisory a `failed` run left unresolved, by its CVE id. Only a later
+    /// run whose own audit came back clean supersedes such a failure (see
+    /// [`WorkItemStore::settle_superseded_failures`]). Absent when the run
+    /// failed for another reason, and on records written before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unresolved_advisory: Option<String>,
     /// Latest owner action. Absent on records predating owner controls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operator_action: Option<WorkItemOperatorAction>,
@@ -709,6 +715,7 @@ impl WorkItem {
             continues: Vec::new(),
             follow_up: None,
             ci: None,
+            unresolved_advisory: None,
             depends_on: Vec::new(),
             not_before: None,
             pending_root: None,
@@ -735,6 +742,15 @@ impl WorkItem {
         item.queue();
         item.pending_root = Some(root);
         item
+    }
+
+    /// The type of the root event that started this item, or that will start it.
+    #[must_use]
+    pub fn root_type(&self) -> Option<&EventType> {
+        self.started_root
+            .as_ref()
+            .or(self.pending_root.as_ref())
+            .map(|root| &root.event_type)
     }
 
     /// Whether this item still occupies execution capacity. A typed task
@@ -1389,6 +1405,56 @@ impl WorkItemStore {
             applied.settled.push(item.clone());
             applied.settled.extend(self.settle_lineage(&id, commit, at));
         }
+    }
+
+    /// Settle `landed` every earlier failed run that the good run `closing_id`
+    /// supersedes, and return them in ledger order.
+    ///
+    /// The caller has already settled `closing_id` `landed`. A maintenance run
+    /// (root `project_run_started`) supersedes the project's `failed`
+    /// maintenance and `failed` validations (root `validation_requested`). A
+    /// validation supersedes only validations. Any other run supersedes
+    /// nothing. An item closes only when it settled before the closing run was
+    /// submitted and `discharged` accepts it, which is where the caller
+    /// decides whether an advisory failure has the evidence it needs.
+    ///
+    /// `preserved` and `needs_decision` items hold work or a question, so they
+    /// never close here. Pure over the loaded store, as
+    /// [`Self::settle_lineage`] is.
+    pub fn settle_superseded_failures(
+        &mut self,
+        closing_id: &str,
+        discharged: impl Fn(&WorkItem) -> bool,
+        at: UtcDateTime,
+    ) -> Vec<WorkItem> {
+        let Some(closing) = self.find(closing_id) else {
+            return Vec::new();
+        };
+        let run = match closing.root_type() {
+            Some(EventType::ProjectRunStarted) => "maintenance",
+            Some(EventType::ValidationRequested) => "validation",
+            _ => return Vec::new(),
+        };
+        let reason = format!("superseded by {run} {closing_id}, which completed");
+        let (project, submitted_at) = (closing.project.clone(), closing.submitted_at);
+        let mut settled = Vec::new();
+        for item in self.items.iter_mut().filter(|item| {
+            item.project == project
+                && item.state == WorkItemState::Failed
+                && item.settled_at.is_some_and(|settled| settled < submitted_at)
+                && match item.kind {
+                    WorkItemKind::Maintenance => run == "maintenance",
+                    WorkItemKind::Workflow => {
+                        item.root_type() == Some(&EventType::ValidationRequested)
+                    }
+                    _ => false,
+                }
+                && discharged(item)
+        }) {
+            item.settle_landed(&reason, at);
+            settled.push(item.clone());
+        }
+        settled
     }
 
     /// Every item still `running`.
@@ -2611,6 +2677,89 @@ mod tests {
         assert_eq!(store.settle_lineage("wi_two", "abc123", now()), Vec::<WorkItem>::new());
         assert_eq!(store.find("wi_failed").unwrap(), &failed);
         assert_eq!(store.find("wi_bare").unwrap(), &bare);
+    }
+
+    /// A run of `project` on a `root` event, submitted at `seconds`.
+    fn run_on(id: &str, project: &str, root: EventType, seconds: i64) -> WorkItem {
+        let kind = match root {
+            EventType::ProjectRunStarted => WorkItemKind::Maintenance,
+            _ => WorkItemKind::Workflow,
+        };
+        let mut item = run_item(kind, project, None);
+        item.id = id.to_string();
+        item.submitted_at = fixed(seconds);
+        item.started_root = Some(Event::new(
+            root,
+            project.to_string(),
+            crate::throttle::Throttle::Full,
+            serde_json::json!({}),
+        ));
+        item
+    }
+
+    fn superseded_by(closing: WorkItem, earlier: WorkItem) -> bool {
+        let id = closing.id.clone();
+        let before = earlier.clone();
+        let mut store = lineage_store(vec![earlier, closing]);
+        let settled = store.settle_superseded_failures(&id, |_| true, fixed(500));
+        assert_eq!(settled.is_empty(), store.items[0] == before, "it returns what it changed");
+        !settled.is_empty()
+    }
+
+    #[test]
+    fn only_a_failure_settled_before_the_closing_run_was_submitted_is_superseded() {
+        let nightly = |id, seconds| run_on(id, "alpha", EventType::ProjectRunStarted, seconds);
+        for (settled_at, closes) in [(99, true), (100, false), (101, false)] {
+            let mut earlier = nightly("wi_a", 1);
+            earlier.settle_failed("boom", fixed(settled_at));
+            assert_eq!(superseded_by(nightly("wi_b", 100), earlier), closes, "{settled_at}");
+        }
+    }
+
+    #[test]
+    fn owner_closed_preserved_and_undecided_runs_are_never_superseded() {
+        for state in [
+            WorkItemState::Cancelled,
+            WorkItemState::Preserved,
+            WorkItemState::NeedsDecision,
+            WorkItemState::Landed,
+        ] {
+            let mut earlier = run_on("wi_a", "alpha", EventType::ProjectRunStarted, 1);
+            earlier.settle_failed("boom", fixed(2));
+            earlier.state = state;
+            let closing = run_on("wi_b", "alpha", EventType::ProjectRunStarted, 100);
+            assert!(!superseded_by(closing, earlier), "{state:?}");
+        }
+    }
+
+    #[test]
+    fn maintenance_supersedes_validations_and_only_those_two_workflows_supersede() {
+        use EventType::{CampaignAdvanceRequested, ProjectRunStarted, ValidationRequested};
+        for (closing, earlier, project, closes) in [
+            (ProjectRunStarted, ProjectRunStarted, "alpha", true),
+            (ProjectRunStarted, ValidationRequested, "alpha", true),
+            (ProjectRunStarted, CampaignAdvanceRequested, "alpha", false),
+            (ProjectRunStarted, ProjectRunStarted, "beta", false),
+            (ValidationRequested, ValidationRequested, "alpha", true),
+            (ValidationRequested, ProjectRunStarted, "alpha", false),
+            (CampaignAdvanceRequested, CampaignAdvanceRequested, "alpha", false),
+        ] {
+            let mut failed = run_on("wi_a", project, earlier.clone(), 1);
+            failed.settle_failed("boom", fixed(2));
+            let later = run_on("wi_b", "alpha", closing.clone(), 100);
+            assert_eq!(superseded_by(later, failed), closes, "{closing} after {earlier}");
+        }
+    }
+
+    #[test]
+    fn an_unresolved_advisory_round_trips_and_older_records_read_without_one() {
+        let mut item = run_on("wi_a", "alpha", EventType::ProjectRunStarted, 1);
+        let json = serde_json::to_value(&item).unwrap();
+        assert!(json.get("unresolved_advisory").is_none(), "omitted when unset");
+        assert_eq!(serde_json::from_value::<WorkItem>(json).unwrap(), item);
+        item.unresolved_advisory = Some("CVE-1".to_string());
+        let json = serde_json::to_value(&item).unwrap();
+        assert_eq!(serde_json::from_value::<WorkItem>(json).unwrap(), item);
     }
 
     #[test]

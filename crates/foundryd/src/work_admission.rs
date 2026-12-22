@@ -9,7 +9,8 @@ use foundry_engine::admission::{Admission, ResultFuture, WorkAdmission};
 use foundry_sdk::event::{Event, EventType};
 use foundry_sdk::pacing::PacingPaths;
 use foundry_sdk::payload::{
-    ExecutionRequestedPayload, InitiativeSteeredPayload, SteeringSettlement, WorkItemEventPayload,
+    ExecutionRequestedPayload, InitiativeSteeredPayload, ReleaseTagAuditedPayload,
+    RemediationCompletedPayload, SteeringSettlement, WorkItemEventPayload,
 };
 use foundry_sdk::registry::Registry;
 use foundry_sdk::time::UtcDateTime;
@@ -250,6 +251,30 @@ impl DurableWorkAdmission {
             events.push(submitted);
         }
         Ok(())
+    }
+
+    /// Whether the ledger or the failed run's own stored result shows that
+    /// `failed` did not leave an advisory unresolved.
+    ///
+    /// A record that names an advisory did. One that carries
+    /// [`UNEXPLAINED_FAILURE`] names no cause, so its stored result is read;
+    /// when that result is gone the cause is unknown and the answer is no. A
+    /// validation never audits or remediates, and any other reason names a
+    /// cause of its own.
+    fn failed_without_advisory(&self, failed: &WorkItem) -> bool {
+        if failed.unresolved_advisory.is_some() {
+            return false;
+        }
+        if failed.reason != UNEXPLAINED_FAILURE
+            || failed.root_type() == Some(&EventType::ValidationRequested)
+        {
+            return true;
+        }
+        failed
+            .started_root
+            .as_ref()
+            .and_then(|root| self.result_writer.read(&root.id))
+            .is_some_and(|result| unresolved_advisory(&result).is_none())
     }
 
     fn stopped(&self, item: &WorkItem) -> anyhow::Result<ProcessResult> {
@@ -658,36 +683,24 @@ impl WorkAdmission for DurableWorkAdmission {
             self.result_writer.write(&root.id, result)?;
             item.execution_completed = true;
             let mut events = if item.is_running() {
-                if root.event_type == EventType::ExecutionRequested
-                    && WorkflowType::from_payload(&root.payload) == WorkflowType::Task
-                    && root.throttle.permits_mutation()
-                {
-                    item.settle_failed(
-                        "task traversal ended without typed settlement; inspect its trace",
+                settle_from_traversal(item, root, result);
+                let landed = item.state == WorkItemState::Landed;
+                let mut settled = vec![lifecycle(EventType::WorkItemSettled, item)?];
+                if landed && root.throttle.permits_mutation() {
+                    let audit_clean = audit_came_back_clean(result);
+                    for superseded in store.settle_superseded_failures(
+                        id,
+                        |failed| audit_clean || self.failed_without_advisory(failed),
                         UtcDateTime::now(),
-                    );
-                } else if let Some(settlement) = steering_settlement(root, result) {
-                    match settlement {
-                        SteeringSettlement::Landed(reason) => {
-                            item.settle_landed(&reason, UtcDateTime::now());
-                        }
-                        SteeringSettlement::Cancelled(reason) => {
-                            item.settle_cancelled(
-                                &reason,
-                                item.disposition.clone(),
-                                UtcDateTime::now(),
-                            );
-                        }
+                    ) {
+                        settled.push(lifecycle(EventType::WorkItemSettled, &superseded)?);
                     }
-                } else if workflow_succeeded(root, result) {
-                    item.settle_landed(&succeeded_reason(root, result), UtcDateTime::now());
-                } else {
-                    item.settle_failed(&failed_reason(result), UtcDateTime::now());
                 }
-                let event = lifecycle(EventType::WorkItemSettled, item)?;
                 store.save(&self.path)?;
-                self.writer.write(&event)?;
-                vec![event]
+                for event in &settled {
+                    self.writer.write(event)?;
+                }
+                settled
             } else {
                 vec![]
             };
@@ -724,6 +737,7 @@ impl WorkAdmission for DurableWorkAdmission {
                     .find_mut(id)
                     .ok_or_else(|| anyhow::anyhow!("execution owner disappeared: {id}"))?;
                 failed.execution_completed = true;
+                failed.unresolved_advisory = unresolved_advisory(result);
                 failed.settle_failed(&reason, UtcDateTime::now());
                 failed_store.save(&self.path)?;
                 Ok(())
@@ -822,10 +836,14 @@ fn succeeded_reason(root: &Event, result: &ProcessResult) -> String {
 /// Characters of an agent failure kept in a failed work item's reason.
 const FAILED_REASON_CAUSE_CHARS: usize = 300;
 
+/// The reason of a failed workflow whose cause Foundry could not name.
+const UNEXPLAINED_FAILURE: &str = "workflow failed; inspect its trace";
+
 /// Why a workflow failed, for its work item: the last agent session's own
 /// summary when that session failed (`workflow failed: agent
-/// authentication failed: Failed to authenticate: ...`), so `foundry queue
-/// show` names the cause; otherwise a pointer to the trace.
+/// authentication failed: Failed to authenticate: ...`), or the advisory the
+/// run left unresolved, so `foundry queue show` names the cause; otherwise a
+/// pointer to the trace.
 fn failed_reason(result: &ProcessResult) -> String {
     // Only the last execution: an earlier attempt's failure does not explain
     // a run whose retry finished and then failed its gates.
@@ -848,8 +866,72 @@ fn failed_reason(result: &ProcessResult) -> String {
             format!("workflow failed: {kept}…")
         }
         Some(cause) => format!("workflow failed: {cause}"),
-        None => "workflow failed; inspect its trace".to_string(),
+        None => unresolved_advisory(result).map_or_else(
+            || UNEXPLAINED_FAILURE.to_string(),
+            |cve| format!("workflow failed; advisory {cve} is unresolved"),
+        ),
     }
+}
+
+/// The advisory `result`'s run left unresolved: the one its last audit
+/// reported, or its last failed remediation was for. An audit that ran and
+/// reported nothing clears what came before it; one that could not run
+/// (`scan_error`) says nothing.
+fn unresolved_advisory(result: &ProcessResult) -> Option<String> {
+    let mut unresolved = None;
+    for event in &result.events {
+        match event.event_type {
+            EventType::ReleaseTagAudited => {
+                if let Some(audit) = audit_of(event) {
+                    if audit.vulnerable {
+                        unresolved = Some(audit.cve);
+                    } else if audit.scan_error.is_none() {
+                        unresolved = None;
+                    }
+                }
+            }
+            EventType::RemediationCompleted => {
+                if let Ok(remediation) = event.parse_payload::<RemediationCompletedPayload>()
+                    && !remediation.success
+                    && remediation.cve.is_some()
+                {
+                    unresolved = remediation.cve;
+                }
+            }
+            _ => {}
+        }
+    }
+    // The audit reports an advisory that has no CVE id as "none".
+    unresolved.map(|cve| {
+        if cve == "none" {
+            "without a CVE id".to_string()
+        } else {
+            cve
+        }
+    })
+}
+
+/// Whether the last audit of `result`'s run ran and reported nothing. A run
+/// that pushed nothing, or whose project has auditing off, has no audit and
+/// proves nothing about advisories.
+fn audit_came_back_clean(result: &ProcessResult) -> bool {
+    result
+        .events
+        .iter()
+        .rfind(|event| event.event_type == EventType::ReleaseTagAudited)
+        .and_then(audit_of)
+        .is_some_and(|audit| !audit.vulnerable && audit.scan_error.is_none())
+}
+
+fn audit_of(event: &Event) -> Option<ReleaseTagAuditedPayload> {
+    event
+        .parse_payload()
+        .inspect_err(|error| {
+            // Best-effort: an unreadable audit is not evidence either way, so
+            // the caller treats it as an audit that did not run.
+            tracing::warn!(event_id = %event.id, %error, "unreadable release_tag_audited payload");
+        })
+        .ok()
 }
 
 /// Why a campaign advance stood down without forming, read off its last
@@ -915,6 +997,33 @@ fn workflow_succeeded(root: &Event, result: &ProcessResult) -> bool {
         .map_or(&result.block_executions[..0], |at| &result.block_executions[at + 1..]);
     after_terminal.iter().all(|block| block.success)
         && !result.events[last + 1..].iter().any(reports_failure)
+}
+
+/// Settle the running `item` from what its whole traversal reported.
+fn settle_from_traversal(item: &mut WorkItem, root: &Event, result: &ProcessResult) {
+    if root.event_type == EventType::ExecutionRequested
+        && WorkflowType::from_payload(&root.payload) == WorkflowType::Task
+        && root.throttle.permits_mutation()
+    {
+        item.settle_failed(
+            "task traversal ended without typed settlement; inspect its trace",
+            UtcDateTime::now(),
+        );
+    } else if let Some(settlement) = steering_settlement(root, result) {
+        match settlement {
+            SteeringSettlement::Landed(reason) => {
+                item.settle_landed(&reason, UtcDateTime::now());
+            }
+            SteeringSettlement::Cancelled(reason) => {
+                item.settle_cancelled(&reason, item.disposition.clone(), UtcDateTime::now());
+            }
+        }
+    } else if workflow_succeeded(root, result) {
+        item.settle_landed(&succeeded_reason(root, result), UtcDateTime::now());
+    } else {
+        item.unresolved_advisory = unresolved_advisory(result);
+        item.settle_failed(&failed_reason(result), UtcDateTime::now());
+    }
 }
 
 /// The settlement a steer's own outcome decides, when its workflow succeeded.
@@ -2138,6 +2247,227 @@ mod tests {
         let reason = failed_reason(&result(vec![execution(Some(&long))]));
         assert_eq!(reason.chars().count(), "workflow failed: ".len() + 300 + 1);
         assert!(reason.ends_with('…'));
+    }
+
+    #[test]
+    fn a_failed_remediation_names_its_advisory_and_a_later_clean_audit_clears_it() {
+        let result = |events| ProcessResult {
+            events,
+            block_executions: vec![],
+            total_duration_ms: 0,
+        };
+        let failed = result(vec![audit("CVE-1", true, None), remediation("CVE-1", false)]);
+        assert_eq!(failed_reason(&failed), "workflow failed; advisory CVE-1 is unresolved");
+        assert_eq!(unresolved_advisory(&failed).as_deref(), Some("CVE-1"));
+
+        let unpushed = result(vec![audit("CVE-1", true, None), remediation("CVE-1", true)]);
+        assert_eq!(
+            unresolved_advisory(&unpushed).as_deref(),
+            Some("CVE-1"),
+            "a fix no later audit saw is not proved on trunk"
+        );
+        let rescanned = |later| {
+            unresolved_advisory(&result(vec![
+                audit("CVE-1", true, None),
+                remediation("CVE-1", true),
+                later,
+            ]))
+        };
+        assert_eq!(rescanned(audit("none", false, None)), None);
+        assert_eq!(
+            rescanned(audit("none", false, Some("no scanner"))).as_deref(),
+            Some("CVE-1"),
+            "a scan that did not run clears nothing"
+        );
+        assert_eq!(
+            failed_reason(&result(vec![audit("none", true, None)])),
+            "workflow failed; advisory without a CVE id is unresolved"
+        );
+    }
+
+    fn audit(cve: &str, vulnerable: bool, scan_error: Option<&str>) -> Event {
+        let payload = ReleaseTagAuditedPayload {
+            project: "alpha".into(),
+            cve: cve.into(),
+            tag: String::new(),
+            vulnerable,
+            dirty: Some(false),
+            scan_error: scan_error.map(str::to_string),
+        };
+        Event::new(
+            EventType::ReleaseTagAudited,
+            "alpha".into(),
+            Throttle::Full,
+            Event::serialize_payload(&payload).expect("payload"),
+        )
+    }
+
+    fn remediation(cve: &str, success: bool) -> Event {
+        Event::new(
+            EventType::RemediationCompleted,
+            "alpha".into(),
+            Throttle::Full,
+            serde_json::json!({"cve": cve, "success": success}),
+        )
+    }
+
+    /// Seed a run of `project` that settled `failed` a day ago, on its root.
+    fn seed_failed(h: &Harness, kind: EventType, project: &str, reason: &str) -> WorkItem {
+        let yesterday = UtcDateTime::now() - foundry_sdk::time::days(1);
+        let root = root(kind, project);
+        let mut item = h.policy.planned(&root).expect("plan").expect("admitted kind");
+        item.submitted_at = yesterday;
+        item.start(yesterday);
+        item.started_root = Some(root);
+        item.execution_completed = true;
+        item.settle_failed(reason, yesterday);
+        let _gate = ledger_write_gate().lock().expect("gate");
+        let mut store = h.policy.store().expect("store");
+        store.upsert(item.clone());
+        store.save(&h.policy.path).expect("seed");
+        item
+    }
+
+    /// Admit, start and complete one run of `alpha` whose traversal emitted
+    /// `events`. Returns its item id and the lifecycle events it announced.
+    fn finish_run(h: &Harness, request: &Event, events: Vec<Event>) -> (String, Vec<Event>) {
+        let (id, started) = start_admitted(h, request);
+        let result = ProcessResult {
+            events,
+            block_executions: vec![block("Run", true, &[])],
+            total_duration_ms: 0,
+        };
+        (id, h.policy.complete(&started, &result).expect("complete"))
+    }
+
+    fn state_of(h: &Harness, id: &str) -> WorkItemState {
+        h.policy.store().expect("store").find(id).expect("item").state
+    }
+
+    #[test]
+    fn a_good_nightly_lands_the_projects_earlier_failures_and_announces_each() {
+        let h = Harness::new(false);
+        let nightly = seed_failed(&h, EventType::ProjectRunStarted, "alpha", "daemon restarted");
+        let validation =
+            seed_failed(&h, EventType::ValidationRequested, "alpha", UNEXPLAINED_FAILURE);
+        let other = seed_failed(&h, EventType::ProjectRunStarted, "beta", "daemon restarted");
+        let release = seed_failed(&h, EventType::ReleaseRequested, "alpha", "daemon restarted");
+        let (request, completed) = nightly_run(true);
+
+        let (id, events) = finish_run(&h, &request, vec![completed]);
+
+        let settled: Vec<_> =
+            events.iter().map(|event| event.payload["item_id"].as_str().unwrap()).collect();
+        assert_eq!(settled, vec![id.as_str(), nightly.id.as_str(), validation.id.as_str()]);
+        assert!(events.iter().all(|event| event.event_type == EventType::WorkItemSettled));
+        let store = h.policy.store().expect("store");
+        for closed in [&nightly.id, &validation.id] {
+            let item = store.find(closed).expect("item");
+            assert_eq!(item.state, WorkItemState::Landed);
+            assert_eq!(item.reason, format!("superseded by maintenance {id}, which completed"));
+        }
+        assert_eq!(state_of(&h, &other.id), WorkItemState::Failed);
+        assert_eq!(state_of(&h, &release.id), WorkItemState::Failed);
+        let logged = foundry_sdk::work_item_events::read_work_item_events(
+            &h.dir.path().join("events"),
+            &nightly.id,
+        )
+        .expect("event log");
+        assert_eq!(logged.len(), 1, "the closure is in the durable log");
+    }
+
+    #[test]
+    fn a_good_validation_lands_earlier_failed_validations_and_no_maintenance() {
+        let h = Harness::new(false);
+        let nightly = seed_failed(&h, EventType::ProjectRunStarted, "alpha", "daemon restarted");
+        let validation =
+            seed_failed(&h, EventType::ValidationRequested, "alpha", UNEXPLAINED_FAILURE);
+
+        let (id, _) = finish_run(&h, &root(EventType::ValidationRequested, "alpha"), vec![]);
+
+        assert_eq!(state_of(&h, &nightly.id), WorkItemState::Failed);
+        let store = h.policy.store().expect("store");
+        assert_eq!(
+            store.find(&validation.id).expect("item").reason,
+            format!("superseded by validation {id}, which completed")
+        );
+    }
+
+    #[test]
+    fn a_failed_or_dry_run_closes_nothing() {
+        let h = Harness::new(false);
+        let earlier = seed_failed(&h, EventType::ProjectRunStarted, "alpha", "daemon restarted");
+        let (request, completed) = nightly_run(false);
+        finish_run(&h, &request, vec![completed]);
+        assert_eq!(state_of(&h, &earlier.id), WorkItemState::Failed, "the later run failed too");
+
+        let (mut request, completed) = nightly_run(true);
+        request.throttle = Throttle::DryRun;
+        let (id, events) = finish_run(&h, &request, vec![completed]);
+        assert_eq!(state_of(&h, &id), WorkItemState::Landed);
+        assert_eq!(events.len(), 1);
+        assert_eq!(state_of(&h, &earlier.id), WorkItemState::Failed, "a dry run proves nothing");
+    }
+
+    #[test]
+    fn an_advisory_failure_closes_only_on_a_later_runs_clean_audit() {
+        let h = Harness::new(false);
+        let (request, completed) = nightly_run(true);
+        let (failed, _) = finish_run(
+            &h,
+            &request,
+            vec![
+                completed.clone(),
+                audit("CVE-2026-140097", true, None),
+                remediation("CVE-2026-140097", false),
+            ],
+        );
+        let item = h.policy.store().expect("store").find(&failed).expect("item").clone();
+        assert_eq!(item.state, WorkItemState::Failed);
+        assert_eq!(item.unresolved_advisory.as_deref(), Some("CVE-2026-140097"));
+
+        for (audits, why) in [
+            (vec![], "the audit did not run"),
+            (vec![audit("none", false, Some("no scanner"))], "the audit errored"),
+            (vec![audit("CVE-2026-140097", true, None)], "still vulnerable"),
+        ] {
+            let mut events = vec![completed.clone()];
+            events.extend(audits);
+            let (id, _) = finish_run(&h, &nightly_run(true).0, events);
+            assert_eq!(state_of(&h, &id), WorkItemState::Landed);
+            assert_eq!(state_of(&h, &failed), WorkItemState::Failed, "{why}");
+        }
+
+        finish_run(&h, &nightly_run(true).0, vec![completed, audit("none", false, None)]);
+        assert_eq!(state_of(&h, &failed), WorkItemState::Landed);
+    }
+
+    #[test]
+    fn an_unexplained_failure_closes_on_its_stored_result_or_on_a_clean_audit() {
+        let h = Harness::new(false);
+        let store_result = |item: &WorkItem, events| {
+            let root = item.started_root.as_ref().expect("root");
+            let result = ProcessResult {
+                events,
+                block_executions: vec![],
+                total_duration_ms: 0,
+            };
+            h.policy.result_writer.write(&root.id, &result).expect("stored result");
+        };
+        let seed = || seed_failed(&h, EventType::ProjectRunStarted, "alpha", UNEXPLAINED_FAILURE);
+        let (gates, advisory, unknown) = (seed(), seed(), seed());
+        let (request, completed) = nightly_run(true);
+        store_result(&gates, vec![nightly_run(false).1]);
+        store_result(&advisory, vec![completed.clone(), remediation("CVE-1", false)]);
+
+        finish_run(&h, &request, vec![completed.clone()]);
+        assert_eq!(state_of(&h, &gates.id), WorkItemState::Landed, "not an advisory failure");
+        assert_eq!(state_of(&h, &advisory.id), WorkItemState::Failed);
+        assert_eq!(state_of(&h, &unknown.id), WorkItemState::Failed, "its cause is unknown");
+
+        finish_run(&h, &nightly_run(true).0, vec![completed, audit("none", false, None)]);
+        assert_eq!(state_of(&h, &advisory.id), WorkItemState::Landed);
+        assert_eq!(state_of(&h, &unknown.id), WorkItemState::Landed);
     }
 
     #[test]

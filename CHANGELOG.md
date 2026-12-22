@@ -7,6 +7,18 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- A good nightly run closes the project's earlier failed ones. When a
+  maintenance run settles `landed`, every maintenance run and validation of the
+  same project that failed before it was submitted settles `landed` too, with a
+  reason that names the run. A good `foundry validate` closes earlier failed
+  validations. A run that failed over an unresolved advisory closes only when
+  the later run's own audit ran and came back clean.
+- A run that leaves an advisory unresolved names it in its reason
+  (`workflow failed; advisory CVE-... is unresolved`) and records it on the
+  item as `unresolved_advisory`.
+
 ## [0.64.2] - 2026-12-21
 
 ### Fixed

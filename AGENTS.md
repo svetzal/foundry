@@ -597,6 +597,17 @@ a dependency-blocked `needs_decision` item (never started, still holding its
 root) once every dependency is landed, waiting or running
 (`pacing::revivable_dependents`), and announces `work_item_released`.
 
+A good run closes the project's earlier failures. When `DurableWorkAdmission::complete`
+settles a `project_run_started` item `landed`, it also settles the project's
+`failed` maintenance items and `failed` `validation_requested` items that
+settled before the run was submitted; a good validation closes only
+validations; a dry run closes nothing (`WorkItemStore::settle_superseded_failures`).
+A failing run records the advisory it left open in `WorkItem::unresolved_advisory`.
+Such an item closes only when the closing run's last `release_tag_audited` has
+`vulnerable: false` and no `scan_error`. An item with the reason `workflow
+failed; inspect its trace` is judged from its stored process result, and counts
+as an advisory failure when that result is gone.
+
 Foundry, never the agent, watches trunk CI after landing. `SettleWorkItem`
 records `ci: pending` (`foundry_sdk::trunk_ci::TrunkCiWatch`) on the run's own
 item when it lands at a commit and its project has a registered GitHub `repo`;
