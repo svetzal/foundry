@@ -356,6 +356,62 @@ async fn red_trunk_ci_opens_a_failed_follow_up_that_a_later_green_landing_settle
 }
 
 #[tokio::test]
+async fn a_fix_pushed_by_someone_else_settles_the_red_follow_up_and_what_it_continues() {
+    let f = Fixture::new();
+    let task = running("wi_task", None);
+    f.add(task.clone());
+    f.land(&task, "c1c1c1c1c1", None).await;
+    let on =
+        |id: u64, workflow: &str, commit: &str, conclusion: &str| foundry_sdk::trunk_ci::CiRun {
+            workflow_name: workflow.into(),
+            head_sha: commit.into(),
+            ..run(id, "completed", conclusion)
+        };
+    let red_run = on(41, "CI", "c1c1c1c1c1", "failure");
+    f.github.set_runs("c1c1c1c1c1", vec![red_run.clone()]);
+    f.watch_age("wi_task", 5);
+    let red = f.watcher().tick().await.opened.remove(0);
+    let mut attempt = running("wi_attempt", None);
+    attempt.settle_failed("needs another look", UtcDateTime::now());
+    f.add(attempt);
+    let mut store = f.ledger();
+    let follow_up = store.items.iter_mut().find(|item| item.id == red.id).unwrap();
+    follow_up.continues = vec!["wi_attempt".into()];
+    store.save(&f.store_path).unwrap();
+
+    // Nobody dispatched a fix through Foundry. Only the docs workflow ran on
+    // the next push, which says nothing about the red one.
+    f.github
+        .set_branch_runs("main", vec![on(42, "Docs", "d2d2d2d2d2", "success"), red_run.clone()]);
+    assert_eq!(f.watcher().tick().await.settled, Vec::<WorkItem>::new());
+    assert_eq!(f.item(&red.id).state, WorkItemState::Failed);
+
+    f.github
+        .set_branch_runs("main", vec![on(43, "CI", "e3e3e3e3e3", "success"), red_run]);
+    let green = f.watcher().tick().await;
+
+    assert_eq!(
+        green.settled.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+        vec![red.id.as_str(), "wi_attempt"]
+    );
+    assert_eq!(f.item(&red.id).reason, "trunk CI green at e3e3e3e3e3");
+    assert!(f.open_items().await.is_empty(), "nothing open any more");
+    let logged = super::campaign_carry_test::logged_events(&f.dir.path().join("events"));
+    for id in [red.id.as_str(), "wi_attempt"] {
+        assert_eq!(
+            logged
+                .iter()
+                .filter(|event| event.event_type == EventType::WorkItemSettled
+                    && event.payload["item_id"] == id
+                    && event.payload["state"] == "landed")
+                .count(),
+            1,
+            "{id} announced once"
+        );
+    }
+}
+
+#[tokio::test]
 async fn no_run_waits_out_the_grace_and_a_run_still_going_after_two_hours_is_unavailable() {
     let f = Fixture::new();
     let quiet = running("wi_quiet", None);

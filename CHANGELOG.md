@@ -18,6 +18,11 @@ project adheres to [Semantic Versioning](https://semver.org/).
 - A run that leaves an advisory unresolved names it in its reason
   (`workflow failed; advisory CVE-... is unresolved`) and records it on the
   item as `unresolved_advisory`.
+- A green branch closes a red trunk CI item, whoever pushed the fix. The daemon
+  checks each branch that has an open trunk CI follow-up when it starts and
+  every 15 minutes, and settles the follow-up once every workflow that went red
+  has passed again. A newer commit that did not run the red workflow proves
+  nothing.
 
 ## [0.64.2] - 2026-12-21
 

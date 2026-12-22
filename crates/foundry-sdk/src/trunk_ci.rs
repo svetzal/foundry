@@ -134,7 +134,8 @@ impl TrunkCiWatch {
 }
 
 /// One CI run GitHub reports for a commit, as `gh run list --json
-/// databaseId,status,conclusion,workflowName,url,event,headBranch` prints it.
+/// databaseId,status,conclusion,workflowName,url,event,headBranch,headSha`
+/// prints it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CiRun {
@@ -157,11 +158,24 @@ pub struct CiRun {
     /// The branch the run was for.
     #[serde(default)]
     pub head_branch: String,
+    /// The commit the run was for.
+    #[serde(default)]
+    pub head_sha: String,
 }
 
 impl CiRun {
     fn is_completed(&self) -> bool {
         self.status == "completed"
+    }
+
+    fn is_red(&self) -> bool {
+        self.is_completed() && FAILED_CONCLUSIONS.contains(&self.conclusion.as_str())
+    }
+
+    /// Whether the run judged its commit: it finished, and not by being
+    /// cancelled, skipped or overtaken.
+    fn is_judgement(&self) -> bool {
+        self.is_completed() && !IGNORED_CONCLUSIONS.contains(&self.conclusion.as_str())
     }
 }
 
@@ -231,11 +245,8 @@ pub fn conclude(
         .filter(|run| run.head_branch == branch)
         .filter(|run| !IGNORED_CONCLUSIONS.contains(&run.conclusion.as_str()))
         .collect();
-    let failed: Vec<CiRun> = relevant
-        .iter()
-        .filter(|run| run.is_completed() && FAILED_CONCLUSIONS.contains(&run.conclusion.as_str()))
-        .map(|run| (*run).clone())
-        .collect();
+    let failed: Vec<CiRun> =
+        relevant.iter().filter(|run| run.is_red()).map(|run| (*run).clone()).collect();
     if !failed.is_empty() {
         return CiVerdict::Failed { runs: failed };
     }
@@ -276,6 +287,57 @@ pub fn conclude(
     } else {
         CiVerdict::Pending { detail: None }
     }
+}
+
+/// The id of the run a run page belongs to
+/// (`https://github.com/<repo>/actions/runs/<id>`).
+#[must_use]
+pub fn run_id(run_url: &str) -> Option<u64> {
+    let (_, tail) = run_url.split_once("/actions/runs/")?;
+    tail.split('/').next()?.parse().ok()
+}
+
+/// The commit at which `red`'s branch went green again, or `None` while the
+/// `runs` GitHub reports for the branch do not prove that it did.
+///
+/// What must recover is every workflow that was red at `red`'s commit: the one
+/// `red` records by its run, and any other that `runs` shows red there. Each
+/// must have passed in its newest run that reached a judgement, no older than
+/// the recorded red run. A newer commit where a workflow did not run, was
+/// skipped or cancelled, or is still running therefore proves nothing, and a
+/// newer red outweighs an older green. GitHub's run ids only grow, so they
+/// order the runs; a re-run keeps its id.
+///
+/// Pull request runs are ignored: a fork's branch can share this one's name.
+/// `runs` must include the recorded red run, which names its workflow.
+#[must_use]
+pub fn recovered_at(runs: &[CiRun], red: &TrunkCiWatch) -> Option<String> {
+    let red_id = run_id(red.run_url.as_deref()?)?;
+    let on_branch: Vec<&CiRun> = runs
+        .iter()
+        .filter(|run| run.head_branch == red.branch && !run.event.starts_with("pull_request"))
+        .collect();
+    let recorded = on_branch.iter().find(|run| run.database_id == red_id)?;
+    let went_red = on_branch
+        .iter()
+        .filter(|run| run.head_sha == red.commit && run.is_red())
+        .chain([recorded])
+        .map(|run| run.workflow_name.as_str());
+    let mut green: Option<&CiRun> = None;
+    for workflow in went_red {
+        let newest = on_branch
+            .iter()
+            .filter(|run| run.workflow_name == workflow && run.database_id >= red_id)
+            .filter(|run| run.is_judgement())
+            .max_by_key(|run| run.database_id)?;
+        if !PASSED_CONCLUSIONS.contains(&newest.conclusion.as_str()) {
+            return None;
+        }
+        if green.is_none_or(|green| newest.database_id > green.database_id) {
+            green = Some(newest);
+        }
+    }
+    green.map(|run| run.head_sha.clone()).filter(|commit| !commit.is_empty())
 }
 
 /// A concluded (or still pending) watch, with the failure evidence a red one
@@ -333,7 +395,113 @@ mod tests {
             url: "https://github.com/o/r/actions/runs/7".to_string(),
             event: "push".to_string(),
             head_branch: "main".to_string(),
+            head_sha: "aaaaaaa1".to_string(),
         }
+    }
+
+    /// Run `id` of `workflow` on `commit`, completed with `conclusion`.
+    fn on(id: u64, workflow: &str, commit: &str, conclusion: &str) -> CiRun {
+        CiRun {
+            database_id: id,
+            workflow_name: workflow.to_string(),
+            head_sha: commit.to_string(),
+            ..run("completed", conclusion)
+        }
+    }
+
+    /// `runs` beside the recorded red: run 7 of `CI` on `aaaaaaa1`.
+    fn recovered(runs: &[CiRun]) -> Option<String> {
+        let mut red = TrunkCiWatch::pending("o/r", "main", "aaaaaaa1", at(0));
+        red.state = TrunkCiState::Failed;
+        red.run_url = Some("https://github.com/o/r/actions/runs/7".to_string());
+        let mut all = vec![on(7, "CI", "aaaaaaa1", "failure")];
+        all.extend_from_slice(runs);
+        recovered_at(&all, &red)
+    }
+
+    #[test]
+    fn the_branch_recovers_where_the_red_workflow_next_passed() {
+        assert_eq!(recovered(&[on(9, "CI", "bbbbbbb2", "success")]).as_deref(), Some("bbbbbbb2"));
+        assert_eq!(
+            recovered(&[
+                on(8, "CI", "bbbbbbb2", "failure"),
+                on(9, "CI", "ccccccc3", "success"),
+                on(10, "CI", "ddddddd4", "skipped"),
+            ])
+            .as_deref(),
+            Some("ccccccc3"),
+            "a red between them is over, and a skipped run after it says nothing"
+        );
+        let mut running = on(11, "CI", "ddddddd4", "");
+        running.status = "in_progress".to_string();
+        assert_eq!(
+            recovered(&[on(9, "CI", "ccccccc3", "success"), running]).as_deref(),
+            Some("ccccccc3")
+        );
+    }
+
+    #[test]
+    fn a_newer_commit_proves_nothing_unless_the_red_workflow_passed_there() {
+        let mut running = on(9, "CI", "bbbbbbb2", "");
+        running.status = "in_progress".to_string();
+        let mut fork = on(9, "CI", "bbbbbbb2", "success");
+        fork.event = "pull_request".to_string();
+        let mut elsewhere = on(9, "CI", "bbbbbbb2", "success");
+        elsewhere.head_branch = "feature".to_string();
+        for (runs, why) in [
+            (vec![], "nothing newer"),
+            (vec![on(9, "Docs", "bbbbbbb2", "success")], "the red workflow did not run"),
+            (vec![on(9, "CI", "bbbbbbb2", "skipped")], "it was skipped"),
+            (vec![on(9, "CI", "bbbbbbb2", "cancelled")], "it was cancelled"),
+            (vec![on(9, "CI", "bbbbbbb2", "mystery")], "its conclusion is unknown"),
+            (vec![running], "it is still running"),
+            (vec![fork], "it ran for a pull request"),
+            (vec![elsewhere], "it ran on another branch"),
+            (vec![on(5, "CI", "0000000", "success")], "it passed before the red"),
+            (
+                vec![
+                    on(8, "CI", "bbbbbbb2", "success"),
+                    on(9, "CI", "ccccccc3", "failure"),
+                ],
+                "red again on a newer commit",
+            ),
+        ] {
+            assert_eq!(recovered(&runs), None, "{why}");
+        }
+    }
+
+    #[test]
+    fn every_workflow_red_at_the_commit_must_recover() {
+        let lint_red = on(8, "Lint", "aaaaaaa1", "failure");
+        let ci_green = on(9, "CI", "bbbbbbb2", "success");
+        assert_eq!(recovered(&[lint_red.clone(), ci_green.clone()]), None);
+        assert_eq!(
+            recovered(&[lint_red, ci_green, on(10, "Lint", "bbbbbbb2", "success")]).as_deref(),
+            Some("bbbbbbb2")
+        );
+    }
+
+    #[test]
+    fn a_rerun_of_the_red_run_that_passed_recovers_its_own_commit() {
+        let mut red = TrunkCiWatch::pending("o/r", "main", "aaaaaaa1", at(0));
+        red.run_url = Some("https://github.com/o/r/actions/runs/7".to_string());
+        let mut rerun = on(7, "CI", "aaaaaaa1", "success");
+        assert_eq!(recovered_at(&[rerun.clone()], &red).as_deref(), Some("aaaaaaa1"));
+        rerun.status = "in_progress".to_string();
+        rerun.conclusion = String::new();
+        let older = on(5, "CI", "0000000", "success");
+        assert_eq!(recovered_at(&[older, rerun], &red), None, "the re-run has not finished");
+    }
+
+    #[test]
+    fn a_red_whose_workflow_is_unknown_never_recovers() {
+        let green = [on(9, "CI", "bbbbbbb2", "success")];
+        let mut red = TrunkCiWatch::pending("o/r", "main", "aaaaaaa1", at(0));
+        assert_eq!(recovered_at(&green, &red), None, "no run was recorded");
+        red.run_url = Some("https://github.com/o/r/actions/runs/7".to_string());
+        assert_eq!(recovered_at(&green, &red), None, "the recorded run is not listed");
+        assert_eq!(run_id("https://github.com/o/r/actions/runs/7/job/8"), Some(7));
+        assert_eq!(run_id("https://ci.example/7"), None);
     }
 
     fn verdict(runs: &[CiRun], minutes: i64) -> CiVerdict {

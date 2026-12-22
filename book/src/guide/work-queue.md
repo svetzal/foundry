@@ -631,6 +631,17 @@ recorded without a follow-up, because trunk is green again.
 A `passed` watch settles every open trunk CI follow-up of the project that an
 earlier landing opened: `landed`, reason `trunk CI green at <commit>`.
 
+The fix does not have to come through Foundry. For each branch with an open
+trunk CI follow-up, the watcher also asks GitHub for the branch's newest runs
+(`gh run list --branch`), when the daemon starts and at most every 15 minutes
+after that. The follow-up settles the same way once every workflow that went
+red has passed again in its newest completed run. A newer commit where that
+workflow did not run, was skipped or cancelled, or is still running proves
+nothing, and a newer red keeps the follow-up open even if an older run passed.
+A re-run of the red run that passes also counts. The rule reads whole
+workflows: a job that a green workflow skipped counts as passed. When GitHub
+cannot be read, the follow-up stays open and the daemon logs a warning.
+
 `foundry queue show` prints a watched item's CI on one line, then any detail
 and follow-up:
 

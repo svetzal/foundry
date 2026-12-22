@@ -241,7 +241,8 @@ on the landed commit (`ci` on the item: `pending`, then `passed`, `failed`,
 `no_run` after 15 min without a run, or `unavailable` after 2 h). Red opens a
 `follow_up` with `obligation: trunk_ci` in `failed`, holding the failing jobs
 and the failed-log tail (`queue open`, `queue show`); a later green landing
-settles it. A campaign stands down (`awaiting trunk CI on <commit>`) while its
+settles it, and so does any push after which the red workflows pass (the branch
+is checked at daemon start and every 15 minutes). A campaign stands down (`awaiting trunk CI on <commit>`) while its
 project's CI is pending and re-advances when it concludes; while CI is red,
 formation's `done` becomes a fix cycle and `campaign complete` is refused. Task
 agents never push or watch CI. Every other

@@ -25,6 +25,10 @@ pub trait TrunkCiGateway: Send + Sync {
     /// Every CI run GitHub records for `commit` on `repo` (`owner/name`).
     fn runs_for_commit<'a>(&'a self, repo: &'a str, commit: &'a str) -> CiFuture<'a, Vec<CiRun>>;
 
+    /// The newest 100 CI runs GitHub records for `branch` on
+    /// `repo`, whatever their commit.
+    fn runs_on_branch<'a>(&'a self, repo: &'a str, branch: &'a str) -> CiFuture<'a, Vec<CiRun>>;
+
     /// The names of run `run_id`'s jobs that concluded `failure`, `timed_out`
     /// or `startup_failure`.
     fn failed_jobs<'a>(&'a self, repo: &'a str, run_id: u64) -> CiFuture<'a, Vec<String>>;
@@ -33,6 +37,12 @@ pub trait TrunkCiGateway: Send + Sync {
     /// [`LOG_TAIL_LINES`] lines, at most [`LOG_TAIL_BYTES`].
     fn failed_log_tail<'a>(&'a self, repo: &'a str, run_id: u64) -> CiFuture<'a, String>;
 }
+
+/// How many of a branch's newest runs one request reads.
+const BRANCH_RUNS: &str = "100";
+
+/// The run fields [`CiRun`] reads.
+const RUN_FIELDS: &str = "databaseId,status,conclusion,workflowName,url,event,headBranch,headSha";
 
 /// How many lines of a failed-job log a red watch keeps.
 pub const LOG_TAIL_LINES: usize = 80;
@@ -76,14 +86,7 @@ impl GhTrunkCiGateway {
 #[must_use]
 pub fn runs_args<'a>(repo: &'a str, commit: &'a str) -> Vec<&'a str> {
     vec![
-        "run",
-        "list",
-        "--repo",
-        repo,
-        "--commit",
-        commit,
-        "--json",
-        "databaseId,status,conclusion,workflowName,url,event,headBranch",
+        "run", "list", "--repo", repo, "--commit", commit, "--json", RUN_FIELDS,
     ]
 }
 
@@ -143,6 +146,24 @@ impl TrunkCiGateway for GhTrunkCiGateway {
         Box::pin(async move { parse_runs(&self.gh(&runs_args(repo, commit)).await?) })
     }
 
+    fn runs_on_branch<'a>(&'a self, repo: &'a str, branch: &'a str) -> CiFuture<'a, Vec<CiRun>> {
+        Box::pin(async move {
+            let args = [
+                "run",
+                "list",
+                "--repo",
+                repo,
+                "--branch",
+                branch,
+                "--limit",
+                BRANCH_RUNS,
+                "--json",
+                RUN_FIELDS,
+            ];
+            parse_runs(&self.gh(&args).await?)
+        })
+    }
+
     fn failed_jobs<'a>(&'a self, repo: &'a str, run_id: u64) -> CiFuture<'a, Vec<String>> {
         Box::pin(async move {
             let id = run_id.to_string();
@@ -195,6 +216,16 @@ impl FakeTrunkCiGateway {
         self.runs.lock().unwrap().insert(commit.to_string(), Err(error.to_string()));
     }
 
+    /// Report `runs` for `branch` from now on.
+    pub fn set_branch_runs(&self, branch: &str, runs: Vec<CiRun>) {
+        self.set_runs(branch, runs);
+    }
+
+    /// Fail every request for `branch`'s runs with `error` from now on.
+    pub fn fail_branch_runs(&self, branch: &str, error: &str) {
+        self.fail_runs(branch, error);
+    }
+
     /// Report `jobs` as run `run_id`'s failed jobs.
     pub fn set_failed_jobs(&self, run_id: u64, jobs: &[&str]) {
         self.jobs
@@ -224,6 +255,7 @@ impl FakeTrunkCiGateway {
             url: format!("https://github.com/o/r/actions/runs/{id}"),
             event: "push".to_string(),
             head_branch: branch.to_string(),
+            head_sha: String::new(),
         }
     }
 }
@@ -237,6 +269,12 @@ impl TrunkCiGateway for FakeTrunkCiGateway {
     fn runs_for_commit<'a>(&'a self, repo: &'a str, commit: &'a str) -> CiFuture<'a, Vec<CiRun>> {
         self.calls.lock().unwrap().push(format!("runs {repo} {commit}"));
         let answer = self.runs.lock().unwrap().get(commit).cloned().unwrap_or(Ok(Vec::new()));
+        Box::pin(async move { answer.map_err(|error| anyhow::anyhow!(error)) })
+    }
+
+    fn runs_on_branch<'a>(&'a self, repo: &'a str, branch: &'a str) -> CiFuture<'a, Vec<CiRun>> {
+        self.calls.lock().unwrap().push(format!("branch {repo} {branch}"));
+        let answer = self.runs.lock().unwrap().get(branch).cloned().unwrap_or(Ok(Vec::new()));
         Box::pin(async move { answer.map_err(|error| anyhow::anyhow!(error)) })
     }
 
@@ -294,10 +332,30 @@ mod tests {
                 "--commit",
                 "abc123",
                 "--json",
-                "databaseId,status,conclusion,workflowName,url,event,headBranch"
+                "databaseId,status,conclusion,workflowName,url,event,headBranch,headSha"
             ]
         );
         assert_eq!(call.timeout, Some(GH_TIMEOUT));
+    }
+
+    #[tokio::test]
+    async fn runs_on_a_branch_ask_gh_once_for_its_newest_runs_with_their_commits() {
+        let shell = FakeShellGateway::always(ok(
+            r#"[{"databaseId":9,"status":"completed","conclusion":"success","workflowName":"CI",
+                "url":"https://ci/9","event":"push","headBranch":"main","headSha":"abc123"}]"#,
+        ));
+        let gateway = GhTrunkCiGateway::new(shell.clone());
+
+        let runs = gateway.runs_on_branch("o/r", "main").await.unwrap();
+
+        assert_eq!(runs[0].head_sha, "abc123");
+        let calls = shell.invocations();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].args.join(" "),
+            "run list --repo o/r --branch main --limit 100 --json \
+             databaseId,status,conclusion,workflowName,url,event,headBranch,headSha"
+        );
     }
 
     #[tokio::test]

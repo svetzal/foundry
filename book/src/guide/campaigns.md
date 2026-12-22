@@ -749,7 +749,8 @@ campaign answers to it:
   trunk CI follow-up: commit, failing jobs, log tail and follow-up id. A `done`
   decided while one is open becomes an `advance` whose objective makes trunk CI
   green without weakening CI, tests or the mission, the same way a failing done
-  gate does. The follow-up settles when a later landing's CI passes.
+  gate does. The follow-up settles when a later landing's CI passes, or when
+  the red workflows pass on a commit someone else pushed.
 - **Owner completion.** `foundry campaign complete` refuses with
   `FAILED_PRECONDITION` while the project has an open trunk CI follow-up, and
   names it. Resume it (`foundry queue resume <id>`) or close it (`foundry queue

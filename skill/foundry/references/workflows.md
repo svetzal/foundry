@@ -480,7 +480,8 @@ remaining gaps (`obligation: remainder`, `needs_decision`) or red trunk CI
 after a landing (`obligation: trunk_ci`, `failed`, with failing jobs and the
 failed-log tail). It admits a task from current trunk whose `continues` names
 the follow-up, so its landing settles the follow-up. A later landing whose CI
-passes also settles a trunk CI follow-up.
+passes also settles a trunk CI follow-up, and so does a push from outside
+Foundry once every red workflow has passed again on the branch.
 An original cancelled by its owner stays cancelled even if its child lands.
 Unknown ids return `NOT_FOUND`, blank inputs `INVALID_ARGUMENT`, ineligible
 states or unusable evidence `FAILED_PRECONDITION`, and persistence failures

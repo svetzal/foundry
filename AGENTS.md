@@ -620,7 +620,13 @@ rule: red (`failure`, `timed_out`, `startup_failure`, `action_required`),
 pending, green, `no_run` after `TRUNK_CI_GRACE` (15 min), `unavailable` after
 `TRUNK_CI_LIMIT` (2 h). Red opens a `follow_up` with `obligation: trunk_ci`
 in `failed`, holding failing jobs, the failed-log tail and the run URL; a later
-green landing on the project settles it `landed`. Each concluded watch emits
+green landing on the project settles it `landed`. So does a fix pushed from
+anywhere else: the watcher asks for the newest runs of each branch with an open
+trunk CI follow-up (`TrunkCiGateway::runs_on_branch`, at start and then at most
+every 15 minutes per branch), `trunk_ci::recovered_at` decides, and
+`WorkItemStore::settle_green_trunk_ci` settles. Every workflow that went red
+must have passed in its newest completed run; a workflow that did not run on
+the newer commit proves nothing. Each concluded watch emits
 `trunk_ci_checked`. A campaign advance stands down before formation while any
 watch on its project is pending (reason prefix `trunk_ci::AWAITING_TRUNK_CI`);
 the watcher re-advances it once nothing on the project is pending. While a red

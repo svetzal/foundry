@@ -744,6 +744,14 @@ impl WorkItem {
         item
     }
 
+    fn is_open_trunk_ci_follow_up(&self) -> bool {
+        self.kind == WorkItemKind::FollowUp
+            && self.state.is_open()
+            && self.follow_up.as_ref().is_some_and(|follow_up| {
+                matches!(follow_up.obligation, FollowUpObligation::TrunkCi { .. })
+            })
+    }
+
     /// The type of the root event that started this item, or that will start it.
     #[must_use]
     pub fn root_type(&self) -> Option<&EventType> {
@@ -1193,14 +1201,7 @@ impl WorkItemStore {
     pub fn open_trunk_ci_follow_ups(&self, project: &str) -> Vec<&WorkItem> {
         self.items
             .iter()
-            .filter(|item| {
-                item.project == project
-                    && item.kind == WorkItemKind::FollowUp
-                    && item.state.is_open()
-                    && item.follow_up.as_ref().is_some_and(|follow_up| {
-                        matches!(follow_up.obligation, FollowUpObligation::TrunkCi { .. })
-                    })
-            })
+            .filter(|item| item.project == project && item.is_open_trunk_ci_follow_up())
             .collect()
     }
 
@@ -1394,17 +1395,42 @@ impl WorkItemStore {
             })
             .map(|follow_up| follow_up.id.clone())
             .collect();
-        let reason = format!("trunk CI green at {commit}");
         for id in carried {
-            let Some(item) = self.find_mut(&id) else {
-                continue;
-            };
-            item.disposition.get_or_insert_with(WorkDisposition::default).landed_commit =
-                Some(commit.to_string());
-            item.settle_landed(&reason, at);
-            applied.settled.push(item.clone());
-            applied.settled.extend(self.settle_lineage(&id, commit, at));
+            applied.settled.extend(self.settle_green_trunk_ci(&id, commit, at));
         }
+    }
+
+    /// Settle the trunk CI follow-up `id` `landed` because the branch is green
+    /// at `commit`, then its lineage (see [`Self::settle_lineage`]), and return
+    /// what settled. Settles nothing when `id` is no longer an open trunk CI
+    /// follow-up, so an owner's close that reached the ledger first wins.
+    pub fn settle_green_trunk_ci(
+        &mut self,
+        id: &str,
+        commit: &str,
+        at: UtcDateTime,
+    ) -> Vec<WorkItem> {
+        let Some(item) = self.find_mut(id).filter(|item| item.is_open_trunk_ci_follow_up()) else {
+            return Vec::new();
+        };
+        item.disposition.get_or_insert_with(WorkDisposition::default).landed_commit =
+            Some(commit.to_string());
+        item.settle_landed(&format!("trunk CI green at {commit}"), at);
+        let mut settled = vec![item.clone()];
+        settled.extend(self.settle_lineage(id, commit, at));
+        settled
+    }
+
+    /// Every open trunk CI follow-up of any project, with the red watch that
+    /// opened it.
+    pub fn red_trunk_ci(&self) -> impl Iterator<Item = (&WorkItem, &TrunkCiWatch)> {
+        self.items
+            .iter()
+            .filter(|item| item.is_open_trunk_ci_follow_up())
+            .filter_map(|item| {
+                let parent = self.find(&item.follow_up.as_ref()?.of)?;
+                Some((item, parent.ci.as_ref()?))
+            })
     }
 
     /// Settle `landed` every earlier failed run that the good run `closing_id`
