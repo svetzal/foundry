@@ -7,6 +7,8 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.65.0] - 2026-12-22
+
 ### Changed
 
 - A good nightly run closes the project's earlier failed ones. When a
