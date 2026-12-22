@@ -48,6 +48,13 @@ The executive reads the registry and recent records for tasks, campaigns, and
 initiatives. It can request a provider check on the daemon host. Foundry
 records the result and gives it to Codex for assessment.
 
+An observation of a campaign escalation closes itself when nobody waits for its
+answer any more: the campaign left `escalated`, or it escalated again with a new
+question. Its last update says which. A message that only repeats that the
+campaign is escalated replaces nothing. The investigation stays open when you
+have replied to it, when work or a maintenance run is linked to it, or when
+Foundry has no record of the campaign.
+
 Each check uses a live request and counts against the account's usage.
 
 Each operator instruction can start one task, campaign, or initiative.

@@ -1,6 +1,7 @@
-use std::{io::ErrorKind, path::PathBuf, sync::Arc};
+use std::{collections::BTreeMap, io::ErrorKind, path::PathBuf, sync::Arc};
 
 use crate::proto::{ExecutiveInvestigation, ExecutiveUpdate};
+use foundry_sdk::campaign::escalation::EscalationEvent;
 use foundry_sdk::time::UtcDateTime;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Notify};
@@ -12,6 +13,10 @@ pub(in crate::service) struct Executive {
     path: PathBuf,
     gate: Arc<Mutex<()>>,
     pub(super) wake: Arc<Notify>,
+    /// What each observed event id was in the event log: a campaign
+    /// escalation, or `None` for any other event. Events never change, so an
+    /// id is looked up once per daemon process.
+    pub(super) escalations: Arc<Mutex<BTreeMap<String, Option<EscalationEvent>>>>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -21,7 +26,7 @@ pub(super) struct Record {
     pub finding: Option<super::findings::Finding>,
     /// Map each accepted reply to its queued history entry for exact retry detection.
     #[serde(default)]
-    pub replies: std::collections::BTreeMap<String, usize>,
+    pub replies: BTreeMap<String, usize>,
     /// Written before dispatch, so a restart replays exactly the same admission.
     #[serde(default)]
     pub dispatch_ready: bool,
@@ -80,6 +85,7 @@ impl Executive {
             path,
             gate: Arc::default(),
             wake: Arc::default(),
+            escalations: Arc::default(),
         }
     }
 

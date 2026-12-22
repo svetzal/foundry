@@ -495,3 +495,181 @@ async fn changed_evidence_reassesses_and_verified_resolution_allows_recurrence()
     assert_eq!(views[0].finding.as_ref().unwrap().previous_investigation, id);
     assert_eq!(agent.invocations().len(), 3);
 }
+
+/// One `campaign_escalated` event of `campaign`, as Formation emits it.
+fn escalated(campaign: &str, reason: &str, second: i64) -> Event {
+    let mut event = Event::new(
+        EventType::CampaignEscalated,
+        "sample".into(),
+        Throttle::Full,
+        json!({"campaign":campaign,"project":"sample","reason":reason,"cycles_completed":1,"cycles_landed":0}),
+    );
+    event.occurred_at = foundry_sdk::time::UtcDateTime::from_timestamp(second, 0).unwrap();
+    event
+}
+
+/// A service whose event log holds `events` and whose store holds campaigns
+/// `(name, status)`, with one observation investigation open per event.
+async fn observed_escalations(
+    home: &std::path::Path,
+    events: &[&Event],
+    campaigns: &[(&str, &str)],
+) -> FoundryService {
+    let mut service = campaign_service(home);
+    service.events_dir = home.join("events");
+    let writer = foundry_engine::event_writer::EventWriter::new(&service.events_dir);
+    for event in events {
+        writer.write(event).unwrap();
+    }
+    save_campaigns(&service, campaigns);
+    let facts: Vec<_> = events
+        .iter()
+        .map(|event| {
+            json!({"id":event.id,"domain":"engineering","event_type":"campaign_escalated",
+                "occurred_at":event.occurred_at,"summary":"A campaign waits on its owner."})
+        })
+        .collect();
+    let ids: Vec<_> = events.iter().map(|event| event.id.clone()).collect();
+    service
+        .observe_executive_event(&Event::new(
+            EventType::OpsObserved,
+            "system".into(),
+            Throttle::Full,
+            json!({"proceed":true,"anomaly_present":true,"anomaly_ids":ids,"events":facts}),
+        ))
+        .await
+        .unwrap();
+    service
+}
+
+fn save_campaigns(service: &FoundryService, campaigns: &[(&str, &str)]) {
+    let campaigns: Vec<_> = campaigns
+        .iter()
+        .map(|(name, status)| {
+            json!({"name":name,"project":"sample","mission":"Ship it.","status":status,
+                "done_evidence":[{"kind":"review","statement":"shipped"}]})
+        })
+        .collect();
+    let store: foundry_sdk::campaign::CampaignStore =
+        serde_json::from_value(json!({"version":1,"campaigns":campaigns})).unwrap();
+    store.save(&service.campaigns_path).unwrap();
+}
+
+async fn investigation(service: &FoundryService, event: &Event) -> ExecutiveInvestigation {
+    let id = format!("obs-{}", event.id);
+    let views = service.executive.list().await.unwrap();
+    views.into_iter().find(|view| view.id == id).unwrap()
+}
+
+#[tokio::test]
+async fn an_escalation_answered_or_replaced_closes_its_investigation() {
+    use foundry_sdk::campaign::escalation::REESCALATION_REASON;
+    let home = tempfile::tempdir().unwrap();
+    let replaced = escalated("held", "which port?", 100);
+    let current = escalated("held", "budget exhausted (6)", 200);
+    let restated = escalated("held", REESCALATION_REASON, 300);
+    let answered = escalated("resumed", "which name?", 100);
+    let unknown = escalated("deleted", "which colour?", 100);
+    let service = observed_escalations(
+        home.path(),
+        &[&replaced, &current, &restated, &answered, &unknown],
+        &[("held", "escalated"), ("resumed", "active")],
+    )
+    .await;
+    let mut announced = service.ctx.event_tx.subscribe();
+    let agent =
+        FakeAgentGateway::always(assessment("attention", "", "Waiting on the campaign owner."));
+
+    service.executive_pass(agent.as_ref()).await.unwrap();
+
+    let closed = investigation(&service, &replaced).await;
+    assert_eq!(closed.state, "completed");
+    assert_eq!(
+        closed.updates.last().unwrap().detail,
+        "Closed without an answer: a newer escalation of campaign held replaced this one."
+    );
+    let closed = investigation(&service, &answered).await;
+    assert_eq!(closed.state, "completed");
+    assert_eq!(
+        closed.updates.last().unwrap().detail,
+        "Closed without an answer: campaign resumed is active and no longer waits for this answer."
+    );
+    for open in [&current, &restated, &unknown] {
+        assert_eq!(investigation(&service, open).await.state, "needs_attention");
+    }
+    assert_eq!(agent.invocations().len(), 3, "a closed investigation is not assessed");
+    let mut states = Vec::new();
+    while let Ok(event) = announced.try_recv() {
+        if event.payload["investigation_id"] == closed.id {
+            states.push(event.payload["state"].clone());
+        }
+    }
+    assert_eq!(states, vec![json!("completed")]);
+
+    // The campaign resumes: its remaining questions close from the store
+    // alone, without reading the event log again.
+    std::fs::remove_dir_all(&service.events_dir).unwrap();
+    save_campaigns(&service, &[("held", "active"), ("resumed", "active")]);
+    service.executive_pass(agent.as_ref()).await.unwrap();
+    for event in [&current, &restated] {
+        assert_eq!(investigation(&service, event).await.state, "completed");
+    }
+    assert_ne!(investigation(&service, &unknown).await.state, "completed");
+}
+
+#[tokio::test]
+async fn an_answered_escalation_stays_open_under_a_reply_or_linked_work() {
+    let home = tempfile::tempdir().unwrap();
+    let replied = escalated("done", "which port?", 100);
+    let linked = escalated("done", "which name?", 200);
+    let awaiting = escalated("done", "which colour?", 300);
+    let service = observed_escalations(
+        home.path(),
+        &[&replied, &linked, &awaiting],
+        &[("done", "completed")],
+    )
+    .await;
+    service
+        .executive
+        .edit(|records| {
+            for record in records.iter_mut() {
+                record.update("needs_attention", "Which one?".into());
+            }
+            records[0].replies.insert("reply".into(), 1);
+            records[1].view.target_id = "wi_linked".into();
+            records[2].maintenance_project = Some("sample".into());
+            Ok(((), true))
+        })
+        .await
+        .unwrap();
+
+    service.retire_settled_escalations().await.unwrap();
+
+    for event in [&replied, &linked, &awaiting] {
+        assert_eq!(investigation(&service, event).await.state, "needs_attention");
+    }
+}
+
+#[tokio::test]
+async fn an_operators_instruction_and_other_observations_are_never_closed() {
+    let home = tempfile::tempdir().unwrap();
+    let other = {
+        let mut event = escalated("done", "which port?", 100);
+        event.event_type = EventType::CampaignCompleted;
+        event
+    };
+    let service = observed_escalations(home.path(), &[&other], &[("done", "completed")]).await;
+    service.submit_instruction(request("investigate")).await.unwrap();
+
+    service.retire_settled_escalations().await.unwrap();
+
+    let states: Vec<_> = service
+        .executive
+        .list()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|view| view.state)
+        .collect();
+    assert_eq!(states, vec!["queued", "queued"]);
+}

@@ -12,6 +12,10 @@ a campaign with two cycles, or an initiative with a shared two-cycle budget.
 Use the link in the investigation to manage the resulting work. Reply to an
 executive question on its original investigation.
 
+An investigation of a campaign escalation completes by itself once the campaign
+is no longer `escalated` or has escalated again with a new question. One with an
+operator reply or linked work is left alone.
+
 Reconciliation findings keep one investigation per project, category, and
 affected item or ref. Repeated evidence updates its sighting count. Only a
 complete scan can resolve it. A later recurrence links to the previous case.

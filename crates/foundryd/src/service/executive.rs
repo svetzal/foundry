@@ -1,5 +1,6 @@
 //! Operator instructions and evidence-driven follow-through share one durable journal.
 mod assessment;
+mod escalations;
 mod findings;
 mod observations;
 mod recovery;
@@ -246,6 +247,11 @@ impl FoundryService {
     }
 
     async fn executive_pass(&self, agent: &dyn AgentGateway) -> Result<(), Status> {
+        if let Err(error) = self.retire_settled_escalations().await {
+            // Best-effort: the investigations stay open and the next pass
+            // tries again; assessment of the others must not wait for it.
+            tracing::warn!(%error, "could not close settled escalation investigations");
+        }
         for mut record in self.executive.records().await? {
             let now = foundry_sdk::time::UtcDateTime::now();
             if record.retry_after.is_some_and(|at| at > now) {

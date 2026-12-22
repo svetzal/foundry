@@ -28,6 +28,10 @@ project adheres to [Semantic Versioning](https://semver.org/).
   the registered checkout and never have a worktree. The orphan sweep still
   stands down while one runs, and a running task without a recorded worktree is
   still reported.
+- The executive closes its question about a campaign escalation once the
+  campaign has moved on or escalated again with a new question, and the last
+  update says why. Questions already open are closed too. One that an operator
+  answered, or that has linked work, stays open.
 
 ## [0.64.2] - 2026-12-21
 
