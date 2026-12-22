@@ -31,7 +31,7 @@ Three things follow from that, and this plan fixes all three:
    dashboard must run on the daemon host and must re-derive attribution that
    Foundry knew at dispatch time and did not write down.
 3. Cost is known only at the end of a session, only from a terminal record,
-   and not at all for OpenCode or an interrupted session.
+   and not at all for an interrupted session.
 
 ## 1. What exists today
 
@@ -54,7 +54,6 @@ running. The `TRACEPARENT` env var is injected so a child that runs
 | --- | --- | --- | --- |
 | claude (`claude-code`) | `claude --print --output-format stream-json --verbose --session-id <id>` | `system` (init, thinking_tokens), `assistant` (per API request, with `message.usage`, `message.model`, `request_id`, `parent_tool_use_id`), `user` (tool results), `tool_progress`, `rate_limit_event`, terminal `result` | Terminal `result` only: `total_cost_usd`, `modelUsage`, cache TTL split |
 | codex | `codex exec --json -m <model> -c model_reasoning_effort=<e> -o <last>.txt -` | `thread.started` (with `thread_id`), `turn.started`, `item.started` / `item.completed` (`command_execution` with command, `aggregated_output`, `exit_code`; `agent_message`; `file_change`; `web_search`; `collab_tool_call`), `turn.completed` (with `usage`), `turn.failed`, `error` | Terminal `turn.completed` only; model from Foundry's tier hint because the stream never names it |
-| opencode | `opencode run --format json --model <m>` | JSON events, session id extracted, `opencode export` for the answer | None. Every OpenCode session is unmeasured spend. Provider to be removed before phase 1 (section 6) |
 
 Line mix across the last 300 transcripts on ops-01:
 
@@ -252,8 +251,7 @@ fn finish(&mut self, exit: &SettledRun) -> SessionRollup
 
 Stateful, because both dialects split a tool call across two lines (Claude
 `tool_use` then `tool_result`; codex `item.started` then `item.completed`) and
-the adapter holds the open calls by id. Two adapters, because OpenCode is
-removed before this work starts:
+the adapter holds the open calls by id. Two adapters, one for each provider:
 
 - **Claude Code** (stream-json). Complete today from the stream alone.
   `--include-partial-messages` is not needed for v1 and would multiply line
@@ -405,10 +403,6 @@ reviewer checks, not what the code claims.
 
 - `contracts/activity-record-v1.json` and the record types in `foundry-sdk`
   (`activity.rs`), with serde round-trip tests.
-- Remove the OpenCode provider first, in its own commit: `AgentProvider::
-  Opencode`, `gateway/opencode.rs`, its router arm, its `agents.json` seed
-  and its book and CLI mentions. Existing events naming `opencode` stay
-  readable (the enum keeps deserializing the string for history).
 - Fixture transcripts under `crates/foundry-blocks/tests/fixtures/transcripts/`:
   one claude and one codex session from ops-01, redacted, the codex one with
   its rollout file; plus the `turn.failed`, `error`, `rate_limit_event`,
@@ -540,7 +534,7 @@ parse notice and nothing else breaks.
 
 ## 6. Decisions
 
-Taken by Stacey on 2026-10-16, after walking the six questions the first
+Taken by Stacey on 2026-10-16, after walking the questions the first
 draft put to her.
 
 1. **SQLite is the derived index.** `rusqlite` bundled, `~/.foundry/observe.db`,
@@ -548,22 +542,19 @@ draft put to her.
 2. **Crate placement as proposed.** Record types in `foundry-sdk`, adapters
    beside the gateways in `foundry-blocks`, store and RPCs in `foundryd`. A
    separate crate only if `foundryd` grows past comfort.
-3. **OpenCode is dropped for now.** The provider is removed in its own commit
-   before phase 1 (see phase 0), not kept as an unmeasured adapter. History
-   that names it stays readable.
-4. **Codex gets full support at launch.** The rollout under `~/.codex/sessions`
+3. **Codex gets full support at launch.** The rollout under `~/.codex/sessions`
    is a required secondary source, tailed live, not an optional flag. Stacey's
    reason, beyond Codex itself: what a second platform needs from its own
    session store is the pattern other agent platforms will need, so learning
    it early shapes the adapter contract.
-5. **Retention is 90 days hot, with an archive before the window closes.**
+4. **Retention is 90 days hot, with an archive before the window closes.**
    Hot budgets as proposed in phase 5. An archival strategy must be in place
    before the first 90 days after phase 1 lands elapse, and the layer imports
    as much as possible of the existing trace, transcript and event history
    (phase 2, `foundry observe import`). Open: the archive destination,
    `~/.foundry/archive` on the daemon host or `/srv/mojility/archive` on
    ops-01.
-6. **Interactive sessions stay with the hooks for now.** The Claude Code
+5. **Interactive sessions stay with the hooks for now.** The Claude Code
    `Stop` hook keeps reporting to the business stream. Bringing those sessions
    into Foundry's index is deferred to a later plan; the record shape allows
    it (section 3.6).
@@ -573,8 +564,8 @@ draft put to her.
 - `CHARTER.md` principle 4; `BACKLOG.md` first and second entries.
 - `book/src/architecture/tracing.md`, `book/src/guide/inference-costs.md`.
 - `crates/foundry-blocks/src/gateway/engine.rs`, `agent_stream.rs`,
-  `gateway/codex.rs`, `gateway/opencode.rs`; `crates/foundry-sdk/src/token_usage.rs`,
-  `token_rates.rs`, `payload/agent_session.rs`; `crates/foundryd/src/trace_store.rs`,
+  `gateway/codex.rs`; `crates/foundry-sdk/src/token_usage.rs`, `token_rates.rs`,
+  `payload/agent_session.rs`; `crates/foundryd/src/trace_store.rs`,
   `service/eventing_ops.rs`, `main.rs` (`spawn_event_audit_writer`).
 - ops-visualizer `AGENTS.md` ("The event stream goes silent", "Agent sessions
   belong to a campaign by trace") and `lib/ops_visualizer/agent_sessions/`.
