@@ -252,7 +252,7 @@ mod tests {
 
     #[test]
     fn history_rpc_returns_exact_date_entries_in_deterministic_order() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = foundry_sdk::test_support::MemoryDir::new();
         let writer = Arc::new(foundry_blocks::trace_writer::TraceWriter::new(
             tmp.path().to_str().expect("trace dir must be UTF-8"),
         ));

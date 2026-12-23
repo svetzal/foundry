@@ -335,7 +335,7 @@ mod tests {
 
     #[tokio::test]
     async fn creates_plan_for_accepted_triage() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success_with(
             "1. Extract shared validation into a helper function\n2. Update callers\n3. Add tests\n\n\
              ```json\n{ \"correctionNeeded\": true, \"reason\": \"Duplicate validation found in three locations.\" }\n```",
@@ -373,7 +373,7 @@ mod tests {
 
     #[tokio::test]
     async fn forwards_actions_and_audit_name() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success_with("1. Do the thing");
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());

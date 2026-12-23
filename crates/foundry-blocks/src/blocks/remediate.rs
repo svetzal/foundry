@@ -244,7 +244,7 @@ mod tests {
 
     #[tokio::test]
     async fn emits_remediation_completed_on_agent_success() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = test_helpers::registry_with_entry(test_helpers::project_entry_with_agent(
             "my-project",
             dir.path().to_str().unwrap(),
@@ -265,7 +265,7 @@ mod tests {
 
     #[tokio::test]
     async fn emits_remediation_completed_on_agent_failure() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = test_helpers::registry_with_entry(test_helpers::project_entry_with_agent(
             "my-project",
             dir.path().to_str().unwrap(),
@@ -287,7 +287,7 @@ mod tests {
 
     #[tokio::test]
     async fn records_agent_invocation() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = test_helpers::registry_with_entry(test_helpers::project_entry_with_agent(
             "my-project",
             dir.path().to_str().unwrap(),
@@ -308,7 +308,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_remediation_agent_commits_locally_and_cannot_push() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = test_helpers::registry_with_entry(test_helpers::project_entry_with_agent(
             "my-project",
             dir.path().to_str().unwrap(),

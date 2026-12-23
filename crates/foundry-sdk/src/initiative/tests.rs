@@ -176,12 +176,12 @@ fn findings_are_newest_first_bounded_and_consumed_only_for_seen_member() {
 
 #[test]
 fn brief_is_owned_hashed_and_checked_on_read() {
-    let home = tempfile::tempdir().unwrap();
+    let home = crate::test_support::MemoryDir::new();
     let mut store = store();
     let brief = store.set_brief("sample", home.path(), "Binding brief").unwrap();
     assert_eq!(brief.path, home.path().join("initiatives/sample/BRIEF.md").to_string_lossy());
     assert_eq!(store.show_brief("sample").unwrap(), "Binding brief");
-    std::fs::write(&brief.path, "tampered").unwrap();
+    crate::files::write(&brief.path, "tampered").unwrap();
     assert!(store.show_brief("sample").is_err());
 }
 
@@ -212,7 +212,7 @@ fn question_deduplication_and_budget_are_enforced() {
 
 #[test]
 fn concurrent_decision_and_campaign_write_preserve_both_and_reads_never_tear() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_support::MemoryDir::new();
     let path = dir.path().join("campaigns.json");
     store().save(&path).unwrap();
     let writer_path = path.clone();
@@ -240,14 +240,14 @@ fn concurrent_decision_and_campaign_write_preserve_both_and_reads_never_tear() {
 
 #[test]
 fn failed_brief_record_save_restores_previous_content_and_hash() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_support::MemoryDir::new();
     let path = dir.path().join("campaigns.json");
     store().save(&path).unwrap();
     let mut guard = CampaignStore::lock_exclusive(&path).unwrap();
     let first = guard.set_initiative_brief("sample", dir.path(), "Original").unwrap();
     // The replacement cannot rename over a directory, after acquiring the guard.
-    std::fs::remove_file(&path).unwrap();
-    std::fs::create_dir(&path).unwrap();
+    crate::files::remove_file(&path).unwrap();
+    crate::files::create_dir(&path).unwrap();
     assert!(guard.set_initiative_brief("sample", dir.path(), "Replacement").is_err());
     assert_eq!(guard.store.find_initiative("sample").unwrap().brief.as_ref(), Some(&first));
     assert_eq!(guard.store.show_brief("sample").unwrap(), "Original");
@@ -255,7 +255,7 @@ fn failed_brief_record_save_restores_previous_content_and_hash() {
 
 #[test]
 fn simultaneous_member_reservations_share_the_cycle_and_active_budget() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_support::MemoryDir::new();
     let path = dir.path().join("campaigns.json");
     let mut initial = store();
     initial.find_initiative_mut("sample").unwrap().budget.max_active_members = 1;
@@ -454,7 +454,7 @@ fn shared_question_keeps_its_original_age_after_one_member_is_answered_and_resta
             UtcDateTime::now(),
         )
         .unwrap();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_support::MemoryDir::new();
     let path = dir.path().join("campaigns.json");
     store.save(&path).unwrap();
     let restored = CampaignStore::load(&path).unwrap();
@@ -468,7 +468,7 @@ fn shared_question_keeps_its_original_age_after_one_member_is_answered_and_resta
 fn concurrent_question_admissions_never_exceed_the_limit() {
     let mut store = store();
     store.find_initiative_mut("sample").unwrap().budget.max_open_questions = 1;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_support::MemoryDir::new();
     let path = dir.path().join("campaigns.json");
     store.save(&path).unwrap();
     let handles: Vec<_> = ["First?", "Second?"]
@@ -779,7 +779,7 @@ fn answering_escalation_keeps_other_questions_blocking_without_recreating_it() {
     store
         .decide_initiative_answering("sample", "Use API v1", &[], &[api.id], at)
         .unwrap();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_support::MemoryDir::new();
     let path = dir.path().join("campaigns.json");
     store.save(&path).unwrap();
     let mut restored = CampaignStore::load(&path).unwrap();
@@ -837,7 +837,7 @@ fn status_notes_are_durable_context_without_authority_or_side_effects() {
     let mut expected = before;
     expected["initiatives"][0]["status_notes"] = serde_json::json!([note]);
     assert_eq!(serde_json::to_value(&store).unwrap(), expected);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_support::MemoryDir::new();
     let path = dir.path().join("campaigns.json");
     store.save(&path).unwrap();
     let restored = CampaignStore::load(&path).unwrap();

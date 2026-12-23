@@ -1,3 +1,4 @@
+use foundry_sdk::files::FileProbe as _;
 use std::path::Path;
 
 use crate::gateway::ShellGateway;
@@ -21,7 +22,7 @@ pub(super) async fn check_tag_at_head(
     let Some(tag) = new_tag else {
         return (true, cli_summary);
     };
-    if !project_dir.join(".git").exists() {
+    if !project_dir.join(".git").present() {
         // Not a git repo (test environment) — skip verification.
         return (true, cli_summary);
     }

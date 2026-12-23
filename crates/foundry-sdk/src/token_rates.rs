@@ -42,6 +42,7 @@
 //! now-standard $2/$10 from 2026-09-01. Seed merge refreshes only recognised
 //! untouched old defaults; operator overrides survive.
 
+use crate::files::FileProbe as _;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -161,12 +162,12 @@ impl RateBook {
     /// [`StoreError::NotFound`] when absent, [`StoreError::Io`] on read
     /// failure, [`StoreError::Parse`] on malformed JSON.
     pub fn load(path: &Path) -> Result<Self, StoreError> {
-        if !path.exists() {
+        if !path.present() {
             return Err(StoreError::NotFound {
                 path: path.to_owned(),
             });
         }
-        let content = std::fs::read_to_string(path).map_err(|source| StoreError::Io {
+        let content = crate::files::read_to_string(path).map_err(|source| StoreError::Io {
             path: path.to_owned(),
             source,
         })?;
@@ -184,7 +185,7 @@ impl RateBook {
     /// [`StoreError::Parse`] on serialization failure.
     pub fn save(&self, path: &Path) -> Result<(), StoreError> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|source| StoreError::Io {
+            crate::files::create_dir_all(parent).map_err(|source| StoreError::Io {
                 path: path.to_owned(),
                 source,
             })?;
@@ -193,7 +194,7 @@ impl RateBook {
             path: path.to_owned(),
             source,
         })?;
-        std::fs::write(path, content).map_err(|source| StoreError::Io {
+        crate::files::write(path, content).map_err(|source| StoreError::Io {
             path: path.to_owned(),
             source,
         })

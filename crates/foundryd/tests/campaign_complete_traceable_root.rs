@@ -18,6 +18,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/in_process.rs"]
+mod in_process;
+
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -30,27 +33,27 @@ use foundry_sdk::event::{Event, EventType};
 use foundry_sdk::registry::Registry;
 use foundry_sdk::sentinel::SentinelStore;
 use foundryd::{
-    proto::{
-        CompleteCampaignRequest, foundry_client::FoundryClient, foundry_server::FoundryServer,
-    },
+    proto::CompleteCampaignRequest,
     service::{FoundryService, RuntimeContext, StoreConfig},
     trace_store::TraceStore,
     workflow_tracker::WorkflowTracker,
 };
-use tempfile::{NamedTempFile, TempDir};
 use tokio::sync::{Notify, broadcast};
-use tokio_stream::wrappers::TcpListenerStream;
-use tonic::transport::Server;
 
 // ── Test harness ─────────────────────────────────────────────────────────────
 
 /// Construct a `FoundryService` backed by temporary files and return a
 /// broadcast receiver so the test can observe emitted events.
-fn make_service() -> (FoundryService, NamedTempFile, broadcast::Receiver<Event>, TempDir) {
+fn make_service() -> (
+    FoundryService,
+    foundry_sdk::test_support::MemoryFile,
+    broadcast::Receiver<Event>,
+    foundry_sdk::test_support::MemoryDir,
+) {
     let (event_tx, rx) = broadcast::channel(64);
     let engine = Arc::new(Engine::new().with_event_broadcaster(event_tx.clone()));
 
-    let tmp_traces = tempfile::tempdir().expect("tempdir for traces");
+    let tmp_traces = foundry_sdk::test_support::MemoryDir::new();
     let trace_writer =
         Arc::new(TraceWriter::new(tmp_traces.path().to_str().expect("trace dir must be UTF-8")));
     let trace_store = Arc::new(TraceStore::with_trace_writer(
@@ -63,12 +66,12 @@ fn make_service() -> (FoundryService, NamedTempFile, broadcast::Receiver<Event>,
         projects: vec![],
     }));
 
-    let tmp_registry = NamedTempFile::new().expect("tempfile for registry");
+    let tmp_registry = foundry_sdk::test_support::MemoryFile::new();
     let registry_path = tmp_registry.path().to_path_buf();
-    let tmp_campaigns = NamedTempFile::new().expect("tempfile for campaigns");
+    let tmp_campaigns = foundry_sdk::test_support::MemoryFile::new();
     let campaigns_path = tmp_campaigns.path().to_path_buf();
     let sentinels = Arc::new(RwLock::new(SentinelStore::default_seed()));
-    let tmp_sentinels = NamedTempFile::new().expect("tempfile for sentinels");
+    let tmp_sentinels = foundry_sdk::test_support::MemoryFile::new();
     let sentinels_path = tmp_sentinels.path().to_path_buf();
     let scheduler_reload = Arc::new(Notify::new());
 
@@ -94,7 +97,7 @@ fn make_service() -> (FoundryService, NamedTempFile, broadcast::Receiver<Event>,
     (service, tmp_campaigns, rx, tmp_traces)
 }
 
-fn seed_campaign(tmp: &NamedTempFile, campaign: Campaign) {
+fn seed_campaign(tmp: &foundry_sdk::test_support::MemoryFile, campaign: Campaign) {
     CampaignStore {
         findings: vec![],
         initiatives: vec![],
@@ -142,21 +145,8 @@ fn authorized_campaign(name: &str) -> Campaign {
     }
 }
 
-async fn start_server(service: FoundryService) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind ephemeral port");
-    let port = listener.local_addr().expect("local addr").port();
-    let incoming = TcpListenerStream::new(listener);
-
-    tokio::spawn(async move {
-        Server::builder()
-            .add_service(FoundryServer::new(service))
-            .serve_with_incoming(incoming)
-            .await
-            .expect("gRPC server error");
-    });
-    tokio::task::yield_now().await;
-
-    format!("http://127.0.0.1:{port}")
+fn start_server(service: FoundryService) -> String {
+    in_process::serve(service)
 }
 
 // ── Proof: the dispatched terminal root carries a trace ───────────────────────
@@ -168,13 +158,13 @@ async fn start_server(service: FoundryService) -> String {
 /// root propagates `None` through the terminal-surfacing block and every event
 /// it emits — leaving the manual-completion path unreconstructable by
 /// `foundry trace`, exactly like the pre-fix `advance` path.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn generated_client_complete_dispatches_a_traceable_root_event() {
     let (service, tmp_campaigns, mut rx, _tmp_traces) = make_service();
     seed_campaign(&tmp_campaigns, authorized_campaign("c"));
-    let addr = start_server(service).await;
+    let addr = start_server(service);
 
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let mut client = in_process::connect(addr);
     client
         .complete_campaign(CompleteCampaignRequest {
             name: "c".to_string(),

@@ -4,6 +4,7 @@ use foundry_blocks::blocks::PlanMajorUpgrades;
 use foundry_blocks::dependency_updates::majors::{Caps, objective};
 use foundry_blocks::trace_writer::TraceWriter;
 use foundry_engine::event_writer::EventWriter;
+use foundry_sdk::files::FileProbe as _;
 use foundry_sdk::payload::{
     ChainContext, ChangeKind, ClassificationPhase, DependencyBrief, DependencyClassification,
     DependencyUpdatesClassifiedPayload, Ecosystem, MajorUpgradeStatus, MajorUpgradesPlannedPayload,
@@ -65,7 +66,9 @@ impl AgentGateway for NightlyAgent {
                         "execution must start on the preserved commit"
                     );
                     assert_eq!(
-                        std::fs::read_to_string(request.working_dir.join("preserved.txt"))?,
+                        foundry_sdk::files::read_to_string(
+                            request.working_dir.join("preserved.txt")
+                        )?,
                         "preserved change"
                     );
                     assert!(request.prompt.contains("Keep the original owner's evidence."));
@@ -124,7 +127,7 @@ impl Nightly {
         parent.objective =
             objective("test-project", &major("x")) + " Keep the original owner's evidence.";
         assert!(git_ok(Some(&checkout), &["checkout", "-b", "unrelated-preserved-work"]));
-        std::fs::write(checkout.join("unrelated.txt"), "unrelated obligation").unwrap();
+        foundry_sdk::files::write(checkout.join("unrelated.txt"), "unrelated obligation").unwrap();
         assert!(git_ok(Some(&checkout), &["add", "unrelated.txt"]));
         assert!(git_ok(Some(&checkout), &["commit", "-m", "unrelated preserved work"]));
         assert!(git_ok(Some(&checkout), &["checkout", "main"]));
@@ -220,12 +223,7 @@ impl Nightly {
         }
     }
 
-    async fn client(
-        &self,
-    ) -> (
-        crate::proto::foundry_client::FoundryClient<tonic::transport::Channel>,
-        tokio::task::JoinHandle<()>,
-    ) {
+    fn client(&self) -> crate::chain_tests::InProcessClient {
         let ledger = self.dir.path().join("work-items.json");
         let service = crate::service::FoundryService::new(
             self.ctx.clone(),
@@ -242,29 +240,16 @@ impl Nightly {
             },
         )
         .with_pacing(pacing_paths_beside(&ledger), Arc::new(tokio::sync::Notify::new()));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            tonic::transport::Server::builder()
-                .add_service(crate::proto::foundry_server::FoundryServer::new(service))
-                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
-                .await
-                .unwrap();
-        });
-        (
-            crate::proto::foundry_client::FoundryClient::connect(addr).await.unwrap(),
-            server,
-        )
+        crate::chain_tests::in_process_client(service)
     }
 
     async fn watching_client(
         &self,
     ) -> (
-        crate::proto::foundry_client::FoundryClient<tonic::transport::Channel>,
-        tokio::task::JoinHandle<()>,
+        crate::chain_tests::InProcessClient,
         tonic::Streaming<crate::proto::WatchResponse>,
     ) {
-        let (mut client, server) = self.client().await;
+        let mut client = self.client();
         let watch = client
             .watch(crate::proto::WatchRequest {
                 project: self.parent.project.clone(),
@@ -272,7 +257,7 @@ impl Nightly {
             .await
             .unwrap()
             .into_inner();
-        (client, server, watch)
+        (client, watch)
     }
 
     fn ledger(&self) -> PathBuf {
@@ -390,7 +375,7 @@ async fn nightly_real_plan_resumes_exact_parent_and_runs_fresh_task_sequentially
         ),
     ] {
         let mut f = Nightly::new(verdict);
-        let (_client, server, watch) = f.watching_client().await;
+        let (_client, watch) = f.watching_client().await;
         let summary = f.plan(Throttle::Full, UpdatePolicy::Major, true).await;
         let plan: MajorUpgradesPlannedPayload = summary.events[0].parse_payload().unwrap();
         assert_eq!(
@@ -414,7 +399,6 @@ async fn nightly_real_plan_resumes_exact_parent_and_runs_fresh_task_sequentially
         .await;
         let observed = f.observe_until_terminals(2).await;
         assert_watch_matches(watch, &observed).await;
-        server.abort();
         let store = WorkItemStore::load(&f.dir.path().join("work-items.json")).unwrap();
         let child =
             store.items.iter().find(|i| i.resumes.as_deref() == Some(&f.parent.id)).unwrap();
@@ -472,7 +456,7 @@ async fn nightly_real_plan_resumes_exact_parent_and_runs_fresh_task_sequentially
         all.extend(observed.clone());
         assert_lifecycle_log_matches(&f.dir.path().join("events"), &f.parent.id, &all);
         assert_eq!(f.agent.heads.lock().unwrap().len(), 2);
-        assert!(f.checkout.join("CHARTER.md").exists());
+        assert!(f.checkout.join("CHARTER.md").present());
     }
 }
 
@@ -498,7 +482,7 @@ fn assert_parent_outcome(parent: &WorkItem, child: &WorkItem, store: &WorkItemSt
 #[tokio::test]
 async fn nightly_resume_retains_eligibility_inflight_and_non_dispatch_modes() {
     let f = Nightly::new(r#"{"verdict":"complete"}"#);
-    let before = std::fs::read(f.dir.path().join("work-items.json")).unwrap();
+    let before = foundry_sdk::files::read(f.dir.path().join("work-items.json")).unwrap();
     for (throttle, policy, succeeded, expected) in [
         (Throttle::DryRun, UpdatePolicy::Major, true, MajorUpgradeStatus::Dispatch),
         (Throttle::Full, UpdatePolicy::Minor, true, MajorUpgradeStatus::Proposed),
@@ -567,7 +551,7 @@ async fn nightly_resume_retains_eligibility_inflight_and_non_dispatch_modes() {
         MajorUpgradeStatus::Dispatch,
         "in-flight suppression still consumes no cap"
     );
-    assert_eq!(std::fs::read(f.dir.path().join("work-items.json")).unwrap(), before);
+    assert_eq!(foundry_sdk::files::read(f.dir.path().join("work-items.json")).unwrap(), before);
     assert!(f.agent.heads.lock().unwrap().is_empty());
     assert_eq!(
         summary.events[0].payload["major_upgrade_resumes"][objective("test-project", &major("x"))],
@@ -598,7 +582,7 @@ async fn nightly_selected_resume_failure_never_falls_back_to_fresh_work() {
             .path()
             .join("events")
             .join(foundry_sdk::time::UtcDateTime::now().format("%Y-%m.jsonl"));
-        let history = std::fs::read(&log).unwrap();
+        let history = foundry_sdk::files::read(&log).unwrap();
         if matches!(failure, "cancelled" | "missing-ref" | "identity-changed") {
             let mut store = WorkItemStore::load(&ledger).unwrap();
             let parent = store.items.iter_mut().find(|i| i.id == f.parent.id).unwrap();
@@ -611,10 +595,10 @@ async fn nightly_selected_resume_failure_never_falls_back_to_fresh_work() {
             }
             store.save(&ledger).unwrap();
         } else if failure == "first" {
-            std::fs::rename(&log, log.with_extension("retained")).unwrap();
-            std::fs::create_dir(&log).unwrap();
+            foundry_sdk::files::rename(&log, log.with_extension("retained")).unwrap();
+            foundry_sdk::files::create_dir(&log).unwrap();
         } else if failure == "initial-ledger-save" {
-            std::fs::create_dir(ledger.with_extension("json.tmp")).unwrap();
+            foundry_sdk::files::create_dir(ledger.with_extension("json.tmp")).unwrap();
         } else {
             let mut engine = continuation_engine(f.agent.clone(), f.ctx.registry.clone(), &ledger);
             engine.register(Box::new(BreakResumeLog {
@@ -629,8 +613,8 @@ async fn nightly_selected_resume_failure_never_falls_back_to_fresh_work() {
                     .with_event_broadcaster(f.ctx.event_tx.clone()),
             );
         }
-        let (mut client, server, watch) = f.watching_client().await;
-        let before = std::fs::read(&ledger).unwrap();
+        let (mut client, watch) = f.watching_client().await;
+        let before = foundry_sdk::files::read(&ledger).unwrap();
         let error = crate::service::eventing_ops::prepare_major_dispatch(
             event,
             &f.ctx,
@@ -662,8 +646,8 @@ async fn nightly_selected_resume_failure_never_falls_back_to_fresh_work() {
             failure,
             "cancelled" | "missing-ref" | "identity-changed" | "initial-ledger-save"
         ) {
-            assert_eq!(std::fs::read(&ledger).unwrap(), before);
-            assert_eq!(std::fs::read(&log).unwrap(), history);
+            assert_eq!(foundry_sdk::files::read(&ledger).unwrap(), before);
+            assert_eq!(foundry_sdk::files::read(&log).unwrap(), history);
         } else {
             assert_eq!(store.find(&f.parent.id), Some(&f.parent));
             let child =
@@ -680,7 +664,6 @@ async fn nightly_selected_resume_failure_never_falls_back_to_fresh_work() {
             .filter(|e| foundry_sdk::work_item_events::is_work_item_event(&e.event_type))
             .collect();
         assert_watch_through_barrier(&mut client, &f.parent.project, watch, &lifecycle).await;
-        server.abort();
     }
 }
 
@@ -693,8 +676,8 @@ fn assert_retained_admission(
     observed: &[Event],
 ) {
     let retained = match failure {
-        "first" => std::fs::read(log.with_extension("retained")).unwrap(),
-        _ => std::fs::read(log).unwrap(),
+        "first" => foundry_sdk::files::read(log.with_extension("retained")).unwrap(),
+        _ => foundry_sdk::files::read(log).unwrap(),
     };
     assert!(retained.starts_with(history));
     let appended: Vec<Event> = std::str::from_utf8(&retained[history.len()..])
@@ -753,7 +736,7 @@ async fn nightly_unmatched_preserved_history_still_suppresses_and_ledger_fault_d
             .iter()
             .all(|e| e.payload["prompt"] != objective("test-project", &major("x")))
     );
-    std::fs::write(&ledger, "malformed").unwrap();
+    foundry_sdk::files::write(&ledger, "malformed").unwrap();
     let summary = f.plan(Throttle::Full, UpdatePolicy::Major, true).await;
     let plan: MajorUpgradesPlannedPayload = summary.events[0].parse_payload().unwrap();
     assert!(!plan.dispatch_enabled);
@@ -801,7 +784,7 @@ async fn nightly_child_landing_respects_owner_cancellation_and_retains_parent_ev
     };
     let child_id = child.id.clone();
     assert_eq!(child.state, WorkItemState::Queued);
-    let (mut client, server) = f.client().await;
+    let mut client = f.client();
     client
         .close_work_item(crate::proto::CloseWorkItemRequest {
             id: f.parent.id.clone(),
@@ -831,5 +814,4 @@ async fn nightly_child_landing_respects_owner_cancellation_and_retains_parent_ev
         vec![EventType::WorkItemSettled, EventType::WorkItemCancelled]
     );
     assert_lifecycle_log_matches(&f.dir.path().join("events"), &child_id, &observed);
-    server.abort();
 }

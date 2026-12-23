@@ -33,15 +33,11 @@ pub const GATE_LOG_MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Where failed-gate logs go: `{foundry_home}/evidence/gate-logs`.
 ///
-/// Test builds (`cfg(test)` or the `test-support` feature) use a directory
-/// under the system temporary directory instead, so test suites that drive
+/// Test builds (`cfg(test)` or the `test-support` feature) use an
+/// in-memory directory instead, so test suites that drive
 /// failing gates never write into a real Foundry home.
 pub fn default_gate_log_root() -> PathBuf {
-    if cfg!(any(test, feature = "test-support")) {
-        std::env::temp_dir().join("foundry-test-gate-logs")
-    } else {
-        foundry_sdk::paths::evidence_dir().join("gate-logs")
-    }
+    crate::run_home::evidence_dir().join("gate-logs")
 }
 
 /// How much of the gate-log tree survives a prune.
@@ -259,7 +255,7 @@ impl<'a> GateLogWriter<'a> {
         let mut paths = Vec::with_capacity(files.len());
         for (name, content) in files {
             let path = dir.join(name);
-            std::fs::write(&path, content.as_bytes())?;
+            foundry_sdk::files::write(&path, content.as_bytes())?;
             let path = std::path::absolute(&path).unwrap_or(path);
             paths.push(path.display().to_string());
         }
@@ -273,7 +269,7 @@ impl<'a> GateLogWriter<'a> {
         let dir = self
             .root
             .join(run_dir_name(foundry_sdk::time::UtcDateTime::now(), uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir)?;
+        foundry_sdk::files::create_dir_all(&dir)?;
         self.run_dir = Some(dir.clone());
         Ok(dir)
     }
@@ -306,7 +302,7 @@ pub(crate) fn prune_gate_logs(
     policy: &RetentionPolicy,
 ) -> std::io::Result<()> {
     let mut entries = Vec::new();
-    for entry in std::fs::read_dir(root)? {
+    for entry in foundry_sdk::files::read_dir(root)? {
         let entry = entry?;
         if !entry.file_type()?.is_dir() {
             continue;
@@ -331,7 +327,7 @@ pub(crate) fn prune_gate_logs(
     }
     for name in select_for_pruning(&entries, now, policy, keep) {
         let path = root.join(&name);
-        if let Err(error) = std::fs::remove_dir_all(&path) {
+        if let Err(error) = foundry_sdk::files::remove_dir_all(&path) {
             tracing::warn!(dir = %path.display(), %error, "could not prune gate-log directory");
         }
     }
@@ -341,9 +337,9 @@ pub(crate) fn prune_gate_logs(
 /// Total size of the files under `path`, without following symlinks.
 pub(crate) fn tree_bytes(path: &Path) -> std::io::Result<u64> {
     let mut total = 0;
-    for entry in std::fs::read_dir(path)? {
+    for entry in foundry_sdk::files::read_dir(path)? {
         let entry = entry?;
-        let meta = std::fs::symlink_metadata(entry.path())?;
+        let meta = foundry_sdk::files::symlink_metadata(entry.path())?;
         total += if meta.is_dir() {
             tree_bytes(&entry.path())?
         } else {
@@ -356,6 +352,7 @@ pub(crate) fn tree_bytes(path: &Path) -> std::io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use foundry_sdk::files::FileProbe as _;
 
     const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -504,13 +501,13 @@ mod tests {
 
     fn make_run(root: &Path, name: &str, bytes: usize) {
         let dir = root.join(name);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("gate.stdout.log"), "x".repeat(bytes)).unwrap();
+        foundry_sdk::files::create_dir_all(&dir).unwrap();
+        foundry_sdk::files::write(dir.join("gate.stdout.log"), "x".repeat(bytes)).unwrap();
     }
 
     #[test]
     fn prune_removes_expired_run_directories() {
-        let home = tempfile::tempdir().unwrap();
+        let home = foundry_sdk::test_support::MemoryDir::new();
         let root = home.path().join("gate-logs");
         make_run(&root, "20261001T000000Z-old", 10);
         make_run(&root, "20261016T000000Z-new", 10);
@@ -518,13 +515,13 @@ mod tests {
 
         prune_gate_logs(&root, "20261016T000000Z-new", later, &RetentionPolicy::default()).unwrap();
 
-        assert!(!root.join("20261001T000000Z-old").exists());
-        assert!(root.join("20261016T000000Z-new").exists(), "the kept directory survives");
+        assert!(!root.join("20261001T000000Z-old").present());
+        assert!(root.join("20261016T000000Z-new").present(), "the kept directory survives");
     }
 
     #[test]
     fn prune_enforces_the_size_cap_oldest_first() {
-        let home = tempfile::tempdir().unwrap();
+        let home = foundry_sdk::test_support::MemoryDir::new();
         let root = home.path().join("gate-logs");
         make_run(&root, "20261001T000000Z-a", 100);
         make_run(&root, "20261002T000000Z-b", 100);
@@ -536,9 +533,9 @@ mod tests {
 
         prune_gate_logs(&root, "20261003T000000Z-c", SystemTime::now(), &policy).unwrap();
 
-        assert!(!root.join("20261001T000000Z-a").exists());
-        assert!(!root.join("20261002T000000Z-b").exists());
-        assert!(root.join("20261003T000000Z-c").exists());
+        assert!(!root.join("20261001T000000Z-a").present());
+        assert!(!root.join("20261002T000000Z-b").present());
+        assert!(root.join("20261003T000000Z-c").present());
     }
 
     #[cfg(unix)]
@@ -551,7 +548,7 @@ mod tests {
         make_run(&evidence, "trace-1", 100);
         std::os::unix::fs::symlink(evidence.join("trace-1"), root.join("20260101T000000Z-link"))
             .unwrap();
-        std::fs::write(root.join("20260101T000000Z-file"), "x").unwrap();
+        foundry_sdk::files::write(root.join("20260101T000000Z-file"), "x").unwrap();
         let policy = RetentionPolicy {
             max_age: Duration::ZERO,
             max_total_bytes: 0,
@@ -559,15 +556,15 @@ mod tests {
 
         prune_gate_logs(&root, "none", SystemTime::now() + DAY, &policy).unwrap();
 
-        assert!(!root.join("20261001T000000Z-a").exists());
-        assert!(evidence.join("trace-1").join("gate.stdout.log").exists());
-        assert!(root.join("20260101T000000Z-link").exists(), "symlinks are not candidates");
-        assert!(root.join("20260101T000000Z-file").exists(), "files are not candidates");
+        assert!(!root.join("20261001T000000Z-a").present());
+        assert!(evidence.join("trace-1").join("gate.stdout.log").present());
+        assert!(root.join("20260101T000000Z-link").present(), "symlinks are not candidates");
+        assert!(root.join("20260101T000000Z-file").present(), "files are not candidates");
     }
 
     #[test]
     fn a_missing_root_is_an_error_not_a_panic() {
-        let home = tempfile::tempdir().unwrap();
+        let home = foundry_sdk::test_support::MemoryDir::new();
         let root = home.path().join("absent");
         assert!(
             prune_gate_logs(&root, "x", SystemTime::now(), &RetentionPolicy::default()).is_err()
@@ -576,7 +573,7 @@ mod tests {
 
     #[test]
     fn same_named_gates_get_distinct_stems() {
-        let home = tempfile::tempdir().unwrap();
+        let home = foundry_sdk::test_support::MemoryDir::new();
         let mut writer = GateLogWriter::new(home.path(), RetentionPolicy::default());
         assert_eq!(writer.unique_stem("unit test"), "unit_test");
         assert_eq!(writer.unique_stem("unit:test"), "unit_test-2");
@@ -585,9 +582,9 @@ mod tests {
 
     #[test]
     fn a_write_failure_yields_no_paths() {
-        let home = tempfile::tempdir().unwrap();
+        let home = foundry_sdk::test_support::MemoryDir::new();
         let blocker = home.path().join("not-a-dir");
-        std::fs::write(&blocker, "file in the way").unwrap();
+        foundry_sdk::files::write(&blocker, "file in the way").unwrap();
         let mut writer = GateLogWriter::new(&blocker, RetentionPolicy::default());
         let capture = CommandCapture {
             stdout: "out".into(),

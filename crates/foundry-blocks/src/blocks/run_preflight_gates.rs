@@ -277,7 +277,7 @@ mod tests {
 
     #[tokio::test]
     async fn runs_gates_for_iterate_workflow() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let shell = FakeShellGateway::success();
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());
@@ -299,7 +299,7 @@ mod tests {
 
     #[tokio::test]
     async fn runs_gates_for_validate_workflow() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let shell = FakeShellGateway::success();
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());
@@ -322,7 +322,7 @@ mod tests {
 
     #[tokio::test]
     async fn reports_failure_when_gate_fails() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let shell = FakeShellGateway::failure("check failed");
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());
@@ -345,7 +345,7 @@ mod tests {
 
     #[tokio::test]
     async fn optional_gate_failure_still_succeeds() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let shell = FakeShellGateway::sequence(vec![
             crate::shell::CommandResult {
                 stdout: String::new(),

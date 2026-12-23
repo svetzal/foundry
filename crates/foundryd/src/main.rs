@@ -317,6 +317,7 @@ async fn main() -> Result<()> {
 mod tests {
     use super::{Cli, StartRefusal, bind_listener, claim_instance, resolve_listen_addr};
     use clap::Parser as _;
+    use foundry_sdk::files::FileProbe as _;
 
     #[test]
     fn resolve_listen_addr_uses_historical_loopback_default() {
@@ -375,7 +376,7 @@ mod tests {
 
     #[tokio::test]
     async fn claim_instance_refuses_a_bound_address_without_creating_the_lock() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let lock_path = dir.path().join("foundryd.lock");
         let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = taken.local_addr().unwrap();
@@ -390,7 +391,7 @@ mod tests {
             }
         ));
         assert!(refusal.to_string().contains("address already in use"));
-        assert!(!lock_path.exists(), "an address clash writes nothing");
+        assert!(!lock_path.present(), "an address clash writes nothing");
     }
 
     #[tokio::test]
@@ -1165,7 +1166,7 @@ mod audit_writer_tests {
 
     #[tokio::test]
     async fn watch_only_event_is_persisted() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = foundry_sdk::test_support::MemoryDir::new();
         let writer = Arc::new(foundry_engine::event_writer::EventWriter::new(tmp.path()));
         let (event_tx, _) = tokio::sync::broadcast::channel(8);
         spawn_event_audit_writer(&event_tx, writer);
@@ -1183,10 +1184,10 @@ mod audit_writer_tests {
         for _attempt in 0..100 {
             tokio::task::yield_now().await;
 
-            persisted = std::fs::read_dir(tmp.path())
+            persisted = foundry_sdk::files::read_dir(tmp.path())
                 .unwrap()
                 .filter_map(Result::ok)
-                .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+                .filter_map(|entry| foundry_sdk::files::read_to_string(entry.path()).ok())
                 .any(|content| content.contains(&event_id));
 
             if persisted {

@@ -1,5 +1,6 @@
 //! Real Git regressions. Child processes isolate global Git and Foundry path settings
 //! without changing the environment of parallel workspace tests.
+use foundry_sdk::files::FileProbe as _;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Mutex;
@@ -53,10 +54,10 @@ struct Snapshot {
 
 async fn snapshot(path: &Path, root: &Path) -> Snapshot {
     Snapshot {
-        fetch_head: std::fs::read(path.join(".git/FETCH_HEAD")).unwrap(),
+        fetch_head: foundry_sdk::files::read(path.join(".git/FETCH_HEAD")).unwrap(),
         tags: tag_snapshot(path).await,
-        index: std::fs::read(path.join(".git/index")).unwrap(),
-        contents: std::fs::read(path.join("content")).unwrap(),
+        index: foundry_sdk::files::read(path.join(".git/index")).unwrap(),
+        contents: foundry_sdk::files::read(path.join("content")).unwrap(),
         branches: git(
             path,
             &[
@@ -68,8 +69,8 @@ async fn snapshot(path: &Path, root: &Path) -> Snapshot {
         .await,
         remote: git(path, &["ls-remote", "origin"]).await,
         worktrees: git(path, &["worktree", "list", "--porcelain"]).await,
-        bundle: std::fs::read(root.join("preserved.bundle")).unwrap(),
-        history: std::fs::read(root.join("events/prior.jsonl")).unwrap(),
+        bundle: foundry_sdk::files::read(root.join("preserved.bundle")).unwrap(),
+        history: foundry_sdk::files::read(root.join("events/prior.jsonl")).unwrap(),
     }
 }
 
@@ -106,7 +107,7 @@ impl ShellGateway for InterleavedShell {
                     }
                     _ => "",
                 };
-                std::fs::write(&global, settings).unwrap();
+                foundry_sdk::files::write(&global, settings).unwrap();
                 if profile == "origin" {
                     git(cwd, &["config", "remote.origin.prune", "true"]).await;
                     git(cwd, &["config", "remote.origin.pruneTags", "true"]).await;
@@ -175,7 +176,7 @@ async fn fixture(root: &Path) -> Fixture {
     git(root, &["init", "-b", "main", producer.to_str().unwrap()]).await;
     git(&producer, &["config", "user.name", "Regression"]).await;
     git(&producer, &["config", "user.email", "regression@example.test"]).await;
-    std::fs::write(producer.join("content"), "base").unwrap();
+    foundry_sdk::files::write(producer.join("content"), "base").unwrap();
     git(&producer, &["add", "content"]).await;
     git(&producer, &["commit", "-m", "base"]).await;
     let base = git(&producer, &["rev-parse", "HEAD"]).await;
@@ -205,7 +206,7 @@ async fn fixture(root: &Path) -> Fixture {
     // Distinct competing commits ensure replacing FETCH_HEAD cannot accidentally
     // select the intended startup source. The remote's HEAD points at competitor.
     git(&producer, &["checkout", "-b", "competitor"]).await;
-    std::fs::write(producer.join("content"), "competitor").unwrap();
+    foundry_sdk::files::write(producer.join("content"), "competitor").unwrap();
     git(&producer, &["commit", "-am", "competing commit"]).await;
     let competitor = git(&producer, &["rev-parse", "HEAD"]).await;
     git(&producer, &["push", "origin", "competitor"]).await;
@@ -213,7 +214,7 @@ async fn fixture(root: &Path) -> Fixture {
     // The preserved work touches its own file, so a continuation replays it
     // onto the moved trunk cleanly (startup rebases a continuation onto trunk).
     git(&producer, &["checkout", "-b", "preserved", &base]).await;
-    std::fs::write(producer.join("preserved-work"), "preserved").unwrap();
+    foundry_sdk::files::write(producer.join("preserved-work"), "preserved").unwrap();
     git(&producer, &["add", "preserved-work"]).await;
     git(&producer, &["commit", "-m", "preserved commit"]).await;
     let preserved = git(&producer, &["rev-parse", "HEAD"]).await;
@@ -221,7 +222,7 @@ async fn fixture(root: &Path) -> Fixture {
     let bundle = root.join("preserved.bundle");
     git(&producer, &["bundle", "create", bundle.to_str().unwrap(), "preserved"]).await;
     git(&producer, &["checkout", "main"]).await;
-    std::fs::write(producer.join("content"), "new trunk").unwrap();
+    foundry_sdk::files::write(producer.join("content"), "new trunk").unwrap();
     git(&producer, &["commit", "-am", "new trunk"]).await;
     let trunk = git(&producer, &["rev-parse", "HEAD"]).await;
     git(&producer, &["tag", "-a", "remote-only", "-m", "remote annotated object"]).await;
@@ -237,9 +238,9 @@ async fn fixture(root: &Path) -> Fixture {
     git(&checkout, &["update-ref", "refs/remotes/origin/competitor", &base]).await;
     // A configured tracking refresh must change competitor, but retain stale.
     assert_eq!(git(&checkout, &["rev-parse", "refs/remotes/origin/competitor"]).await, base);
-    std::fs::write(checkout.join("content"), "dirty checkout retained").unwrap();
-    std::fs::create_dir(root.join("events")).unwrap();
-    std::fs::write(root.join("events/prior.jsonl"), b"prior event bytes\n").unwrap();
+    foundry_sdk::files::write(checkout.join("content"), "dirty checkout retained").unwrap();
+    foundry_sdk::files::create_dir(root.join("events")).unwrap();
+    foundry_sdk::files::write(root.join("events/prior.jsonl"), b"prior event bytes\n").unwrap();
     Fixture {
         checkout,
         base,
@@ -314,7 +315,7 @@ async fn scenario(mode: &str) {
             "refs/remotes/origin/competitor {competitor}\nrefs/remotes/origin/main {trunk}\nrefs/remotes/origin/preserved {preserved}\nrefs/remotes/origin/stale {base}"
         )
     );
-    assert!(!root.join("ledger.json").exists());
+    assert!(!root.join("ledger.json").present());
     // A fresh task starts on trunk; a continuation starts on the preserved
     // commit replayed onto trunk, the preservation ref itself untouched.
     let started_on_trunk = if mode == "fresh" {
@@ -341,7 +342,7 @@ async fn isolated(mode: &str, name: &str) {
     for profile in ["default", "global", "origin", "no-tags"] {
         let root = tempfile::tempdir().unwrap();
         let global = root.path().join("gitconfig");
-        std::fs::write(&global, "").unwrap();
+        foundry_sdk::files::write(&global, "").unwrap();
         let output = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", name, "--nocapture"])
             .env("RECONCILE_FIXTURE_ROOT", root.path())
@@ -559,7 +560,7 @@ async fn trunk_fixture(
     git(root, &["init", "-b", "main", producer.to_str().unwrap()]).await;
     git(&producer, &["config", "user.name", "Regression"]).await;
     git(&producer, &["config", "user.email", "regression@example.test"]).await;
-    std::fs::write(producer.join("base"), "base").unwrap();
+    foundry_sdk::files::write(producer.join("base"), "base").unwrap();
     git(&producer, &["add", "base"]).await;
     git(&producer, &["commit", "-m", "base"]).await;
     let base = git(&producer, &["rev-parse", "HEAD"]).await;
@@ -577,7 +578,7 @@ async fn trunk_fixture(
     )
     .await;
     git(&producer, &["checkout", "-b", "foundry-task/preserved"]).await;
-    std::fs::write(producer.join("work"), "deliverable").unwrap();
+    foundry_sdk::files::write(producer.join("work"), "deliverable").unwrap();
     git(&producer, &["add", "work"]).await;
     git(&producer, &["commit", "-m", "preserved work"]).await;
     let preserved = git(&producer, &["rev-parse", "HEAD"]).await;
@@ -619,7 +620,7 @@ async fn isolated_trunk(local_ahead: bool, name: &str) {
     }
     let root = tempfile::tempdir().unwrap();
     let global = root.path().join("gitconfig");
-    std::fs::write(&global, "").unwrap();
+    foundry_sdk::files::write(&global, "").unwrap();
     let output = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", name, "--nocapture"])
         .env("RECONCILE_TRUNK_CHILD", "1")
@@ -654,7 +655,7 @@ async fn open_items_fixture(root: &Path, squashed: bool) -> (PathBuf, String) {
         let checkout = checkout.clone();
         async move {
             for (name, content) in files {
-                std::fs::write(checkout.join(name), content).unwrap();
+                foundry_sdk::files::write(checkout.join(name), content).unwrap();
             }
             git(&checkout, &["add", "--all"]).await;
             git(&checkout, &["commit", "-m", message]).await;
@@ -827,7 +828,7 @@ async fn isolated_open_items(squashed: bool, name: &str) {
     }
     let root = tempfile::tempdir().unwrap();
     let global = root.path().join("gitconfig");
-    std::fs::write(&global, "").unwrap();
+    foundry_sdk::files::write(&global, "").unwrap();
     let output = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", name, "--nocapture"])
         .env("RECONCILE_OPEN_ITEMS_CHILD", "1")
@@ -868,7 +869,7 @@ async fn reconciliation_settles_open_items_whose_work_was_squashed_into_trunk() 
 fn a_proof_never_settles_an_item_that_changed_after_inspection() {
     use foundry_sdk::work_item::{WorkItemState, WorkItemStore};
 
-    let root = tempfile::tempdir().unwrap();
+    let root = foundry_sdk::test_support::MemoryDir::new();
     let ledger = root.path().join("ledger.json");
     let earlier =
         foundry_sdk::time::UtcDateTime::now() - foundry_sdk::time::SignedDuration::from_hours(1);
@@ -909,7 +910,7 @@ fn a_proof_never_settles_an_item_that_changed_after_inspection() {
 fn a_superseded_item_also_settles_what_it_resumed_and_continued() {
     use foundry_sdk::work_item::{WorkItemState, WorkItemStore};
 
-    let root = tempfile::tempdir().unwrap();
+    let root = foundry_sdk::test_support::MemoryDir::new();
     let ledger = root.path().join("ledger.json");
     let earlier =
         foundry_sdk::time::UtcDateTime::now() - foundry_sdk::time::SignedDuration::from_hours(1);
@@ -954,7 +955,7 @@ fn a_superseded_item_also_settles_what_it_resumed_and_continued() {
 fn a_superseded_follow_up_settles_the_items_it_continues() {
     use foundry_sdk::work_item::{WorkItemState, WorkItemStore};
 
-    let root = tempfile::tempdir().unwrap();
+    let root = foundry_sdk::test_support::MemoryDir::new();
     let ledger = root.path().join("ledger.json");
     let earlier =
         foundry_sdk::time::UtcDateTime::now() - foundry_sdk::time::SignedDuration::from_hours(1);
@@ -1032,7 +1033,7 @@ async fn assert_prune_deletes_only_orphans_origin_contains() {
         // Work origin's trunk never received, pushed from another clone.
         let producer = root.join("producer");
         git(&producer, &["checkout", "-b", "foundry-task/unlanded", "main"]).await;
-        std::fs::write(producer.join("unlanded"), "not on trunk").unwrap();
+        foundry_sdk::files::write(producer.join("unlanded"), "not on trunk").unwrap();
         git(&producer, &["add", "unlanded"]).await;
         git(&producer, &["commit", "-m", "unlanded work"]).await;
         git(&producer, &["push", "origin", "foundry-task/unlanded"]).await;
@@ -1092,7 +1093,7 @@ async fn pruning_deletes_only_orphan_branches_origins_trunk_contains() {
     }
     let root = tempfile::tempdir().unwrap();
     let global = root.path().join("gitconfig");
-    std::fs::write(&global, "").unwrap();
+    foundry_sdk::files::write(&global, "").unwrap();
     let output = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -1129,7 +1130,7 @@ async fn git_at(path: &Path, date: &str, args: &[&str]) -> String {
 /// Set the modification time of `path` and its immediate entries to 2020.
 async fn age(path: &Path) {
     let mut paths = vec![path.to_path_buf()];
-    paths.extend(std::fs::read_dir(path).unwrap().map(|entry| entry.unwrap().path()));
+    paths.extend(foundry_sdk::files::read_dir(path).unwrap().map(|entry| entry.unwrap().path()));
     for path in paths {
         let status = Command::new("touch")
             .args(["-h", "-t", "202001010000"])
@@ -1161,19 +1162,19 @@ async fn sweep_fixture(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
     git(&checkout, &["config", "user.name", "Regression"]).await;
     git(&checkout, &["config", "user.email", "regression@example.test"]).await;
     git(&checkout, &["remote", "add", "origin", remote.to_str().unwrap()]).await;
-    std::fs::write(checkout.join("app.txt"), "base\n").unwrap();
+    foundry_sdk::files::write(checkout.join("app.txt"), "base\n").unwrap();
     git(&checkout, &["add", "app.txt"]).await;
     git_at(&checkout, OLD, &["commit", "-m", "base"]).await;
     // Unlanded work on each branch: the sweep needs no trunk proof.
     for branch in ["foundry-task/aged", "foundry-task/held", "feature/old"] {
         git_at(&checkout, OLD, &["checkout", "-q", "-b", branch, "main"]).await;
-        std::fs::write(checkout.join(branch.replace('/', "-")), branch).unwrap();
+        foundry_sdk::files::write(checkout.join(branch.replace('/', "-")), branch).unwrap();
         git(&checkout, &["add", "--all"]).await;
         git_at(&checkout, OLD, &["commit", "-m", branch]).await;
         git_at(&checkout, OLD, &["checkout", "-q", "main"]).await;
     }
     git(&checkout, &["checkout", "-q", "-b", "foundry-task/young", "main"]).await;
-    std::fs::write(checkout.join("young"), "young").unwrap();
+    foundry_sdk::files::write(checkout.join("young"), "young").unwrap();
     git(&checkout, &["add", "young"]).await;
     git(&checkout, &["commit", "-m", "young"]).await;
     git(&checkout, &["checkout", "-q", "main"]).await;
@@ -1205,7 +1206,7 @@ async fn sweep_fixture(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
     .await;
     let worktrees = root.join("worktrees");
     let aged_tree = worktrees.join("regression").join("aged");
-    std::fs::create_dir_all(aged_tree.parent().unwrap()).unwrap();
+    foundry_sdk::files::create_dir_all(aged_tree.parent().unwrap()).unwrap();
     git(
         &checkout,
         &[
@@ -1217,11 +1218,11 @@ async fn sweep_fixture(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
         ],
     )
     .await;
-    std::fs::write(aged_tree.join("scratch"), "left by a crashed run").unwrap();
+    foundry_sdk::files::write(aged_tree.join("scratch"), "left by a crashed run").unwrap();
     age(&aged_tree).await;
     let young_tree = worktrees.join("regression").join("young");
-    std::fs::create_dir_all(&young_tree).unwrap();
-    std::fs::write(young_tree.join("scratch"), "a run that just started").unwrap();
+    foundry_sdk::files::create_dir_all(&young_tree).unwrap();
+    foundry_sdk::files::write(young_tree.join("scratch"), "a run that just started").unwrap();
 
     (checkout, aged_tree, young_tree)
 }
@@ -1330,11 +1331,11 @@ async fn assert_sweep_removes_only_aged_unreferenced_orphans() {
     // With the sweep off, aged orphans are only reported.
     let report = sweep(root, &checkout, None).await;
     assert!(swept(&report).is_empty(), "{:?}", report.findings);
-    assert!(aged_tree.exists());
+    assert!(aged_tree.present());
     assert!(on_origin(root, "foundry-task/aged").await);
 
     assert_running_items_without_a_worktree_stand_the_sweep_down(root, &checkout, &queued).await;
-    assert!(aged_tree.exists());
+    assert!(aged_tree.present());
     record(root, vec![queued]);
 
     let report = sweep(root, &checkout, SWEEP_AFTER).await;
@@ -1350,13 +1351,13 @@ async fn assert_sweep_removes_only_aged_unreferenced_orphans() {
         report.findings
     );
     assert!(report.markdown.contains("swept worktrees: 1; swept branches: 3"));
-    assert!(!aged_tree.exists());
+    assert!(!aged_tree.present());
     assert!(!git(&checkout, &["worktree", "list"]).await.contains("aged"));
     assert!(!local_ref(&checkout, "refs/heads/foundry-task/aged"));
     assert!(!on_origin(root, "foundry-task/aged").await);
     assert!(!local_ref(&checkout, "refs/remotes/origin/foundry-task/gone"));
     // Young orphans are reported and kept.
-    assert!(young_tree.exists());
+    assert!(young_tree.present());
     assert!(local_ref(&checkout, "refs/heads/foundry-task/young"));
     assert!(on_origin(root, "foundry-task/young").await);
     assert!(report.findings.iter().any(|f| f.category == "orphan_branch"
@@ -1382,7 +1383,7 @@ async fn the_sweep_removes_only_aged_orphans_no_open_item_references() {
     }
     let root = tempfile::tempdir().unwrap();
     let global = root.path().join("gitconfig");
-    std::fs::write(&global, "").unwrap();
+    foundry_sdk::files::write(&global, "").unwrap();
     let output = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",

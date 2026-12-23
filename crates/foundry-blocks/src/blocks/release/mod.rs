@@ -1,3 +1,4 @@
+use foundry_sdk::files::FileProbe as _;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -228,7 +229,7 @@ pub(super) async fn run_release(
     let project_dir = &input.project_path;
 
     let agents_md = project_dir.join("AGENTS.md");
-    if !agents_md.exists() {
+    if !agents_md.present() {
         tracing::warn!(path = %agents_md.display(), "AGENTS.md not found, skipping release");
         anyhow::bail!("AGENTS.md not found at {}; cannot invoke Claude CLI", agents_md.display());
     }

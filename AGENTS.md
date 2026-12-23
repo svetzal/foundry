@@ -169,6 +169,14 @@ three locally is not evidence CI will be green.
 `cargo deny check` and `mdbook build book` are not in CI but are required before
 a release, since the release contract covers dependencies and the book.
 
+Read and write files through `foundry_sdk::files`, so tests can use
+`foundry_sdk::test_support::MemoryDir` instead of the disk. Tests that run real
+Git or a shell still need a real directory and an unpaused Tokio clock; see
+"Files in memory" in `book/src/guide/writing-task-blocks.md`. About 240 such
+tests still run in the gate. Move one to the integration suite
+(`#[ignore = "integration: <what it needs>"]`) only after proving its decision
+without I/O.
+
 ## Event Naming Conventions
 
 All event types follow a disciplined taxonomy with four suffix categories:

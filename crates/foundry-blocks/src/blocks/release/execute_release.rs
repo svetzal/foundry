@@ -386,9 +386,9 @@ mod tests {
 
     #[tokio::test]
     async fn execute_release_fails_when_tag_not_at_head() {
-        let dir = tempfile::TempDir::new().unwrap();
-        std::fs::write(dir.path().join("AGENTS.md"), "# Agent guidance").unwrap();
-        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(dir.path().join("AGENTS.md"), "# Agent guidance").unwrap();
+        foundry_sdk::files::create_dir(dir.path().join(".git")).unwrap();
         let mut entry = test_helpers::project_entry("my-project", dir.path().to_str().unwrap());
         entry.actions = release_actions();
         let registry = test_helpers::registry_with_entry(entry);
@@ -406,9 +406,9 @@ mod tests {
 
     #[tokio::test]
     async fn execute_release_succeeds_when_tag_at_head() {
-        let dir = tempfile::TempDir::new().unwrap();
-        std::fs::write(dir.path().join("AGENTS.md"), "# Agent guidance").unwrap();
-        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(dir.path().join("AGENTS.md"), "# Agent guidance").unwrap();
+        foundry_sdk::files::create_dir(dir.path().join(".git")).unwrap();
         let mut entry = test_helpers::project_entry("my-project", dir.path().to_str().unwrap());
         entry.actions = release_actions();
         let registry = test_helpers::registry_with_entry(entry);
@@ -426,9 +426,9 @@ mod tests {
     async fn execute_release_fails_when_tag_missing_from_git() {
         use crate::gateway::fakes::FakeShellGateway;
         use crate::shell::CommandResult;
-        let dir = tempfile::TempDir::new().unwrap();
-        std::fs::write(dir.path().join("AGENTS.md"), "# Agent guidance").unwrap();
-        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(dir.path().join("AGENTS.md"), "# Agent guidance").unwrap();
+        foundry_sdk::files::create_dir(dir.path().join(".git")).unwrap();
         let mut entry = test_helpers::project_entry("my-project", dir.path().to_str().unwrap());
         entry.actions = release_actions();
         let registry = test_helpers::registry_with_entry(entry);
@@ -470,7 +470,7 @@ mod tests {
     fn release_block(
         agent: Arc<dyn crate::gateway::AgentGateway>,
         shell: Arc<dyn crate::gateway::ShellGateway>,
-    ) -> (ExecuteRelease, Option<tempfile::TempDir>) {
+    ) -> (ExecuteRelease, Option<foundry_sdk::test_support::MemoryDir>) {
         let (mut entry, dir) = test_helpers::project_entry_with_agents_md("my-project", true);
         entry.actions = release_actions();
         let registry = test_helpers::registry_with_entry(entry);
@@ -525,9 +525,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_successful_release_takes_no_second_snapshot_and_reports_nothing() {
-        let dir = tempfile::TempDir::new().unwrap();
-        std::fs::write(dir.path().join("AGENTS.md"), "# Agent guidance").unwrap();
-        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(dir.path().join("AGENTS.md"), "# Agent guidance").unwrap();
+        foundry_sdk::files::create_dir(dir.path().join(".git")).unwrap();
         let mut entry = test_helpers::project_entry("my-project", dir.path().to_str().unwrap());
         entry.actions = release_actions();
         let registry = test_helpers::registry_with_entry(entry);
@@ -886,7 +886,7 @@ mod tests {
     async fn real_git_a_dirty_checkout_is_refused_with_the_edit_intact() {
         use test_helpers::git_repo::git;
         let (fixture, _other) = release_fixture();
-        std::fs::write(fixture.work.join("README.md"), "unstaged edit").unwrap();
+        foundry_sdk::files::write(fixture.work.join("README.md"), "unstaged edit").unwrap();
         let agent = FakeAgentGateway::success_with("v9.9.9");
         let block = real_git_block(&fixture.work, agent.clone());
 
@@ -896,7 +896,7 @@ mod tests {
         assert!(agent.invocations().is_empty(), "no agent session may be spent");
         assert_eq!(result.events[0].payload["sync_failure"], "dirty_tree");
         assert_eq!(
-            std::fs::read_to_string(fixture.work.join("README.md")).unwrap(),
+            foundry_sdk::files::read_to_string(fixture.work.join("README.md")).unwrap(),
             "unstaged edit"
         );
         assert_eq!(git(&fixture.work, &["status", "--porcelain"]), "M README.md");

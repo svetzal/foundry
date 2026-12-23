@@ -135,7 +135,7 @@ impl FoundryService {
 
     async fn executive_agent_dir(&self) -> Result<PathBuf, Status> {
         let dir = self.work_items_path.with_file_name("executive-workspace");
-        tokio::fs::create_dir_all(&dir)
+        foundry_sdk::files::nonblocking::create_dir_all(&dir)
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
         Ok(dir)

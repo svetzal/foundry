@@ -367,7 +367,7 @@ mod tests {
 
     fn commit(repo: &Path, time: i64, files: &[(&str, &str)], message: &str) -> String {
         for (name, content) in files {
-            std::fs::write(repo.join(name), content).unwrap();
+            foundry_sdk::files::write(repo.join(name), content).unwrap();
         }
         git_at(repo, time, &["add", "--all"]);
         git_at(repo, time, &["commit", "--quiet", "-m", message]);
@@ -377,7 +377,7 @@ mod tests {
     /// A repository whose `main` holds one base commit at `BASE_TIME`.
     fn repository(root: &Path) -> PathBuf {
         let repo = root.join("repo");
-        std::fs::create_dir(&repo).unwrap();
+        foundry_sdk::files::create_dir(&repo).unwrap();
         git(&repo, &["init", "--quiet", "-b", "main"]);
         commit(&repo, BASE_TIME, &[("app.txt", "one\ntwo\nthree\n")], "base");
         repo
@@ -388,7 +388,7 @@ mod tests {
     fn untouched_state(repo: &Path) -> (String, Option<Vec<u8>>) {
         (
             git(repo, &["for-each-ref", "--format=%(refname) %(objectname)"]),
-            std::fs::read(repo.join(".git/index")).ok(),
+            foundry_sdk::files::read(repo.join(".git/index")).ok(),
         )
     }
 

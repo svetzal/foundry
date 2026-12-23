@@ -322,7 +322,7 @@ mod tests {
     fn patch_release_block(
         agent: Arc<dyn crate::gateway::AgentGateway>,
         shell: Arc<dyn crate::gateway::ShellGateway>,
-    ) -> (CutRelease, Option<tempfile::TempDir>) {
+    ) -> (CutRelease, Option<foundry_sdk::test_support::MemoryDir>) {
         let (entry, dir) = test_helpers::project_entry_with_agents_md("my-project", true);
         let registry = test_helpers::registry_with_entry(entry);
         (CutRelease::with_gateways(agent, registry, shell), dir)

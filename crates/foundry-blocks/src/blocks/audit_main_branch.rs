@@ -205,7 +205,7 @@ mod tests {
 
     #[tokio::test]
     async fn main_branch_scanner_finds_same_cve_marks_dirty() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = test_helpers::registry_with_entry(test_helpers::project_entry(
             "test-project",
             dir.path().to_str().unwrap(),
@@ -238,7 +238,7 @@ mod tests {
 
     #[tokio::test]
     async fn main_branch_scanner_clean_falls_back_to_payload() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = test_helpers::registry_with_entry(test_helpers::project_entry(
             "test-project",
             dir.path().to_str().unwrap(),
@@ -264,7 +264,7 @@ mod tests {
         // all) rather than the "ran and found nothing" branch above. Behavior
         // is identical from the caller's perspective — same payload fallback —
         // but the two are logged at different levels internally.
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = test_helpers::registry_with_entry(test_helpers::project_entry(
             "test-project",
             dir.path().to_str().unwrap(),

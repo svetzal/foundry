@@ -1,3 +1,4 @@
+use foundry_sdk::files::FileProbe as _;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -22,7 +23,7 @@ pub(crate) fn resolve_agent_file(agent_name: &str) -> Option<PathBuf> {
         .join(".claude")
         .join("agents")
         .join(format!("{agent_name}.md"));
-    if path.exists() { Some(path) } else { None }
+    if path.present() { Some(path) } else { None }
 }
 
 /// Parse a per-request agent provider override from its string form. Returns

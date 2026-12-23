@@ -2,6 +2,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/in_process.rs"]
+mod in_process;
+
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -14,20 +17,14 @@ use foundry_sdk::throttle::Throttle;
 use foundry_sdk::time::UtcDateTime;
 use foundry_sdk::trace::{BlockExecution, ProcessResult};
 use foundryd::{
-    proto::{
-        HistoryRequest, SpanRequest, StatusRequest, TraceRequest, foundry_client::FoundryClient,
-        foundry_server::FoundryServer,
-    },
+    proto::{HistoryRequest, SpanRequest, StatusRequest, TraceRequest},
     service::{FoundryService, RuntimeContext, StoreConfig},
     trace_store::TraceStore,
     workflow_tracker::{ActiveWorkflow, WorkflowTracker},
 };
 use prost::Message;
 use prost_types::{DescriptorProto, FileDescriptorSet};
-use tempfile::{NamedTempFile, TempDir};
 use tokio::sync::{Notify, broadcast};
-use tokio_stream::wrappers::TcpListenerStream;
-use tonic::transport::Server;
 
 fn parse_utc(timestamp: &str) -> UtcDateTime {
     UtcDateTime::parse_from_rfc3339(timestamp).expect("valid timestamp")
@@ -202,10 +199,10 @@ fn beta_trace() -> ProcessResult {
     }
 }
 
-async fn make_service() -> (String, TempDir) {
+fn make_service() -> (String, foundry_sdk::test_support::MemoryDir) {
     let (event_tx, _rx) = broadcast::channel(64);
     let engine = Arc::new(Engine::new().with_event_broadcaster(event_tx.clone()));
-    let tmp_traces = tempfile::tempdir().expect("tempdir for traces");
+    let tmp_traces = foundry_sdk::test_support::MemoryDir::new();
     let trace_writer =
         Arc::new(TraceWriter::new(tmp_traces.path().to_str().expect("trace dir must be UTF-8")));
     let trace_store = Arc::new(TraceStore::with_trace_writer(
@@ -248,10 +245,10 @@ async fn make_service() -> (String, TempDir) {
         version: 2,
         projects: vec![],
     }));
-    let tmp_registry = NamedTempFile::new().expect("tempfile for registry");
-    let campaigns_path = NamedTempFile::new().expect("tempfile for campaigns").into_temp_path();
+    let tmp_registry = foundry_sdk::test_support::MemoryFile::new();
+    let campaigns_path = foundry_sdk::test_support::MemoryFile::new();
     let sentinels = Arc::new(RwLock::new(SentinelStore::default_seed()));
-    let tmp_sentinels = NamedTempFile::new().expect("tempfile for sentinels");
+    let tmp_sentinels = foundry_sdk::test_support::MemoryFile::new();
     let scheduler_reload = Arc::new(Notify::new());
 
     let ctx = RuntimeContext {
@@ -265,7 +262,7 @@ async fn make_service() -> (String, TempDir) {
     let stores = StoreConfig {
         work_items_path: std::path::PathBuf::new(),
         events_dir: std::path::PathBuf::new(),
-        campaigns_path: campaigns_path.to_path_buf(),
+        campaigns_path: campaigns_path.path().to_path_buf(),
         registry_path: tmp_registry.path().to_path_buf(),
         sentinels,
         sentinels_path: tmp_sentinels.path().to_path_buf(),
@@ -273,19 +270,8 @@ async fn make_service() -> (String, TempDir) {
     };
     let service = FoundryService::new(ctx, stores);
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind ephemeral port");
-    let port = listener.local_addr().expect("local addr").port();
-    let incoming = TcpListenerStream::new(listener);
-
-    tokio::spawn(async move {
-        Server::builder()
-            .add_service(FoundryServer::new(service))
-            .serve_with_incoming(incoming)
-            .await
-            .expect("gRPC server error");
-    });
-    tokio::task::yield_now().await;
-    let addr = format!("http://127.0.0.1:{port}");
+    let address = in_process::serve(service);
+    let addr = address;
 
     (addr, tmp_traces)
 }
@@ -336,8 +322,8 @@ fn generated_proto_keeps_span_response_wire_numbers_compatible() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn generated_client_status_returns_exact_active_workflows() {
-    let (addr, _tmp_traces) = make_service().await;
-    let mut client = FoundryClient::connect(addr).await.expect("connect client");
+    let (addr, _tmp_traces) = make_service();
+    let mut client = in_process::connect(addr);
 
     let response = client
         .status(StatusRequest {
@@ -369,8 +355,8 @@ async fn generated_client_status_returns_exact_active_workflows() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn generated_client_history_filters_project_and_preserves_order() {
-    let (addr, _tmp_traces) = make_service().await;
-    let mut client = FoundryClient::connect(addr).await.expect("connect client");
+    let (addr, _tmp_traces) = make_service();
+    let mut client = in_process::connect(addr);
 
     let response = client
         .history(HistoryRequest {
@@ -398,8 +384,8 @@ async fn generated_client_history_filters_project_and_preserves_order() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn generated_client_trace_returns_exact_daemon_owned_record() {
-    let (addr, _tmp_traces) = make_service().await;
-    let mut client = FoundryClient::connect(addr).await.expect("connect client");
+    let (addr, _tmp_traces) = make_service();
+    let mut client = in_process::connect(addr);
 
     let response = client
         .trace(TraceRequest {
@@ -428,8 +414,8 @@ async fn generated_client_trace_returns_exact_daemon_owned_record() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn generated_client_span_returns_exact_workflow_span_members() {
-    let (addr, _tmp_traces) = make_service().await;
-    let mut client = FoundryClient::connect(addr).await.expect("connect client");
+    let (addr, _tmp_traces) = make_service();
+    let mut client = in_process::connect(addr);
 
     let response = client
         .span(SpanRequest {
@@ -458,8 +444,8 @@ async fn generated_client_span_returns_exact_workflow_span_members() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn generated_client_span_returns_block_only_span_with_owning_trace() {
-    let (addr, _tmp_traces) = make_service().await;
-    let mut client = FoundryClient::connect(addr).await.expect("connect client");
+    let (addr, _tmp_traces) = make_service();
+    let mut client = in_process::connect(addr);
 
     let response = client
         .span(SpanRequest {
@@ -485,8 +471,8 @@ async fn generated_client_span_returns_block_only_span_with_owning_trace() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn generated_client_unknown_span_keeps_not_found_shape() {
-    let (addr, _tmp_traces) = make_service().await;
-    let mut client = FoundryClient::connect(addr).await.expect("connect client");
+    let (addr, _tmp_traces) = make_service();
+    let mut client = in_process::connect(addr);
 
     let response = client
         .span(SpanRequest {

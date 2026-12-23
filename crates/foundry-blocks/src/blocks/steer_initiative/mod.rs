@@ -246,7 +246,8 @@ impl SteerInitiative {
             .artifact
             .as_ref()
             .map(|(path, hash)| {
-                std::fs::read_to_string(path).map(|text| packet::context_hash(&text) == *hash)
+                foundry_sdk::files::read_to_string(path)
+                    .map(|text| packet::context_hash(&text) == *hash)
             })
             .transpose()?
             .unwrap_or(true);

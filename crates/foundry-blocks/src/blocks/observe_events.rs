@@ -338,7 +338,7 @@ fn observe(
 
 /// Read the watermark from disk. Returns `None` on missing/unreadable file.
 fn read_watermark(path: &Path) -> Option<UtcDateTime> {
-    let content = match std::fs::read_to_string(path) {
+    let content = match foundry_sdk::files::read_to_string(path) {
         Ok(content) => content,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => {
@@ -470,7 +470,7 @@ fn domain_of(event_type: &str, has_client: bool) -> &'static str {
 fn read_events_since(intake_dir: &Path, cutoff: UtcDateTime) -> Vec<MbosEvent> {
     let mut events = Vec::new();
 
-    let entries = match std::fs::read_dir(intake_dir) {
+    let entries = match foundry_sdk::files::read_dir(intake_dir) {
         Ok(e) => e,
         Err(err) => {
             tracing::warn!(
@@ -497,7 +497,7 @@ fn read_events_since(intake_dir: &Path, cutoff: UtcDateTime) -> Vec<MbosEvent> {
 }
 
 fn read_jsonl_file(path: &Path, cutoff: UtcDateTime, out: &mut Vec<MbosEvent>) {
-    let content = match std::fs::read_to_string(path) {
+    let content = match foundry_sdk::files::read_to_string(path) {
         Ok(c) => c,
         Err(err) => {
             tracing::warn!(path = %path.display(), error = %err, "ops-digest: cannot read JSONL file");
@@ -552,7 +552,6 @@ mod tests {
     use foundry_sdk::event::EventType;
     use foundry_sdk::payload::{OpsDigestCompletedPayload, OpsObservedPayload};
     use foundry_sdk::throttle::Throttle;
-    use tempfile::TempDir;
 
     use super::*;
 
@@ -675,14 +674,14 @@ mod tests {
 
     #[test]
     fn cutoff_filtering() {
-        let dir = TempDir::new().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let path = dir.path().join("2026-05.jsonl");
-        let mut f = std::fs::File::create(&path).unwrap();
+        let mut f = Vec::new();
         // One before cutoff, two after.
         writeln!(f, r#"{{"id":"e1","type":"ai_session_end","occurredAt":"2026-05-01T00:00:00Z","recordedAt":"2026-05-01T00:00:00Z","category":"System-detected","urgency":"P2","status":"done","summary":"before","source":{{}}}}"#).unwrap();
         writeln!(f, r#"{{"id":"e2","type":"ai_session_end","occurredAt":"2026-05-29T10:00:00Z","recordedAt":"2026-05-29T10:00:00Z","category":"System-detected","urgency":"P2","status":"done","summary":"after1","source":{{}}}}"#).unwrap();
         writeln!(f, r#"{{"id":"e3","type":"ci_pipeline_failure","occurredAt":"2026-05-29T11:00:00Z","recordedAt":"2026-05-29T11:00:00Z","category":"System-detected","urgency":"P1","status":"new","summary":"after2","source":{{}}}}"#).unwrap();
-        drop(f);
+        foundry_sdk::files::write(&path, f).unwrap();
 
         let cutoff = ts("2026-05-29T00:00:00Z");
         let events = read_events_since(dir.path(), cutoff);
@@ -694,7 +693,7 @@ mod tests {
     #[test]
     fn first_run_lookback() {
         // No watermark file → cutoff should be approximately 24h ago.
-        let dir = TempDir::new().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let wm_path = dir.path().join("ops-digest.watermark");
         // File does not exist.
         let cutoff = read_cutoff(&wm_path);
@@ -706,12 +705,12 @@ mod tests {
 
     #[test]
     fn malformed_line_skipped() {
-        let dir = TempDir::new().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let path = dir.path().join("2026-05.jsonl");
-        let mut f = std::fs::File::create(&path).unwrap();
+        let mut f = Vec::new();
         writeln!(f, "this is not json at all").unwrap();
         writeln!(f, r#"{{"id":"e1","type":"ai_session_end","occurredAt":"2026-05-29T10:00:00Z","recordedAt":"2026-05-29T10:00:00Z","category":"System-detected","urgency":"P2","status":"done","summary":"ok","source":{{}}}}"#).unwrap();
-        drop(f);
+        foundry_sdk::files::write(&path, f).unwrap();
 
         let cutoff = ts("2026-05-01T00:00:00Z");
         let events = read_events_since(dir.path(), cutoff);
@@ -732,12 +731,13 @@ mod tests {
         )
     }
 
-    fn write_jsonl(dir: &TempDir, name: &str, lines: &[&str]) {
+    fn write_jsonl(dir: &foundry_sdk::test_support::MemoryDir, name: &str, lines: &[&str]) {
         let path = dir.path().join(name);
-        let mut f = std::fs::File::create(path).unwrap();
+        let mut f = Vec::new();
         for line in lines {
             writeln!(f, "{line}").unwrap();
         }
+        foundry_sdk::files::write(path, f).unwrap();
     }
 
     fn fresh_event_line(id: &str, event_type: &str, ts: &str) -> String {
@@ -748,11 +748,12 @@ mod tests {
 
     #[tokio::test]
     async fn unanswered_question_forces_each_digest_tick_even_after_watermark() {
-        let home = TempDir::new().unwrap();
+        let home = foundry_sdk::test_support::MemoryDir::new();
         let campaigns = home.path().join("campaigns.json");
         let work_items = home.path().join("work-items.json");
         let watermark = home.path().join("watermark");
-        std::fs::write(&watermark, foundry_sdk::time::UtcDateTime::now().to_rfc3339()).unwrap();
+        foundry_sdk::files::write(&watermark, foundry_sdk::time::UtcDateTime::now().to_rfc3339())
+            .unwrap();
         let mut store = foundry_sdk::campaign::CampaignStore::default();
         store.add(serde_json::from_value(serde_json::json!({"name":"member","project":"sample","mission":"Ship it","authorized_by":"Owner","done_evidence":[{"kind":"review","statement":"It works"}]})).unwrap()).unwrap();
         store.add_initiative(serde_json::from_value(serde_json::json!({"name":"attention","outcome":"Owner succeeds","projects":["sample"],"authorized_by":"Owner","members":[{"kind":"campaign","name":"member"}],"done_evidence":[{"kind":"review","statement":"Outcome works"}]})).unwrap(), &["sample".into()]).unwrap();
@@ -795,12 +796,12 @@ mod tests {
 
     #[test]
     fn skip_branch_emits_completed_when_gate_not_satisfied() {
-        let intake = TempDir::new().unwrap();
-        let wm_dir = TempDir::new().unwrap();
+        let intake = foundry_sdk::test_support::MemoryDir::new();
+        let wm_dir = foundry_sdk::test_support::MemoryDir::new();
         let wm_path = wm_dir.path().join("ops-digest.watermark");
 
         // Write a watermark so we don't use the 24h fallback.
-        std::fs::write(&wm_path, "2026-05-01T00:00:00Z").unwrap();
+        foundry_sdk::files::write(&wm_path, "2026-05-01T00:00:00Z").unwrap();
 
         // Only 2 events — below threshold, no anomalies.
         write_jsonl(
@@ -828,10 +829,10 @@ mod tests {
 
     #[test]
     fn proceed_branch_emits_ops_observed_when_threshold_met() {
-        let intake = TempDir::new().unwrap();
-        let wm_dir = TempDir::new().unwrap();
+        let intake = foundry_sdk::test_support::MemoryDir::new();
+        let wm_dir = foundry_sdk::test_support::MemoryDir::new();
         let wm_path = wm_dir.path().join("ops-digest.watermark");
-        std::fs::write(&wm_path, "2026-05-01T00:00:00Z").unwrap();
+        foundry_sdk::files::write(&wm_path, "2026-05-01T00:00:00Z").unwrap();
 
         // 25 events — at threshold.
         let lines: Vec<String> = (0..25)
@@ -863,10 +864,10 @@ mod tests {
 
     #[test]
     fn a_low_disk_forces_the_digest_with_a_p0_anomaly() {
-        let intake = TempDir::new().unwrap();
-        let wm_dir = TempDir::new().unwrap();
+        let intake = foundry_sdk::test_support::MemoryDir::new();
+        let wm_dir = foundry_sdk::test_support::MemoryDir::new();
         let wm_path = wm_dir.path().join("ops-digest.watermark");
-        std::fs::write(&wm_path, "2026-05-01T00:00:00Z").unwrap();
+        foundry_sdk::files::write(&wm_path, "2026-05-01T00:00:00Z").unwrap();
         let impossible = foundry_sdk::disk::DiskThreshold {
             min_free_bytes: u64::MAX,
             min_free_percent: 101,
@@ -892,16 +893,16 @@ mod tests {
             min_free_bytes: 0,
             min_free_percent: 0,
         };
-        let dir = TempDir::new().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         assert!(super::low_disk_event(&[dir.path().to_path_buf()], off).is_none());
     }
 
     #[test]
     fn anomaly_overrides_threshold_in_block() {
-        let intake = TempDir::new().unwrap();
-        let wm_dir = TempDir::new().unwrap();
+        let intake = foundry_sdk::test_support::MemoryDir::new();
+        let wm_dir = foundry_sdk::test_support::MemoryDir::new();
         let wm_path = wm_dir.path().join("ops-digest.watermark");
-        std::fs::write(&wm_path, "2026-05-01T00:00:00Z").unwrap();
+        foundry_sdk::files::write(&wm_path, "2026-05-01T00:00:00Z").unwrap();
 
         // Only 1 event, but it's a CI failure → anomaly.
         write_jsonl(
@@ -944,7 +945,7 @@ mod tests {
     /// P0 anomaly naming the cause, and the pressure gate opens on it.
     #[tokio::test]
     async fn a_fleet_wide_maintenance_failure_forces_the_digest_with_a_p0_anomaly() {
-        let intake = TempDir::new().unwrap();
+        let intake = foundry_sdk::test_support::MemoryDir::new();
         let watermark = intake.path().join("watermark");
         let block = ObserveEvents::new(intake.path(), &watermark)
             .with_disk(vec![], foundry_sdk::disk::DiskThreshold::from_env());
@@ -976,10 +977,10 @@ mod tests {
 
     #[test]
     fn malformed_trigger_payload_yields_failed_result() {
-        let intake = TempDir::new().unwrap();
-        let wm_dir = TempDir::new().unwrap();
+        let intake = foundry_sdk::test_support::MemoryDir::new();
+        let wm_dir = foundry_sdk::test_support::MemoryDir::new();
         let wm_path = wm_dir.path().join("ops-digest.watermark");
-        std::fs::write(&wm_path, "2026-05-01T00:00:00Z").unwrap();
+        foundry_sdk::files::write(&wm_path, "2026-05-01T00:00:00Z").unwrap();
 
         // `forced_event` is expected to be an `OpsEventDigest` object, not a string.
         let bad_trigger = Event::new(

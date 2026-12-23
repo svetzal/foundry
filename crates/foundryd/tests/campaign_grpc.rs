@@ -23,15 +23,18 @@ use foundryd::{
     trace_store::TraceStore,
     workflow_tracker::WorkflowTracker,
 };
-use tempfile::{NamedTempFile, TempDir};
 use tokio::sync::{Notify, broadcast};
 use tonic::{Code, Request};
 
-fn make_service() -> (FoundryService, NamedTempFile, TempDir) {
+fn make_service() -> (
+    FoundryService,
+    foundry_sdk::test_support::MemoryFile,
+    foundry_sdk::test_support::MemoryDir,
+) {
     let (event_tx, _rx) = broadcast::channel(64);
     let engine = Arc::new(Engine::new().with_event_broadcaster(event_tx.clone()));
 
-    let tmp_traces = tempfile::tempdir().expect("tempdir for traces");
+    let tmp_traces = foundry_sdk::test_support::MemoryDir::new();
     let trace_writer =
         Arc::new(TraceWriter::new(tmp_traces.path().to_str().expect("trace dir must be UTF-8")));
     let trace_store = Arc::new(TraceStore::with_trace_writer(
@@ -44,13 +47,13 @@ fn make_service() -> (FoundryService, NamedTempFile, TempDir) {
         projects: vec![],
     }));
 
-    let tmp_registry = NamedTempFile::new().expect("tempfile for registry");
+    let tmp_registry = foundry_sdk::test_support::MemoryFile::new();
     let registry_path = tmp_registry.path().to_path_buf();
-    let tmp_campaigns = NamedTempFile::new().expect("tempfile for campaigns");
+    let tmp_campaigns = foundry_sdk::test_support::MemoryFile::new();
     let campaigns_path = tmp_campaigns.path().to_path_buf();
 
     let sentinels = Arc::new(RwLock::new(SentinelStore::default_seed()));
-    let tmp_sentinels = NamedTempFile::new().expect("tempfile for sentinels");
+    let tmp_sentinels = foundry_sdk::test_support::MemoryFile::new();
     let sentinels_path = tmp_sentinels.path().to_path_buf();
     let scheduler_reload = Arc::new(Notify::new());
 
@@ -108,7 +111,7 @@ fn sample_campaign(name: &str, project: &str) -> Campaign {
     }
 }
 
-fn write_campaigns(file: &NamedTempFile, campaigns: Vec<Campaign>) {
+fn write_campaigns(file: &foundry_sdk::test_support::MemoryFile, campaigns: Vec<Campaign>) {
     let store = CampaignStore {
         findings: vec![],
         initiatives: vec![],
@@ -140,7 +143,8 @@ async fn list_campaigns_returns_empty_for_empty_file() {
 #[tokio::test]
 async fn list_campaigns_returns_empty_for_missing_store() {
     let (service, tmp_campaigns, _tmp_traces) = make_service();
-    std::fs::remove_file(tmp_campaigns.path()).expect("campaign temp file should be removable");
+    foundry_sdk::files::remove_file(tmp_campaigns.path())
+        .expect("campaign temp file should be removable");
 
     let response = service
         .list_campaigns(Request::new(ListCampaignsRequest {
@@ -209,7 +213,8 @@ async fn list_campaigns_filters_by_exact_project() {
 #[tokio::test]
 async fn list_campaigns_reports_malformed_store() {
     let (service, tmp_campaigns, _tmp_traces) = make_service();
-    std::fs::write(tmp_campaigns.path(), "{ not json").expect("should write malformed store");
+    foundry_sdk::files::write(tmp_campaigns.path(), "{ not json")
+        .expect("should write malformed store");
 
     let err = service
         .list_campaigns(Request::new(ListCampaignsRequest {
@@ -230,8 +235,10 @@ async fn list_campaigns_reports_malformed_store() {
 #[tokio::test]
 async fn list_campaigns_reports_unreadable_store() {
     let (service, tmp_campaigns, _tmp_traces) = make_service();
-    std::fs::remove_file(tmp_campaigns.path()).expect("campaign temp file should be removable");
-    std::fs::create_dir(tmp_campaigns.path()).expect("should replace file path with directory");
+    foundry_sdk::files::remove_file(tmp_campaigns.path())
+        .expect("campaign temp file should be removable");
+    foundry_sdk::files::create_dir(tmp_campaigns.path())
+        .expect("should replace file path with directory");
 
     let err = service
         .list_campaigns(Request::new(ListCampaignsRequest {

@@ -1,11 +1,10 @@
-use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 
 use crate::error::StoreError;
 use crate::payload::{LandBlocked, TaskRunCompletedPayload, TaskVerdict};
+use crate::store_file;
 
 pub mod escalation;
 pub mod report;
@@ -55,43 +54,36 @@ impl Default for CampaignStore {
 }
 
 impl CampaignStore {
+    /// Decode the store from the text of its file. Blank text is an empty store.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `text` is not valid JSON for this store.
+    pub fn from_json(text: &str) -> Result<Self, serde_json::Error> {
+        if text.trim().is_empty() {
+            return Ok(Self::default());
+        }
+        serde_json::from_str(text)
+    }
+
+    /// Encode the store as the text of its file.
+    ///
+    /// # Errors
+    ///
+    /// Fails when serialization fails, which it does not for this type.
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
     pub fn load(path: &Path) -> Result<Self, StoreError> {
-        if !path.exists() {
-            return Ok(Self::default());
+        match store_file::read(path)? {
+            Some(text) => Self::from_json(&text).map_err(store_file::json_at(path)),
+            None => Ok(Self::default()),
         }
-        let content = std::fs::read_to_string(path).map_err(|source| StoreError::Io {
-            path: path.to_owned(),
-            source,
-        })?;
-        if content.trim().is_empty() {
-            return Ok(Self::default());
-        }
-        serde_json::from_str(&content).map_err(|source| StoreError::Parse {
-            path: path.to_owned(),
-            source,
-        })
     }
 
     pub fn save(&self, path: &Path) -> Result<(), StoreError> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|source| StoreError::Io {
-                path: parent.to_owned(),
-                source,
-            })?;
-        }
-        let content = serde_json::to_string_pretty(self).map_err(|source| StoreError::Parse {
-            path: path.to_owned(),
-            source,
-        })?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, content).map_err(|source| StoreError::Io {
-            path: tmp.clone(),
-            source,
-        })?;
-        std::fs::rename(&tmp, path).map_err(|source| StoreError::Io {
-            path: path.to_owned(),
-            source,
-        })
+        store_file::replace(path, &self.to_json().map_err(store_file::json_at(path))?)
     }
 
     #[must_use]
@@ -126,37 +118,28 @@ impl CampaignStore {
 /// atomic rename, so the lock remains valid across store replacements.
 pub struct CampaignStoreGuard {
     path: PathBuf,
-    lock_file: File,
+    /// Held for its drop, which releases the store to the next holder.
+    _lock: crate::files::ExclusiveLock,
     pub store: CampaignStore,
 }
 
 impl CampaignStoreGuard {
     fn load(path: &Path) -> Result<Self, StoreError> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|source| StoreError::Io {
+            crate::files::create_dir_all(parent).map_err(|source| StoreError::Io {
                 path: parent.to_owned(),
                 source,
             })?;
         }
         let lock_path = path.with_extension("lock");
-        let lock_file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(|source| StoreError::Io {
-                path: lock_path.clone(),
-                source,
-            })?;
-        lock_file.lock_exclusive().map_err(|source| StoreError::Io {
+        let lock = crate::files::lock_exclusive(&lock_path).map_err(|source| StoreError::Io {
             path: lock_path,
             source,
         })?;
         let store = CampaignStore::load(path)?;
         Ok(Self {
             path: path.to_owned(),
-            lock_file,
+            _lock: lock,
             store,
         })
     }
@@ -179,7 +162,7 @@ impl CampaignStoreGuard {
         }
         let before = self.store.clone();
         let brief_path = home.join("initiatives").join(name).join("BRIEF.md");
-        let previous = match std::fs::read(&brief_path) {
+        let previous = match crate::files::read(&brief_path) {
             Ok(bytes) => Some(bytes),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => {
@@ -192,9 +175,10 @@ impl CampaignStoreGuard {
             let rollback = match previous {
                 Some(bytes) => {
                     let tmp = brief_path.with_extension("rollback.tmp");
-                    std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(tmp, &brief_path))
+                    crate::files::write(&tmp, bytes)
+                        .and_then(|()| crate::files::rename(tmp, &brief_path))
                 }
-                None => std::fs::remove_file(&brief_path),
+                None => crate::files::remove_file(&brief_path),
             };
             return Err(InitiativeError::Persistence(match rollback {
                 Ok(()) => format!("save brief record: {error}"),
@@ -204,21 +188,6 @@ impl CampaignStoreGuard {
             }));
         }
         Ok(brief)
-    }
-}
-
-impl Drop for CampaignStoreGuard {
-    fn drop(&mut self) {
-        // Best-effort: Drop cannot return a Result, so a failed unlock can
-        // only be absorbed here. It is still worth a warn (not debug): a
-        // stuck advisory lock blocks the next campaign mutation.
-        if let Err(e) = FileExt::unlock(&self.lock_file) {
-            tracing::warn!(
-                path = %self.path.display(),
-                error = %e,
-                "failed to release campaign store advisory lock"
-            );
-        }
     }
 }
 
@@ -309,7 +278,7 @@ pub const MAX_INLINE_CONTEXT_BYTES: u64 = 262_144;
 /// longer count as prompt bytes. The full rendered packet is checked at runtime.
 pub fn check_inline_context_budget(campaign: &Campaign, repo: &Path) -> Result<(), String> {
     for path in &campaign.context_paths {
-        std::fs::metadata(repo.join(path))
+        crate::files::metadata(repo.join(path))
             .map_err(|e| format!("campaign context {path} cannot be read: {e}"))?;
     }
     let bytes = campaign.mission.len()
@@ -689,6 +658,7 @@ fn default_required() -> bool {
 
 #[cfg(test)]
 mod tests {
+    use crate::files::FileProbe as _;
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -696,7 +666,7 @@ mod tests {
 
     #[test]
     fn absent_store_loads_empty_and_round_trips_atomically() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::MemoryDir::new();
         let path = dir.path().join("campaigns.json");
         let mut store = CampaignStore::load(&path).unwrap();
         assert!(store.campaigns.is_empty());
@@ -730,7 +700,7 @@ mod tests {
             .unwrap();
         store.save(&path).unwrap();
         assert_eq!(CampaignStore::load(&path).unwrap().campaigns.len(), 1);
-        assert!(!path.with_extension("json.tmp").exists());
+        assert!(!path.with_extension("json.tmp").present());
     }
 
     #[test]
@@ -768,9 +738,9 @@ mod tests {
     fn store_written_before_the_cancelled_variant_existed_still_loads() {
         // A campaigns.json from a prior release names only the five original
         // statuses. Adding a variant must not make old stores unreadable.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::MemoryDir::new();
         let path = dir.path().join("campaigns.json");
-        std::fs::write(
+        crate::files::write(
             &path,
             r#"{"version":1,"campaigns":[{"name":"legacy","project":"p","mission":"m",
                "done_evidence":[{"kind":"review","statement":"done"}],"status":"active"}]}"#,
@@ -821,7 +791,7 @@ mod tests {
     fn rejects_campaign_with_unreadable_binding_context() {
         let mut campaign = campaign_with_gate("true", true);
         campaign.context_paths = vec!["does-not-exist.md".to_string()];
-        let repo = tempfile::tempdir().unwrap();
+        let repo = crate::test_support::MemoryDir::new();
 
         let err = check_inline_context_budget(&campaign, repo.path()).unwrap_err();
 
@@ -893,9 +863,9 @@ mod tests {
 
     #[test]
     fn empty_file_loads_as_empty_store() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::MemoryDir::new();
         let path = dir.path().join("campaigns.json");
-        std::fs::write(&path, "").unwrap();
+        crate::files::write(&path, "").unwrap();
 
         let store = CampaignStore::load(&path).unwrap();
         assert!(store.campaigns.is_empty());
@@ -936,9 +906,9 @@ mod tests {
     /// a store that stops loading takes every one of them with it.
     #[test]
     fn store_written_before_objective_history_still_loads_and_round_trips() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::MemoryDir::new();
         let path = dir.path().join("campaigns.json");
-        std::fs::write(
+        crate::files::write(
             &path,
             r#"{
               "version": 1,
@@ -968,7 +938,7 @@ mod tests {
         // An untouched legacy campaign must not gain the key on rewrite either,
         // so a rollback still reads what the current build wrote.
         store.save(&path).unwrap();
-        let rewritten = std::fs::read_to_string(&path).unwrap();
+        let rewritten = crate::files::read_to_string(&path).unwrap();
         assert!(
             !rewritten.contains("objective_history"),
             "an empty history must not be serialized: {rewritten}"
@@ -1168,7 +1138,7 @@ mod tests {
 
     #[test]
     fn exclusive_guard_serializes_cross_thread_mutations() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::MemoryDir::new();
         let path = dir.path().join("campaigns.json");
         let first = CampaignStore::lock_exclusive(&path).unwrap();
         let (started_tx, started_rx) = mpsc::channel();

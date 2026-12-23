@@ -96,14 +96,14 @@ fn campaign(status: CampaignStatus) -> Campaign {
 }
 
 struct Fixture {
-    _dir: tempfile::TempDir,
+    _dir: foundry_sdk::test_support::MemoryDir,
     ledger: PathBuf,
     campaigns: PathBuf,
 }
 
 impl Fixture {
     fn new(items: &[WorkItem], campaign: Campaign) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let ledger = dir.path().join("work-items.json");
         let campaigns = dir.path().join("campaigns.json");
         WorkItemStore {
@@ -295,13 +295,13 @@ async fn a_submitted_cycle_carries_every_earlier_open_cycle_of_its_campaign() {
     }
     assert_announced(&events, &carried.iter().collect::<Vec<_>>(), &ledger);
     // A repeated trigger settles nothing more.
-    let bytes = std::fs::read(&fixture.ledger).unwrap();
+    let bytes = foundry_sdk::files::read(&fixture.ledger).unwrap();
     let unexpected = fixture.run(&lifecycle(EventType::WorkItemStarted, &submitted)).await;
     assert!(
         unexpected.is_empty(),
         "expected `fixture.run(&lifecycle(EventType::WorkItemStarted, &submitted)).await` to be empty: {unexpected:?}"
     );
-    assert_eq!(std::fs::read(&fixture.ledger).unwrap(), bytes);
+    assert_eq!(foundry_sdk::files::read(&fixture.ledger).unwrap(), bytes);
 }
 
 #[tokio::test]
@@ -518,7 +518,7 @@ fn only_campaign_cycle_and_formation_lifecycle_and_terminal_events_are_accepted(
 fn a_dry_run_reads_and_writes_nothing() {
     let fixture = Fixture::new(&[], campaign(CampaignStatus::Active));
     let path: &Path = &fixture.ledger;
-    let before = std::fs::read(path).unwrap();
+    let before = foundry_sdk::files::read(path).unwrap();
     let cycle_item = cycle("wi_c", 1, WorkItemState::Queued, 1);
     assert!(
         fixture
@@ -527,7 +527,7 @@ fn a_dry_run_reads_and_writes_nothing() {
             .is_empty(),
         "a dry run announces nothing"
     );
-    assert_eq!(std::fs::read(path).unwrap(), before);
+    assert_eq!(foundry_sdk::files::read(path).unwrap(), before);
 }
 
 fn formation(id: &str, state: WorkItemState, minutes: i64) -> WorkItem {

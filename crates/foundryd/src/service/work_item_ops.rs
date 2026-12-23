@@ -1300,7 +1300,7 @@ mod tests {
 
     #[test]
     fn terminal_initiative_cancels_waiting_members_and_direct_tasks_but_keeps_running_work() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let path = dir.path().join("work-items.json");
         let mut direct = item("wi_direct", "sample", WorkItemState::Queued);
         direct.source = Some(WorkSource::initiative("shared", 1));
@@ -1336,19 +1336,19 @@ mod tests {
         }
         assert_eq!(current.find("wi_running").unwrap().state, WorkItemState::Running);
         assert_eq!(current.find("wi_other").unwrap().state, WorkItemState::Queued);
-        let before = std::fs::read(&path).unwrap();
+        let before = foundry_sdk::files::read(&path).unwrap();
         assert!(
             super::cancel_waiting_initiative(&path, "shared", &["member".into()], "Retry")
                 .unwrap()
                 .is_empty(),
             "no waiting initiative item is cancelled"
         );
-        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(foundry_sdk::files::read(&path).unwrap(), before);
     }
 
     #[test]
     fn resumed_initiative_work_receives_current_diagnosis_brief_and_member_providers() {
-        let home = tempfile::tempdir().unwrap();
+        let home = foundry_sdk::test_support::MemoryDir::new();
         let path = home.path().join("campaigns.json");
         let mut guard = foundry_sdk::campaign::CampaignStore::lock_exclusive(&path).unwrap();
         let campaign = serde_json::from_value(serde_json::json!({"name":"member","project":"sample","mission":"The member mission",
@@ -1848,7 +1848,7 @@ mod owner_stop_tests {
 
     #[test]
     fn cancelling_a_queued_formation_releases_its_member_reservation() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let (ledger, campaigns, id) = seeded(dir.path());
 
         let item = settle_owner_stop(
@@ -1870,10 +1870,10 @@ mod owner_stop_tests {
 
     #[test]
     fn a_failed_store_save_keeps_the_reservation_and_reports_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let (ledger, campaigns, id) = seeded(dir.path());
-        let before = std::fs::read(&campaigns).unwrap();
-        std::fs::create_dir(campaigns.with_extension("json.tmp")).unwrap();
+        let before = foundry_sdk::files::read(&campaigns).unwrap();
+        foundry_sdk::files::create_dir(campaigns.with_extension("json.tmp")).unwrap();
 
         let error = settle_owner_stop(
             &ledger,
@@ -1887,14 +1887,14 @@ mod owner_stop_tests {
 
         assert_eq!(error.code(), tonic::Code::Internal);
         assert!(error.message().contains("reservation could not be released"), "{error:?}");
-        assert_eq!(std::fs::read(&campaigns).unwrap(), before, "the store is unchanged");
+        assert_eq!(foundry_sdk::files::read(&campaigns).unwrap(), before, "the store is unchanged");
         let ledger = WorkItemStore::load(&ledger).unwrap();
         assert_eq!(ledger.items[0].state, WorkItemState::Cancelled);
     }
 
     #[test]
     fn cancelling_work_that_no_steer_admitted_needs_no_campaign_store() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let ledger = dir.path().join("work-items.json");
         let mut item = WorkItem::submitted(
             WorkItemSpec {
@@ -1931,7 +1931,7 @@ mod owner_stop_tests {
 
     #[test]
     fn closing_an_open_follow_up_settles_it_cancelled_and_keeps_its_obligation() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let ledger = dir.path().join("work-items.json");
         let mut parent = WorkItem::dispatched(
             WorkItemSpec {
@@ -1984,15 +1984,15 @@ mod owner_stop_tests {
 
     #[test]
     fn closing_an_open_item_leaves_the_campaign_store_alone() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let (ledger, campaigns, id) = seeded(dir.path());
         let mut store = WorkItemStore::load(&ledger).unwrap();
         store.items[0].settle_failed("workflow failed", UtcDateTime::now());
         store.save(&ledger).unwrap();
-        let before = std::fs::read(&campaigns).unwrap();
+        let before = foundry_sdk::files::read(&campaigns).unwrap();
 
         settle_owner_stop(&ledger, &campaigns, &id, "discharged", "cli".into(), true).unwrap();
 
-        assert_eq!(std::fs::read(&campaigns).unwrap(), before);
+        assert_eq!(foundry_sdk::files::read(&campaigns).unwrap(), before);
     }
 }

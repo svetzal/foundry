@@ -14,7 +14,8 @@ fn git(root: &Path, args: &[&str]) {
 
 fn repository(fixture: &Fixture) {
     let root = fixture.temp.path();
-    std::fs::write(root.join(".gitignore"), "campaigns.*\nledger.*\ninitiatives/\n").unwrap();
+    foundry_sdk::files::write(root.join(".gitignore"), "campaigns.*\nledger.*\ninitiatives/\n")
+        .unwrap();
     git(root, &["init", "-b", "main"]);
     git(root, &["config", "user.name", "Sandbox"]);
     git(root, &["config", "user.email", "sandbox@example.invalid"]);
@@ -53,7 +54,11 @@ impl ShellGateway for GateShell {
             if command == "python3" || command == "ssh" {
                 let sync = command == "python3" && args[2].contains("\"mode\":\"sync\"");
                 if !sync && self.change_trunk {
-                    std::fs::write(working_dir.join("contract.rs"), "changed during gate").unwrap();
+                    foundry_sdk::files::write(
+                        working_dir.join("contract.rs"),
+                        "changed during gate",
+                    )
+                    .unwrap();
                     git(working_dir, &["add", "contract.rs"]);
                     git(working_dir, &["commit", "-m", "Concurrent trunk changed"]);
                 }
@@ -213,14 +218,14 @@ async fn a_review_only_pending_proposal_refreshes_trunks_before_reassessment() {
     git(remote.path(), &["clone", origin.to_str().unwrap(), updated.to_str().unwrap()]);
     git(&updated, &["config", "user.name", "Sandbox"]);
     git(&updated, &["config", "user.email", "sandbox@example.invalid"]);
-    std::fs::write(updated.join("contract.rs"), "current origin contract").unwrap();
+    foundry_sdk::files::write(updated.join("contract.rs"), "current origin contract").unwrap();
     git(&updated, &["add", "contract.rs"]);
     git(&updated, &["commit", "-m", "Updated contract"]);
     // Push by path, not remote name: an inherited `remote.origin.pushurl`
     // (e.g. an agent session's push block) must not redirect this fixture.
     git(&updated, &["push", origin.to_str().unwrap(), "main"]);
     assert_eq!(
-        std::fs::read_to_string(fixture.temp.path().join("contract.rs")).unwrap(),
+        foundry_sdk::files::read_to_string(fixture.temp.path().join("contract.rs")).unwrap(),
         "evidence"
     );
     let result = fixture
@@ -238,7 +243,7 @@ async fn a_review_only_pending_proposal_refreshes_trunks_before_reassessment() {
         initiative.integration_results
     );
     assert_eq!(
-        std::fs::read_to_string(fixture.temp.path().join("contract.rs")).unwrap(),
+        foundry_sdk::files::read_to_string(fixture.temp.path().join("contract.rs")).unwrap(),
         "current origin contract"
     );
 }

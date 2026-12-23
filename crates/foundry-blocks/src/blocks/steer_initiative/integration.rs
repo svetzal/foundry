@@ -250,6 +250,7 @@ async fn execute(
 mod tests {
     use super::*;
     use crate::gateway::ProcessShellGateway;
+    use foundry_sdk::files::FileProbe as _;
 
     fn git(root: &Path, args: &[&str]) {
         let output =
@@ -262,17 +263,17 @@ mod tests {
     async fn disposable_current_trunks_require_capture_logs_and_preexisting_artifacts() {
         let temp = tempfile::tempdir().unwrap();
         let bin = temp.path().join("bin");
-        std::fs::create_dir(&bin).unwrap();
+        foundry_sdk::files::create_dir(&bin).unwrap();
         let capture = bin.join("foundry");
         foundry_sdk::test_support::write_executable(&capture, "#!/bin/sh\nlog=$3\nshift 4\n\"$@\" >\"$log/probe.stdout.log\" 2>\"$log/probe.stderr.log\"\ncode=$?\nprintf 'sh: exit %s\\nstdout: %s\\nstderr: %s\\n' \"$code\" \"$log/probe.stdout.log\" \"$log/probe.stderr.log\"\nexit \"$code\"\n").unwrap();
         let mut entries = Vec::new();
         for name in ["first", "second"] {
             let root = temp.path().join(name);
-            std::fs::create_dir(&root).unwrap();
+            foundry_sdk::files::create_dir(&root).unwrap();
             git(&root, &["init", "-b", "main"]);
             git(&root, &["config", "user.name", "Sandbox"]);
             git(&root, &["config", "user.email", "sandbox@example.invalid"]);
-            std::fs::write(root.join("contract.txt"), "shared contract").unwrap();
+            foundry_sdk::files::write(root.join("contract.txt"), "shared contract").unwrap();
             git(&root, &["add", "contract.txt"]);
             git(&root, &["commit", "-m", "Initial contract"]);
             let origin = temp.path().join(format!("{name}.git"));
@@ -319,11 +320,11 @@ mod tests {
             assert_eq!(result.passed, passed, "{}", result.report);
             assert_eq!(result.exit_code, exit);
             if exit.is_some() {
-                assert!(evidence.join(id).join("probe.stdout.log").exists());
-                assert!(evidence.join(id).join("result.json").exists());
+                assert!(evidence.join(id).join("probe.stdout.log").present());
+                assert!(evidence.join(id).join("result.json").present());
             }
             assert_eq!(
-                std::fs::read_to_string(temp.path().join("first/contract.txt")).unwrap(),
+                foundry_sdk::files::read_to_string(temp.path().join("first/contract.txt")).unwrap(),
                 "shared contract"
             );
         }
@@ -331,7 +332,7 @@ mod tests {
 
     #[test]
     fn a_steer_with_no_ledger_item_holds_no_trunk() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = foundry_sdk::test_support::MemoryDir::new();
         let reason =
             trunks_not_held(&temp.path().join("ledger.json"), &["sample".into()], "evt_steer")
                 .unwrap();

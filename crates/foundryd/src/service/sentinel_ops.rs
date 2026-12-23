@@ -141,7 +141,6 @@ pub(super) fn show(
 mod tests {
     use std::sync::{Arc, RwLock};
 
-    use tempfile::NamedTempFile;
     use tokio::sync::Notify;
     use tonic::Request;
 
@@ -180,7 +179,7 @@ mod tests {
         let mut store = SentinelStore::default_seed();
         store.sentinels[0].enabled = false;
         let sentinels = Arc::new(RwLock::new(store));
-        let tmp = NamedTempFile::new().unwrap();
+        let tmp = foundry_sdk::test_support::MemoryFile::new();
         let path = tmp.path().to_path_buf();
         let reload = Arc::new(Notify::new());
 
@@ -205,7 +204,7 @@ mod tests {
     #[test]
     fn disable_flips_sentinel_and_persists_to_file() {
         let sentinels = Arc::new(RwLock::new(SentinelStore::default_seed()));
-        let tmp = NamedTempFile::new().unwrap();
+        let tmp = foundry_sdk::test_support::MemoryFile::new();
         let path = tmp.path().to_path_buf();
         let reload = Arc::new(Notify::new());
 
@@ -229,7 +228,7 @@ mod tests {
     #[test]
     fn enable_unknown_sentinel_returns_not_found() {
         let sentinels = Arc::new(RwLock::new(SentinelStore::default_seed()));
-        let tmp = NamedTempFile::new().unwrap();
+        let tmp = foundry_sdk::test_support::MemoryFile::new();
         let reload = Arc::new(Notify::new());
 
         let err = enable(
@@ -248,7 +247,7 @@ mod tests {
     #[test]
     fn disable_unknown_sentinel_returns_not_found() {
         let sentinels = Arc::new(RwLock::new(SentinelStore::default_seed()));
-        let tmp = NamedTempFile::new().unwrap();
+        let tmp = foundry_sdk::test_support::MemoryFile::new();
         let reload = Arc::new(Notify::new());
 
         let err = disable(

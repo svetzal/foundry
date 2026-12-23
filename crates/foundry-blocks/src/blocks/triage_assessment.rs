@@ -215,7 +215,7 @@ mod tests {
 
     #[tokio::test]
     async fn accepts_high_severity_assessment() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success_with(
             r#"{"accepted": true, "reason": "severity warrants fix"}"#,
         );
@@ -248,7 +248,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_low_severity_assessment() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success_with(
             r#"{"accepted": false, "reason": "too trivial to fix"}"#,
         );
@@ -274,7 +274,7 @@ mod tests {
 
     #[tokio::test]
     async fn forwards_assessment_fields() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success_with(r#"{"accepted": true, "reason": "ok"}"#);
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());

@@ -1,5 +1,6 @@
 //! Supersession through the real engine, finalizer, daemon log and Watch.
 use super::*;
+use foundry_sdk::files::FileProbe as _;
 
 fn hash(checkout: &Path, reference: &str) -> String {
     let output = Command::new("git")
@@ -21,7 +22,11 @@ impl AgentGateway for LandingAgent {
         let mut calls = self.0.lock().unwrap();
         *calls += 1;
         let reply = if *calls == 1 {
-            std::fs::write(request.working_dir.join("new-task.txt"), "fresh deliverable").unwrap();
+            foundry_sdk::files::write(
+                request.working_dir.join("new-task.txt"),
+                "fresh deliverable",
+            )
+            .unwrap();
             "Implemented"
         } else {
             r#"```json
@@ -104,7 +109,8 @@ fn supersession_fixture(
         Some(&checkout),
         &["checkout", "-b", "edited-squash", "integration-trunk~1"]
     ));
-    std::fs::write(checkout.join("preserved.txt"), "preserved change with edits").unwrap();
+    foundry_sdk::files::write(checkout.join("preserved.txt"), "preserved change with edits")
+        .unwrap();
     assert!(git_ok(Some(&checkout), &["add", "preserved.txt"]));
     assert!(git_ok(Some(&checkout), &["commit", "-m", "edited squash"]));
     let mut edited = preserved.clone();
@@ -113,7 +119,7 @@ fn supersession_fixture(
     untouched.push(edited);
     // Independent unmatched patches must remain obligations too.
     assert!(git_ok(Some(&checkout), &["checkout", "-b", "unmatched", "integration-trunk"]));
-    std::fs::write(checkout.join("unmatched.txt"), "still owed").unwrap();
+    foundry_sdk::files::write(checkout.join("unmatched.txt"), "still owed").unwrap();
     assert!(git_ok(Some(&checkout), &["add", "unmatched.txt"]));
     assert!(git_ok(Some(&checkout), &["commit", "-m", "unmatched work"]));
     let mut unmatched = preserved.clone();
@@ -139,7 +145,7 @@ fn prior_history(dir: &Path, item: &WorkItem) -> (Event, PathBuf, Vec<u8>) {
         .write(&previous)
         .unwrap();
     let path = events.join(format!("{}.jsonl", previous.occurred_at.format("%Y-%m")));
-    let bytes = std::fs::read(&path).unwrap();
+    let bytes = foundry_sdk::files::read(&path).unwrap();
     (previous, path, bytes)
 }
 
@@ -188,8 +194,7 @@ async fn assert_supersession(proof: &str, source: &str) {
         items.iter().filter(|item| item.id != preserved.id).cloned().collect();
     let agent = Arc::new(LandingAgent(Mutex::new(0)));
     let engine = continuation_engine(agent.clone(), registry.clone(), &ledger);
-    let (mut client, server, mut events) =
-        resume_service(dir.path(), registry.clone(), engine).await;
+    let (mut client, mut events) = resume_service(dir.path(), registry.clone(), engine);
     let watch = client
         .watch(crate::proto::WatchRequest {
             project: preserved.project.clone(),
@@ -233,7 +238,7 @@ async fn assert_supersession(proof: &str, source: &str) {
     assert_ne!(commit, before_landing);
     assert_ne!(commit, preserved_hash);
     assert_eq!(terminal.payload["preservation_ref"], commit);
-    assert!(!Path::new(terminal.payload["task_worktree"].as_str().unwrap()).exists());
+    assert!(!Path::new(terminal.payload["task_worktree"].as_str().unwrap()).present());
     let store = WorkItemStore::load(&ledger).unwrap();
     for original in &untouched {
         assert_eq!(store.find(&original.id), Some(original), "{}", original.id);
@@ -254,21 +259,20 @@ async fn assert_supersession(proof: &str, source: &str) {
     assert_eq!(task.disposition.as_ref().unwrap().landed_commit.as_ref(), Some(&commit));
     assert_settled_reads(&mut client, dir.path(), &observed, &previous, landed, task, &commit)
         .await;
-    assert!(std::fs::read(history_path).unwrap().starts_with(&history));
-    let bytes = std::fs::read(&ledger).unwrap();
+    assert!(foundry_sdk::files::read(history_path).unwrap().starts_with(&history));
+    let bytes = foundry_sdk::files::read(&ledger).unwrap();
     let repeat = foundry_blocks::blocks::SettleWorkItem::with_registry(ledger.clone(), registry);
     let unexpected = repeat.execute(terminal).await.unwrap().events;
     assert!(
         unexpected.is_empty(),
         "expected `repeat.execute(terminal).await.unwrap().events` to be empty: {unexpected:?}"
     );
-    assert_eq!(std::fs::read(&ledger).unwrap(), bytes);
+    assert_eq!(foundry_sdk::files::read(&ledger).unwrap(), bytes);
     assert_eq!(*agent.0.lock().unwrap(), 2);
-    server.abort();
 }
 
 async fn assert_settled_reads(
-    client: &mut crate::proto::foundry_client::FoundryClient<tonic::transport::Channel>,
+    client: &mut crate::chain_tests::InProcessClient,
     dir: &Path,
     observed: &[Event],
     previous: &Event,
@@ -339,7 +343,7 @@ fn unresolved_evidence(checkout: &Path, dir: &Path, fault: &str, preserved: &mut
             Some(format!("bundle:{}", dir.join("missing.bundle").display()));
     } else if fault == "divergent-remote" {
         assert!(git_ok(Some(checkout), &["checkout", "-b", "remote-diverged"]));
-        std::fs::write(checkout.join("remote-only.txt"), "not on trunk").unwrap();
+        foundry_sdk::files::write(checkout.join("remote-only.txt"), "not on trunk").unwrap();
         assert!(git_ok(Some(checkout), &["add", "remote-only.txt"]));
         assert!(git_ok(Some(checkout), &["commit", "-m", "remote-only preserved work"]));
         assert!(git_ok(
@@ -386,7 +390,7 @@ async fn supersession_git_failures_no_landing_and_failed_save_are_not_proof() {
         }
         .save(&ledger)
         .unwrap();
-        let bytes = std::fs::read(&ledger).unwrap();
+        let bytes = foundry_sdk::files::read(&ledger).unwrap();
         let registry =
             test_helpers::registry_with_project("test-project", checkout.to_str().unwrap());
         if fault == "not-a-repository" {
@@ -396,7 +400,7 @@ async fn supersession_git_failures_no_landing_and_failed_save_are_not_proof() {
             registry.write().unwrap().projects[0].branch = "absent-trunk".into();
         }
         if fault == "save-failure" {
-            std::fs::create_dir(ledger.with_extension("json.tmp")).unwrap();
+            foundry_sdk::files::create_dir(ledger.with_extension("json.tmp")).unwrap();
         }
         let events_dir = dir.path().join("events");
         let (tx, mut watch) = tokio::sync::broadcast::channel(64);
@@ -416,7 +420,7 @@ async fn supersession_git_failures_no_landing_and_failed_save_are_not_proof() {
             .filter(|event| event.event_type == EventType::WorkItemSettled)
             .collect();
         if fault == "save-failure" {
-            assert_eq!(std::fs::read(&ledger).unwrap(), bytes);
+            assert_eq!(foundry_sdk::files::read(&ledger).unwrap(), bytes);
             assert!(settlements.is_empty(), "expected `settlements` to be empty: {settlements:?}");
         } else {
             assert_eq!(settlements.len(), 1);
@@ -447,7 +451,7 @@ async fn supersession_git_failures_no_landing_and_failed_save_are_not_proof() {
 /// Commit `files` on the current branch of `checkout`.
 fn commit_files(checkout: &Path, files: &[(&str, &str)], message: &str) {
     for (name, content) in files {
-        std::fs::write(checkout.join(name), content).unwrap();
+        foundry_sdk::files::write(checkout.join(name), content).unwrap();
     }
     assert!(git_ok(Some(checkout), &["add", "--all"]));
     assert!(git_ok(Some(checkout), &["commit", "-m", message]));
@@ -573,7 +577,10 @@ impl AgentGateway for HeldLandingAgent {
             if request.access == foundry_sdk::gateway::AgentAccess::Full {
                 self.started.notify_one();
                 self.release.notified().await;
-                std::fs::write(request.working_dir.join("new-task.txt"), "fresh deliverable")?;
+                foundry_sdk::files::write(
+                    request.working_dir.join("new-task.txt"),
+                    "fresh deliverable",
+                )?;
                 Ok(AgentResponse::success("Implemented"))
             } else {
                 Ok(AgentResponse::success("```json\n{\"verdict\":\"complete\"}\n```"))
@@ -607,8 +614,7 @@ async fn automatic_supersession_respects_concurrent_owner_cancellation_and_unrel
         release: tokio::sync::Notify::new(),
     });
     let engine = continuation_engine(agent.clone(), registry.clone(), &ledger);
-    let (mut client, server, mut events) =
-        resume_service(dir.path(), registry.clone(), engine).await;
+    let (mut client, mut events) = resume_service(dir.path(), registry.clone(), engine);
     let watch = client
         .watch(crate::proto::WatchRequest {
             project: preserved.project.clone(),
@@ -674,14 +680,13 @@ async fn automatic_supersession_respects_concurrent_owner_cancellation_and_unrel
     assert_eq!(recorded[0].event_id, previous.id);
     assert_eq!(recorded[1].payload.state, WorkItemState::Cancelled);
     assert_eq!(recorded[1].trace_id, preserved.trace_id);
-    assert!(std::fs::read(log_path).unwrap().starts_with(&history));
+    assert!(foundry_sdk::files::read(log_path).unwrap().starts_with(&history));
     let repeat = foundry_blocks::blocks::SettleWorkItem::with_registry(ledger, registry);
     let unexpected = repeat.execute(terminal).await.unwrap().events;
     assert!(
         unexpected.is_empty(),
         "expected `repeat.execute(terminal).await.unwrap().events` to be empty: {unexpected:?}"
     );
-    server.abort();
 }
 
 #[tokio::test]
@@ -695,13 +700,13 @@ async fn scheduled_reconciliation_proves_registered_trunk_and_preserves_history(
     for proof in ["ancestry", "cherry"] {
         for source in ["local", "remote", "bundle"] {
             // Git reports canonical worktree paths, including /private/var on macOS.
-            let temp_root = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+            let temp_root = foundry_sdk::files::canonicalize(std::env::temp_dir()).unwrap();
             let dir = tempfile::tempdir_in(temp_root).unwrap();
             let (checkout, preserved, mut untouched, trunk, _) =
                 supersession_fixture(dir.path(), proof, source);
             // A running item's identity is obtained from durable trace evidence, not its name.
             let active_root = dir.path().join("worktrees/test-project/active-work");
-            std::fs::create_dir_all(active_root.parent().unwrap()).unwrap();
+            foundry_sdk::files::create_dir_all(active_root.parent().unwrap()).unwrap();
             assert!(git_ok(
                 Some(&checkout),
                 &[
@@ -720,8 +725,8 @@ async fn scheduled_reconciliation_proves_registered_trunk_and_preserves_history(
                 .with_trace_id(running.trace_id.clone());
             let active_id = running.id.clone();
             let orphan = dir.path().join("worktrees/test-project/orphan-directory");
-            std::fs::create_dir_all(&orphan).unwrap();
-            std::fs::write(orphan.join("keep.txt"), "valuable orphan content").unwrap();
+            foundry_sdk::files::create_dir_all(&orphan).unwrap();
+            foundry_sdk::files::write(orphan.join("keep.txt"), "valuable orphan content").unwrap();
             let informational = dir.path().join("personal worktree");
             assert!(git_ok(
                 Some(&checkout),
@@ -753,7 +758,7 @@ async fn scheduled_reconciliation_proves_registered_trunk_and_preserves_history(
                     &trunk
                 ]
             ));
-            std::fs::write(checkout.join("dirty.txt"), "keep dirty checkout").unwrap();
+            foundry_sdk::files::write(checkout.join("dirty.txt"), "keep dirty checkout").unwrap();
             assert!(git_ok(Some(&checkout), &["branch", "foundry-task/unlanded", "unmatched"]));
             assert!(git_ok(
                 Some(&checkout),
@@ -776,7 +781,7 @@ async fn scheduled_reconciliation_proves_registered_trunk_and_preserves_history(
                 .preservation_ref
                 .as_ref()
                 .and_then(|reference| reference.strip_prefix("bundle:"))
-                .map(|path| (PathBuf::from(path), std::fs::read(path).unwrap()));
+                .map(|path| (PathBuf::from(path), foundry_sdk::files::read(path).unwrap()));
             let ledger = dir.path().join("work-items.json");
             let mut items = untouched.clone();
             items.push(preserved.clone());
@@ -808,11 +813,10 @@ async fn scheduled_reconciliation_proves_registered_trunk_and_preserves_history(
             ));
             let content_snapshots = [&checkout, &active_root, &informational, &orphan]
                 .map(|path| (path.clone(), content_snapshot(path)));
-            let index_snapshot = std::fs::read(checkout.join(".git/index")).unwrap();
+            let index_snapshot = foundry_sdk::files::read(checkout.join(".git/index")).unwrap();
             let local_before = git_text(&checkout, &["for-each-ref", "refs/heads"]);
             let remote_before = git_text(&checkout, &["ls-remote", "--heads", "origin"]);
-            let (mut client, server, mut events) =
-                resume_service(dir.path(), registry, engine).await;
+            let (mut client, mut events) = resume_service(dir.path(), registry, engine);
             let watch = client
                 .watch(crate::proto::WatchRequest {
                     project: String::new(),
@@ -907,7 +911,8 @@ async fn scheduled_reconciliation_proves_registered_trunk_and_preserves_history(
             let bundled = source == "bundle";
             assert_eq!(has("orphan_branch", "refs/heads/foundry-task/preserved-work"), bundled);
             assert_eq!(report.orphan_branches, 4 + usize::from(bundled));
-            let digest = std::fs::read_to_string(report.digest_path.as_ref().unwrap()).unwrap();
+            let digest =
+                foundry_sdk::files::read_to_string(report.digest_path.as_ref().unwrap()).unwrap();
             assert_eq!(digest, report.markdown);
             assert!(digest.contains(&preserved.id));
             assert!(digest.contains("foundry-task/remote-only"));
@@ -939,7 +944,7 @@ async fn scheduled_reconciliation_proves_registered_trunk_and_preserves_history(
             assert_eq!(evidence[0].event_id, previous.id);
             assert_eq!(evidence[1].trace_id, preserved.trace_id);
             assert_eq!(evidence[1].payload.reason, format!("superseded by {trunk}"));
-            assert!(std::fs::read(&history_path).unwrap().starts_with(&history));
+            assert!(foundry_sdk::files::read(&history_path).unwrap().starts_with(&history));
             let fetched = client
                 .get_work_item(crate::proto::GetWorkItemRequest {
                     id: preserved.id.clone(),
@@ -975,23 +980,25 @@ async fn scheduled_reconciliation_proves_registered_trunk_and_preserves_history(
             assert_eq!(git_text(&checkout, &["for-each-ref", "refs/heads"]), local_before);
             assert_eq!(git_text(&checkout, &["ls-remote", "--heads", "origin"]), remote_before);
             assert_eq!(
-                std::fs::read_to_string(orphan.join("keep.txt")).unwrap(),
+                foundry_sdk::files::read_to_string(orphan.join("keep.txt")).unwrap(),
                 "valuable orphan content"
             );
             assert_eq!(
-                std::fs::read_to_string(checkout.join("dirty.txt")).unwrap(),
+                foundry_sdk::files::read_to_string(checkout.join("dirty.txt")).unwrap(),
                 "keep dirty checkout"
             );
             for (path, snapshot) in content_snapshots {
                 assert_eq!(content_snapshot(&path), snapshot, "{}", path.display());
             }
-            assert_eq!(std::fs::read(checkout.join(".git/index")).unwrap(), index_snapshot);
+            assert_eq!(
+                foundry_sdk::files::read(checkout.join(".git/index")).unwrap(),
+                index_snapshot
+            );
             if let Some((path, bytes)) = bundle_snapshot {
-                assert_eq!(std::fs::read(path).unwrap(), bytes);
+                assert_eq!(foundry_sdk::files::read(path).unwrap(), bytes);
             }
-            assert!(active_root.exists());
-            assert!(informational.exists());
-            server.abort();
+            assert!(active_root.present());
+            assert!(informational.present());
         }
     }
 }
@@ -1037,7 +1044,7 @@ async fn reconcile_service_surfaces_fetch_git_ledger_and_digest_failures() {
         }
         .save(&ledger)
         .unwrap();
-        let bytes = std::fs::read(&ledger).unwrap();
+        let bytes = foundry_sdk::files::read(&ledger).unwrap();
         let registry =
             test_helpers::registry_with_project("test-project", checkout.to_str().unwrap());
         registry.write().unwrap().projects[0].branch = "integration-trunk".into();
@@ -1056,12 +1063,12 @@ async fn reconcile_service_surfaces_fetch_git_ledger_and_digest_failures() {
                 registry.write().unwrap().projects[0].path =
                     dir.path().join("missing checkout").display().to_string();
             }
-            "ledger" => std::fs::create_dir(ledger.with_extension("json.tmp")).unwrap(),
-            "digest" => std::fs::write(&output, "block directory creation").unwrap(),
+            "ledger" => foundry_sdk::files::create_dir(ledger.with_extension("json.tmp")).unwrap(),
+            "digest" => foundry_sdk::files::write(&output, "block directory creation").unwrap(),
             _ => unreachable!(),
         }
         let engine = reconciliation_engine(dir.path(), registry.clone(), output);
-        let (mut client, server, mut events) = resume_service(dir.path(), registry, engine).await;
+        let (mut client, mut events) = resume_service(dir.path(), registry, engine);
         let error = client
             .reconcile_work(crate::proto::ReconcileWorkRequest::default())
             .await
@@ -1096,11 +1103,10 @@ async fn reconcile_service_surfaces_fetch_git_ledger_and_digest_failures() {
                 "expected `report.settled_ids` to be empty: {:?}",
                 report.settled_ids
             );
-            assert_eq!(std::fs::read(&ledger).unwrap(), bytes);
+            assert_eq!(foundry_sdk::files::read(&ledger).unwrap(), bytes);
             assert!(!observed.iter().any(|e| e.event_type == EventType::WorkItemSettled));
             assert!(report.digest_path.is_some());
         }
-        server.abort();
     }
 }
 
@@ -1132,13 +1138,13 @@ async fn reconcile_reloads_under_owner_gate_and_keeps_concurrent_cancellation_an
     let registry = test_helpers::registry_with_project("test-project", checkout.to_str().unwrap());
     registry.write().unwrap().projects[0].branch = "integration-trunk".into();
     let engine = reconciliation_engine(dir.path(), registry.clone(), dir.path().join("reconcile"));
-    let (mut client, server, mut events) = resume_service(dir.path(), registry, engine).await;
+    let (mut client, mut events) = resume_service(dir.path(), registry, engine);
     let mut runner = client.clone();
     let invocation = tokio::spawn(async move {
         runner.reconcile_work(crate::proto::ReconcileWorkRequest::default()).await
     });
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while !entered.exists() {
+        while !entered.present() {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
@@ -1165,7 +1171,7 @@ async fn reconcile_reloads_under_owner_gate_and_keeps_concurrent_cancellation_an
         store.upsert(unrelated.clone());
         store.save(&ledger).unwrap();
     }
-    std::fs::write(&release, "continue").unwrap();
+    foundry_sdk::files::write(&release, "continue").unwrap();
     let response = tokio::time::timeout(std::time::Duration::from_secs(15), invocation)
         .await
         .unwrap()
@@ -1197,13 +1203,12 @@ async fn reconcile_reloads_under_owner_gate_and_keeps_concurrent_cancellation_an
             && e.payload["item_id"] == preserved.id)
     );
     assert!(!observed.iter().any(|e| e.event_type == EventType::WorkItemSettled));
-    server.abort();
 }
 
 /// File bytes only: repository object and tracking-ref updates are checked separately.
 fn content_snapshot(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
     fn visit(root: &Path, path: &Path, files: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>) {
-        for entry in std::fs::read_dir(path).unwrap() {
+        for entry in foundry_sdk::files::read_dir(path).unwrap() {
             let entry = entry.unwrap();
             let path = entry.path();
             if entry.file_type().unwrap().is_dir() {
@@ -1213,7 +1218,7 @@ fn content_snapshot(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>>
             } else {
                 files.insert(
                     path.strip_prefix(root).unwrap().to_path_buf(),
-                    std::fs::read(path).unwrap(),
+                    foundry_sdk::files::read(path).unwrap(),
                 );
             }
         }

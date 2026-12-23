@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::StoreError;
 use crate::event::EventType;
+use crate::store_file;
 use crate::throttle::Throttle;
 
 /// Current sentinel store format version.
@@ -34,6 +35,24 @@ pub struct SentinelStore {
 }
 
 impl SentinelStore {
+    /// Decode the store from the text of its file.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `text` is not valid JSON for this store.
+    pub fn from_json(text: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(text)
+    }
+
+    /// Encode the store as the text of its file.
+    ///
+    /// # Errors
+    ///
+    /// Fails when serialization fails, which it does not for this type.
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
     /// Deserialize a sentinel store from a JSON file at the given path.
     ///
     /// # Errors
@@ -42,20 +61,12 @@ impl SentinelStore {
     /// [`StoreError::Io`] on read failure, and [`StoreError::Parse`] when
     /// the file contains malformed JSON.
     pub fn load(path: &Path) -> Result<Self, StoreError> {
-        if !path.exists() {
-            return Err(StoreError::NotFound {
+        match store_file::read(path)? {
+            Some(text) => Self::from_json(&text).map_err(store_file::json_at(path)),
+            None => Err(StoreError::NotFound {
                 path: path.to_owned(),
-            });
+            }),
         }
-        let content = std::fs::read_to_string(path).map_err(|source| StoreError::Io {
-            path: path.to_owned(),
-            source,
-        })?;
-        let store: Self = serde_json::from_str(&content).map_err(|source| StoreError::Parse {
-            path: path.to_owned(),
-            source,
-        })?;
-        Ok(store)
     }
 
     /// Serialize the store to a JSON file at the given path, creating
@@ -67,25 +78,7 @@ impl SentinelStore {
     /// write fails, or [`StoreError::Parse`] if serialization fails (extremely
     /// rare in practice).
     pub fn save(&self, path: &Path) -> Result<(), StoreError> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|source| StoreError::Io {
-                path: path.to_owned(),
-                source,
-            })?;
-        }
-        let content = serde_json::to_string_pretty(self).map_err(|source| StoreError::Parse {
-            path: path.to_owned(),
-            source,
-        })?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, content).map_err(|source| StoreError::Io {
-            path: tmp.clone(),
-            source,
-        })?;
-        std::fs::rename(&tmp, path).map_err(|source| StoreError::Io {
-            path: path.to_owned(),
-            source,
-        })
+        store_file::replace(path, &self.to_json().map_err(store_file::json_at(path))?)
     }
 
     /// Look up a sentinel by name.
@@ -290,9 +283,7 @@ pub enum SentinelMutationError {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write as _;
-
-    use tempfile::NamedTempFile;
+    use crate::files::FileProbe as _;
 
     use super::*;
 
@@ -469,10 +460,10 @@ mod tests {
 
     #[test]
     fn load_reads_store_from_file() {
-        let mut file = NamedTempFile::new().unwrap();
-        file.write_all(SEED_JSON.as_bytes()).unwrap();
-        file.flush().unwrap();
-        let store = SentinelStore::load(file.path()).unwrap();
+        let dir = crate::test_support::MemoryDir::new();
+        let path = dir.path().join("sentinels.json");
+        crate::files::write(&path, SEED_JSON).unwrap();
+        let store = SentinelStore::load(&path).unwrap();
         assert_eq!(store.sentinels.len(), 1);
         assert_eq!(store.sentinels[0].name, "nightly-maintenance");
     }
@@ -480,7 +471,7 @@ mod tests {
     #[test]
     fn save_and_load_round_trip_preserves_seed() {
         let original = SentinelStore::default_seed();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::MemoryDir::new();
         let path = dir.path().join("sentinels.json");
 
         original.save(&path).unwrap();
@@ -496,15 +487,15 @@ mod tests {
 
     #[test]
     fn save_creates_parent_directories() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::MemoryDir::new();
         let path = dir.path().join("nested").join("dir").join("sentinels.json");
         SentinelStore::default_seed().save(&path).unwrap();
-        assert!(path.exists());
+        assert!(path.present());
     }
 
     #[test]
     fn save_replaces_file_atomically_without_leaving_tmp() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::MemoryDir::new();
         let path = dir.path().join("sentinels.json");
         let original = SentinelStore::default_seed();
         original.save(&path).unwrap();
@@ -518,7 +509,7 @@ mod tests {
         let loaded = SentinelStore::load(&path).unwrap();
         assert!(loaded.sentinels.is_empty());
         assert!(
-            !path.with_extension("json.tmp").exists(),
+            !path.with_extension("json.tmp").present(),
             "atomic save should not leave a temporary sentinel file behind"
         );
     }
@@ -526,21 +517,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn save_failure_with_readonly_directory_leaves_existing_bytes_unchanged() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::MemoryDir::new();
         let path = dir.path().join("sentinels.json");
         let original = SentinelStore::default_seed();
         original.save(&path).unwrap();
-        let before = std::fs::read(&path).unwrap();
+        let before = crate::files::read(&path).unwrap();
 
-        let mut file_permissions = std::fs::metadata(&path).unwrap().permissions();
-        file_permissions.set_mode(0o644);
-        std::fs::set_permissions(&path, file_permissions).unwrap();
-
-        let mut dir_permissions = std::fs::metadata(dir.path()).unwrap().permissions();
-        dir_permissions.set_mode(0o555);
-        std::fs::set_permissions(dir.path(), dir_permissions).unwrap();
+        dir.refuse_writes(dir.path());
 
         let err = SentinelStore {
             version: SENTINEL_STORE_VERSION,
@@ -549,21 +532,19 @@ mod tests {
         .save(&path)
         .unwrap_err();
 
-        let mut restore = std::fs::metadata(dir.path()).unwrap().permissions();
-        restore.set_mode(0o755);
-        std::fs::set_permissions(dir.path(), restore).unwrap();
+        dir.accept_writes(dir.path());
 
         assert!(
             matches!(err, StoreError::Io { .. }),
             "expected StoreError::Io when temp-file create/rename cannot proceed, got {err:?}"
         );
-        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(crate::files::read(&path).unwrap(), before);
     }
 
     #[test]
     fn load_missing_file_returns_not_found() {
         use crate::error::StoreError;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::MemoryDir::new();
         let path = dir.path().join("does-not-exist.json");
         let err = SentinelStore::load(&path).unwrap_err();
         assert!(
@@ -575,9 +556,9 @@ mod tests {
     #[test]
     fn load_malformed_file_returns_parse_error() {
         use crate::error::StoreError;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::MemoryDir::new();
         let path = dir.path().join("sentinels.json");
-        std::fs::write(&path, "{ not valid json }").unwrap();
+        crate::files::write(&path, "{ not valid json }").unwrap();
         let err = SentinelStore::load(&path).unwrap_err();
         assert!(
             matches!(err, StoreError::Parse { .. }),

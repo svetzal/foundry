@@ -6,6 +6,7 @@
 //! process so `FOUNDRY_WORKTREES_DIR`, `FOUNDRY_PRESERVED_DIR` and the global
 //! Git configuration never leak into parallel tests.
 
+use foundry_sdk::files::FileProbe as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -97,7 +98,7 @@ impl World {
         git(root, &["init", "-b", "main", checkout.to_str().unwrap()]).await;
         git(&checkout, &["config", "user.name", "Test"]).await;
         git(&checkout, &["config", "user.email", "test@example.com"]).await;
-        std::fs::write(checkout.join("app.txt"), "base\n").unwrap();
+        foundry_sdk::files::write(checkout.join("app.txt"), "base\n").unwrap();
         git(&checkout, &["add", "app.txt"]).await;
         git(&checkout, &["commit", "-q", "-m", "base"]).await;
         git(&checkout, &["remote", "add", "origin", remote.to_str().unwrap()]).await;
@@ -106,7 +107,7 @@ impl World {
         // The cycle's worktree, as `prepare_task_workspace` lays it out, with
         // the agent's uncommitted edit in it.
         let worktree = foundry_sdk::paths::worktrees_dir().join(PROJECT).join(WORKSPACE);
-        std::fs::create_dir_all(worktree.parent().unwrap()).unwrap();
+        foundry_sdk::files::create_dir_all(worktree.parent().unwrap()).unwrap();
         git(
             &checkout,
             &[
@@ -120,7 +121,7 @@ impl World {
             ],
         )
         .await;
-        std::fs::write(worktree.join("app.txt"), "half-finished change\n").unwrap();
+        foundry_sdk::files::write(worktree.join("app.txt"), "half-finished change\n").unwrap();
 
         let mut item = WorkItem::dispatched(
             WorkItemSpec {
@@ -297,7 +298,7 @@ async fn plain_now_keeps_the_cycle_preserved(root: &Path) -> World {
     assert!(events.iter().any(|event| event.event_type == EventType::WorkItemSettled
         && event.payload["item_id"] == world.item.as_str()
         && event.payload["state"] == "preserved"));
-    assert!(!world.worktree.exists(), "the work is on the branch, not the worktree");
+    assert!(!world.worktree.present(), "the work is on the branch, not the worktree");
     assert!(local(&world.checkout, BRANCH).await);
     assert!(on_origin(&world.checkout, BRANCH).await);
     let preserved = git(&world.checkout, &["show", &format!("{BRANCH}:app.txt")]).await;
@@ -414,7 +415,7 @@ async fn discard_work_disposes(root: &Path) {
     assert!(!cancelled.kept_by_campaign_cancel());
     assert!(events.iter().any(|event| event.event_type == EventType::WorkItemCancelled
         && event.payload["item_id"] == world.item.as_str()));
-    assert!(!world.worktree.exists());
+    assert!(!world.worktree.present());
     assert!(!local(&world.checkout, BRANCH).await);
     assert!(!on_origin(&world.checkout, BRANCH).await, "discarded work is never pushed");
 }
@@ -440,7 +441,7 @@ async fn isolated(scenario_name: &str, test: &str) {
     }
     let root = tempfile::tempdir().unwrap();
     let global = root.path().join("gitconfig");
-    std::fs::write(&global, "").unwrap();
+    foundry_sdk::files::write(&global, "").unwrap();
     let output = tokio::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test, "--nocapture"])
         .env(CHILD_ENV, root.path())

@@ -92,7 +92,7 @@ fn pending_action_persists_original_external_evidence_without_changing_owner_fin
     let bound = store.bind_external_context("shared", &action.id, context.clone()).unwrap();
     assert_eq!(bound.fingerprint, action.fingerprint);
     assert!(store.pending_action_is_current("shared", &action.id).unwrap());
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_support::MemoryDir::new();
     let path = dir.path().join("campaigns.json");
     store.save(&path).unwrap();
     let mut restored = CampaignStore::load(&path).unwrap();
@@ -594,7 +594,7 @@ fn configured_pairings_alternate_on_work_actions_and_preserve_legacy_inheritance
 
 #[test]
 fn concurrent_steering_claims_share_the_existing_store_guard() {
-    let home = tempfile::tempdir().unwrap();
+    let home = crate::test_support::MemoryDir::new();
     let path = home.path().join("campaigns.json");
     store().save(&path).unwrap();
     let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));

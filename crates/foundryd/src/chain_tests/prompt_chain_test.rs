@@ -6,6 +6,7 @@
 //! - Assessment/triage/plan blocks do NOT fire
 //! - Standard iterate still works when engine has both formations
 
+use foundry_sdk::files::FileProbe as _;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, RwLock};
@@ -144,15 +145,15 @@ fn save_campaign(path: &std::path::Path, repo: &std::path::Path, context_paths: 
             writable_repositories: vec![],
         })
         .unwrap();
-    assert!(repo.exists());
+    assert!(repo.present());
     store.save(path).unwrap();
 }
 
 #[tokio::test]
 async fn prompt_workflow_happy_path() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("CHARTER.md"), "a".repeat(100)).unwrap();
-    std::fs::write(
+    let dir = foundry_sdk::test_support::MemoryDir::new();
+    foundry_sdk::files::write(dir.path().join("CHARTER.md"), "a".repeat(100)).unwrap();
+    foundry_sdk::files::write(
         dir.path().join(".hone-gates.json"),
         r#"{"gates":[{"name":"fmt","command":"true","required":true}]}"#,
     )
@@ -253,8 +254,8 @@ async fn task_workflow_happy_path() {
     assert!(git_ok(None, &["init", "-b", "main", checkout.to_str().unwrap()]));
     assert!(git_ok(Some(&checkout), &["config", "user.email", "foundry-test@example.com"]));
     assert!(git_ok(Some(&checkout), &["config", "user.name", "Foundry Test"]));
-    std::fs::write(checkout.join("CHARTER.md"), "a".repeat(100)).unwrap();
-    std::fs::write(
+    foundry_sdk::files::write(checkout.join("CHARTER.md"), "a".repeat(100)).unwrap();
+    foundry_sdk::files::write(
         checkout.join(".hone-gates.json"),
         r#"{"gates":[{"name":"fmt","command":"true","required":true}]}"#,
     )
@@ -338,11 +339,11 @@ async fn task_workflow_happy_path() {
 
 #[tokio::test]
 async fn campaign_dry_run_completes_one_simulated_task_without_looping() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
     let repo = dir.path().join("repo");
-    std::fs::create_dir(&repo).unwrap();
-    std::fs::write(repo.join("CHARTER.md"), "a".repeat(100)).unwrap();
-    std::fs::write(
+    foundry_sdk::files::create_dir(&repo).unwrap();
+    foundry_sdk::files::write(repo.join("CHARTER.md"), "a".repeat(100)).unwrap();
+    foundry_sdk::files::write(
         repo.join(".hone-gates.json"),
         r#"{"gates":[{"name":"fmt","command":"true","required":true}]}"#,
     )
@@ -388,9 +389,9 @@ async fn campaign_dry_run_completes_one_simulated_task_without_looping() {
 
 #[tokio::test]
 async fn campaign_formation_error_records_operational_recovery() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
     let repo = dir.path().join("repo");
-    std::fs::create_dir(&repo).unwrap();
+    foundry_sdk::files::create_dir(&repo).unwrap();
     let store_path = dir.path().join("campaigns.json");
     save_campaign(&store_path, &repo, vec!["missing-context.md".to_string()]);
     let registry = test_helpers::registry_with_project("test-project", repo.to_str().unwrap());
@@ -436,9 +437,9 @@ async fn campaign_formation_error_records_operational_recovery() {
 
 #[tokio::test]
 async fn prompt_workflow_charter_failure_stops_chain() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
     // No CHARTER.md — charter check will fail
-    std::fs::write(
+    foundry_sdk::files::write(
         dir.path().join(".hone-gates.json"),
         r#"{"gates":[{"name":"fmt","command":"true","required":true}]}"#,
     )

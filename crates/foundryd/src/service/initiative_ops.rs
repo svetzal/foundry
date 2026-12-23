@@ -589,6 +589,7 @@ pub(super) fn list_findings(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use foundry_sdk::files::FileProbe as _;
     use serde_json::json;
 
     fn definition() -> String {
@@ -598,7 +599,7 @@ mod tests {
 
     #[test]
     fn add_and_decide_return_the_persisted_definition() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let path = dir.path().join("campaigns.json");
         let result = add(&path, &["sample".into()], &definition()).unwrap();
         assert_eq!(result.name, "test");
@@ -609,7 +610,7 @@ mod tests {
 
     #[test]
     fn wire_history_is_bounded_and_reports_the_complete_receipt_count() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let path = dir.path().join("campaigns.json");
         add(&path, &["sample".into()], &definition()).unwrap();
         let mut guard = lock(&path).unwrap();
@@ -640,26 +641,26 @@ mod tests {
 
     #[test]
     fn validation_and_save_failures_do_not_claim_success() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let path = dir.path().join("campaigns.json");
         assert_eq!(
             add(&path, &[], &definition()).unwrap_err().code(),
             tonic::Code::InvalidArgument
         );
-        assert!(!path.exists());
+        assert!(!path.present());
         add(&path, &["sample".into()], &definition()).unwrap();
-        let before = std::fs::read(&path).unwrap();
-        std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+        let before = foundry_sdk::files::read(&path).unwrap();
+        foundry_sdk::files::create_dir(path.with_extension("json.tmp")).unwrap();
         assert_eq!(
             decide(&path, "test", "Answer", &[], 0, &[]).unwrap_err().code(),
             tonic::Code::Internal
         );
-        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(foundry_sdk::files::read(&path).unwrap(), before);
     }
 
     #[test]
     fn unknown_and_duplicate_records_have_typed_errors() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let path = dir.path().join("campaigns.json");
         assert_eq!(get(&path, "absent", None).unwrap_err().code(), tonic::Code::NotFound);
         add(&path, &["sample".into()], &definition()).unwrap();
@@ -676,26 +677,26 @@ mod tests {
     #[test]
     fn terminal_retries_neither_save_again_nor_duplicate_owner_decisions() {
         for complete in [true, false] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = foundry_sdk::test_support::MemoryDir::new();
             let path = dir.path().join("campaigns.json");
             add(&path, &["sample".into()], &definition()).unwrap();
             let (first, changed) =
                 end(&path, "test", "Owner verified the outcome", complete).unwrap();
             assert!(changed);
-            let bytes = std::fs::read(&path).unwrap();
+            let bytes = foundry_sdk::files::read(&path).unwrap();
             // A retry must succeed even if an unnecessary save would fail.
-            std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+            foundry_sdk::files::create_dir(path.with_extension("json.tmp")).unwrap();
             let (second, changed) = end(&path, "test", "Repeated reason", complete).unwrap();
             assert!(!changed);
             assert_eq!(second.status, first.status);
             assert_eq!(second.owner_decisions, first.owner_decisions);
-            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            assert_eq!(foundry_sdk::files::read(&path).unwrap(), bytes);
         }
     }
 
     #[test]
     fn brief_reads_wait_for_the_matching_store_record() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let path = dir.path().join("campaigns.json");
         add(&path, &["sample".into()], &definition()).unwrap();
         set_brief(&path, "test", "Original").unwrap();
@@ -727,7 +728,7 @@ pub(super) async fn canonical_repository(path: &str) -> Result<std::path::PathBu
     if path.is_empty() {
         return Err(Status::invalid_argument("Tracker source repository is required"));
     }
-    let path = tokio::fs::canonicalize(path)
+    let path = foundry_sdk::files::nonblocking::canonicalize(path)
         .await
         .map_err(|error| Status::invalid_argument(format!("Tracker source repository: {error}")))?;
     let output = tokio::process::Command::new("git")
@@ -740,7 +741,7 @@ pub(super) async fn canonical_repository(path: &str) -> Result<std::path::PathBu
         return Err(Status::invalid_argument("Tracker source must be a Git repository"));
     }
     let root = std::path::PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-    tokio::fs::canonicalize(root)
+    foundry_sdk::files::nonblocking::canonicalize(root)
         .await
         .map_err(|error| Status::invalid_argument(format!("Tracker repository root: {error}")))
 }
@@ -1210,7 +1211,7 @@ mod steering_recovery_tests {
 
     #[test]
     fn restart_replays_pending_actions_until_a_durable_child_acknowledges_them() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let ledger_path = dir.path().join("work-items.json");
         let (path, action) = stored_action(dir.path());
         let replay = recover(&path, &ledger_path).unwrap();
@@ -1271,22 +1272,22 @@ mod steering_recovery_tests {
 
     #[test]
     fn failed_recovery_save_preserves_the_action_for_replay() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let (path, _) = stored_action(dir.path());
-        let bytes = std::fs::read(&path).unwrap();
-        std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+        let bytes = foundry_sdk::files::read(&path).unwrap();
+        foundry_sdk::files::create_dir(path.with_extension("json.tmp")).unwrap();
         assert_eq!(
             recover(&path, &dir.path().join("work-items.json")).unwrap_err().code(),
             tonic::Code::Internal
         );
-        assert_eq!(std::fs::read(&path).unwrap(), bytes);
-        std::fs::remove_dir(path.with_extension("json.tmp")).unwrap();
+        assert_eq!(foundry_sdk::files::read(&path).unwrap(), bytes);
+        foundry_sdk::files::remove_dir(path.with_extension("json.tmp")).unwrap();
         assert_eq!(recover(&path, &dir.path().join("work-items.json")).unwrap().len(), 1);
     }
 
     #[test]
     fn abandoned_steering_lease_queues_exactly_one_fresh_packet_after_restart() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let path = dir.path().join("campaigns.json");
         let ledger_path = dir.path().join("work-items.json");
         let mut store = CampaignStore::default();

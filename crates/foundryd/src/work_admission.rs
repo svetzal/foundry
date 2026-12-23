@@ -1121,6 +1121,7 @@ mod tests {
     use super::*;
     use foundry_engine::engine::Engine;
     use foundry_engine::event_writer::EventWriter;
+    use foundry_sdk::files::FileProbe as _;
     use foundry_sdk::registry::{ActionFlags, ProjectEntry, Stack};
     use foundry_sdk::task_block::{BlockFuture, BlockKind, TaskBlock, TaskBlockResult};
     use foundry_sdk::throttle::Throttle;
@@ -1259,7 +1260,7 @@ mod tests {
     }
 
     struct Harness {
-        dir: tempfile::TempDir,
+        dir: foundry_sdk::test_support::MemoryDir,
         policy: Arc<DurableWorkAdmission>,
         engine: Arc<Engine>,
         scheduler: crate::pacing::PacingScheduler,
@@ -1270,7 +1271,7 @@ mod tests {
             Self::with_blocks(admission, vec![])
         }
         fn with_blocks(admission: bool, blocks: Vec<Box<dyn TaskBlock>>) -> Self {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = foundry_sdk::test_support::MemoryDir::new();
             let registry = Arc::new(RwLock::new(Registry {
                 version: 2,
                 projects: ["alpha", "beta"]
@@ -1405,7 +1406,7 @@ mod tests {
             .with_source(Some(WorkSource::sentinel("nightly-maintenance")))
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn cancelled_started_root_keeps_its_join_and_slot_until_traversal_returns() {
         let entered = Arc::new(Notify::new());
         let finish = Arc::new(Notify::new());
@@ -1433,19 +1434,13 @@ mod tests {
             );
             store.save(&h.policy.path).expect("save");
         }
-        let join = tokio::spawn({
+        let mut join = tokio::spawn({
             let engine = h.engine.clone();
             let id = owner_id.clone();
             async move { engine.join_work(&id).await }
         });
         assert!(
-            tokio::time::timeout(Duration::from_millis(30), async {
-                while !join.is_finished() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .is_err(),
+            tokio::time::timeout(Duration::from_millis(30), &mut join).await.is_err(),
             "cancelled root must not report traversal completion early"
         );
         let next = h.submit(EventType::ReleaseRequested, "alpha");
@@ -1480,7 +1475,7 @@ mod tests {
             .expect("next join");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn nightly_stages_every_project_and_waits_for_campaign_repository_before_gather() {
         let h = Harness::new(true);
         let campaign = h.seed_running("alpha");
@@ -1512,7 +1507,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn manual_roots_share_repository_exclusion_and_host_cap_with_campaigns() {
         for kind in [
             EventType::ProjectMaintenanceRequested,
@@ -1538,7 +1533,7 @@ mod tests {
             assert!(result.is_success(), "{kind}");
         }
         let h = Harness::new(true);
-        std::fs::write(&h.policy.pacing.limits, r#"{"max_running":1}"#).expect("limits");
+        foundry_sdk::files::write(&h.policy.pacing.limits, r#"{"max_running":1}"#).expect("limits");
         let campaign = h.seed_running("alpha");
         let pending = h.submit(EventType::ReleaseRequested, "beta");
         h.admitted(1).await;
@@ -1553,7 +1548,7 @@ mod tests {
             .expect("join");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn supply_chain_waits_for_every_repository_it_can_repair() {
         let h = Harness::new(true);
         let campaign = h.seed_running("beta");
@@ -1571,7 +1566,7 @@ mod tests {
             .expect("join");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn forged_admission_marker_and_unwritable_event_log_cannot_execute() {
         let h = Harness::new(true);
         let mut forged = root(EventType::ReleaseRequested, "alpha");
@@ -1579,7 +1574,8 @@ mod tests {
         let result = h.engine.process(forged).await;
         assert!(!result.is_success());
         assert!(h.effects.lock().expect("effects").is_empty());
-        std::fs::write(h.dir.path().join("events-blocked"), "file").expect("block writer");
+        foundry_sdk::files::write(h.dir.path().join("events-blocked"), "file")
+            .expect("block writer");
         let policy = DurableWorkAdmission::new(
             h.policy.path.clone(),
             h.policy.registry.clone(),
@@ -1591,7 +1587,7 @@ mod tests {
         assert!(policy.prepare(&root(EventType::ReleaseRequested, "alpha"), None).is_err());
         assert!(h.items().is_empty(), "expected `h.items()` to be empty: {:?}", h.items());
     }
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn digest_agents_wait_for_the_same_host_capacity() {
         for kind in [
             EventType::CommitDigestStarted,
@@ -1600,7 +1596,8 @@ mod tests {
             EventType::OpsObserved,
         ] {
             let h = Harness::new(true);
-            std::fs::write(&h.policy.pacing.limits, r#"{"max_running":1}"#).expect("limits");
+            foundry_sdk::files::write(&h.policy.pacing.limits, r#"{"max_running":1}"#)
+                .expect("limits");
             let campaign = h.seed_running("alpha");
             let pending = h.submit(kind.clone(), "system");
             h.admitted(1).await;
@@ -1616,7 +1613,7 @@ mod tests {
             assert_eq!(h.effects.lock().expect("effects").len(), 1, "{kind}");
         }
     }
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn nested_release_keeps_one_owner_and_campaign_child_waits_until_formation_finishes() {
         let h = Harness::with_blocks(
             true,
@@ -1625,7 +1622,7 @@ mod tests {
                 to: EventType::ReleaseRequested,
             })],
         );
-        std::fs::write(&h.policy.pacing.limits, r#"{"max_running":1}"#).expect("limits");
+        foundry_sdk::files::write(&h.policy.pacing.limits, r#"{"max_running":1}"#).expect("limits");
         let pending = h.submit(EventType::PipelineCheckRequested, "alpha");
         h.admitted(1).await;
         h.scheduler.tick().await;
@@ -1644,7 +1641,7 @@ mod tests {
                 to: EventType::ExecutionRequested,
             })],
         );
-        std::fs::write(&h.policy.pacing.limits, r#"{"max_running":1}"#).expect("limits");
+        foundry_sdk::files::write(&h.policy.pacing.limits, r#"{"max_running":1}"#).expect("limits");
         let pending = h.submit(EventType::CampaignAdvanceRequested, "alpha");
         h.admitted(1).await;
         h.scheduler.tick().await;
@@ -1659,7 +1656,7 @@ mod tests {
         assert_eq!(h.scheduler.tick().await.started.len(), 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn held_maintenance_survives_restart_and_cancellation_publishes_one_failed_terminal() {
         let h = Harness::new(true);
         let pending = h.submit(EventType::MaintenanceCycleStarted, "system");
@@ -1732,7 +1729,7 @@ mod tests {
         assert_eq!(log.iter().filter(|event| event.id == stopped.id).count(), 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn completed_roots_rejoin_from_disk_and_lifecycle_facts_are_unique() {
         let h = Harness::new(true);
         let pending = h.submit(EventType::ReleaseRequested, "alpha");
@@ -1788,11 +1785,11 @@ mod tests {
         assert_eq!(failed.events[0].payload_bool("success"), Some(false));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn dry_run_observers_wait_for_capacity_and_mutators_remain_simulated() {
         let calls = Arc::new(Mutex::new(vec![]));
         let h = Harness::with_blocks(true, vec![Box::new(ObserverRunner(calls.clone()))]);
-        std::fs::write(&h.policy.pacing.limits, r#"{"max_running":1}"#).expect("limits");
+        foundry_sdk::files::write(&h.policy.pacing.limits, r#"{"max_running":1}"#).expect("limits");
         let campaign = h.seed_running("alpha");
         let mut event = root(EventType::OpsObserved, "system");
         event.throttle = Throttle::DryRun;
@@ -1819,7 +1816,7 @@ mod tests {
         assert_eq!(dry_item.reason, "dry-run completed; mutations simulated");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_failed_started_append_dispatches_nothing_and_releases_capacity() {
         let h = Harness::new(true);
         let Admission::Deferred { id, .. } = h
@@ -1829,8 +1826,8 @@ mod tests {
         else {
             panic!("queued");
         };
-        std::fs::remove_dir_all(h.dir.path().join("events")).expect("remove log");
-        std::fs::write(h.dir.path().join("events"), "blocked").expect("block log");
+        foundry_sdk::files::remove_dir_all(h.dir.path().join("events")).expect("remove log");
+        foundry_sdk::files::write(h.dir.path().join("events"), "blocked").expect("block log");
         h.scheduler.tick().await;
         let failed = h.items().into_iter().find(|item| item.id == id).expect("item");
         assert_eq!(failed.state, WorkItemState::Failed);
@@ -1848,7 +1845,7 @@ mod tests {
             "expected `snapshot.running` to be empty: {:?}",
             snapshot.running
         );
-        std::fs::remove_file(h.dir.path().join("events")).expect("restore log");
+        foundry_sdk::files::remove_file(h.dir.path().join("events")).expect("restore log");
         let pending = h.submit(EventType::ProjectMaintenanceRequested, "alpha");
         h.admitted(1).await;
         h.scheduler.tick().await;
@@ -1859,7 +1856,7 @@ mod tests {
         assert_eq!(h.effects.lock().expect("effects").len(), 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn cancelled_release_and_iteration_publish_their_own_typed_failure() {
         for (request, terminal) in [
             (EventType::ReleaseRequested, EventType::ReleaseCompleted),
@@ -1966,7 +1963,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_steer_that_starts_on_a_quiet_ledger_holds_every_trunk() {
         let h = Harness::new(true);
         gated_initiative(&h);
@@ -1996,10 +1993,11 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_steer_kept_waiting_on_its_own_key_starts_beside_a_member_that_started_meanwhile() {
         let h = Harness::with_blocks(true, vec![Box::new(HoldingMember)]);
-        std::fs::write(h.dir.path().join("pacing.json"), r#"{"max_running":4}"#).unwrap();
+        foundry_sdk::files::write(h.dir.path().join("pacing.json"), r#"{"max_running":4}"#)
+            .unwrap();
         gated_initiative(&h);
         // Other system work holds the key every steer starts on.
         let scan = h.seed_running("system");
@@ -2059,10 +2057,11 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_steer_its_follow_up_and_the_next_member_all_start_while_a_member_cycle_runs() {
         let h = Harness::with_blocks(true, vec![Box::new(AdvancingSteer)]);
-        std::fs::write(h.dir.path().join("pacing.json"), r#"{"max_running":4}"#).unwrap();
+        foundry_sdk::files::write(h.dir.path().join("pacing.json"), r#"{"max_running":4}"#)
+            .unwrap();
         gated_initiative(&h);
         let alpha = h.seed_running("alpha");
         let Admission::Deferred { id: steer, .. } =
@@ -2145,11 +2144,11 @@ mod tests {
             item.reserved_projects
         );
     }
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn unregistered_digest_roots_are_refused_before_observers_even_when_host_is_full() {
         let calls = Arc::new(Mutex::new(vec![]));
         let h = Harness::with_blocks(true, vec![Box::new(ObserverRunner(calls.clone()))]);
-        std::fs::write(&h.policy.pacing.limits, r#"{"max_running":1}"#).expect("limits");
+        foundry_sdk::files::write(&h.policy.pacing.limits, r#"{"max_running":1}"#).expect("limits");
         h.seed_running("alpha");
         let mut request = root(EventType::OpsObserved, "not-registered");
         request.payload = serde_json::json!({"proceed": true, "new_event_count": 1, "events": []});
@@ -2653,7 +2652,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_rejected_steer_settles_cancelled_with_the_guard_reason_and_owes_nothing() {
         use foundry_sdk::payload::SteeringOutcome;
         let h = Harness::new(true);
@@ -2735,16 +2734,16 @@ mod tests {
         let (_, started) = start_admitted(&h, &steer_root("first"));
         let changed = steer_root("changed");
         h.policy.prepare(&changed, None).expect("persist dirty root");
-        let before = std::fs::read(&h.policy.path).unwrap();
-        std::fs::create_dir(h.policy.path.with_extension("json.tmp")).unwrap();
+        let before = foundry_sdk::files::read(&h.policy.path).unwrap();
+        foundry_sdk::files::create_dir(h.policy.path.with_extension("json.tmp")).unwrap();
         let result = ProcessResult {
             events: vec![],
             block_executions: vec![],
             total_duration_ms: 0,
         };
         assert!(h.policy.complete(&started, &result).is_err());
-        assert_eq!(std::fs::read(&h.policy.path).unwrap(), before);
-        std::fs::remove_dir(h.policy.path.with_extension("json.tmp")).unwrap();
+        assert_eq!(foundry_sdk::files::read(&h.policy.path).unwrap(), before);
+        foundry_sdk::files::remove_dir(h.policy.path.with_extension("json.tmp")).unwrap();
         let mut store = h.policy.store().unwrap();
         crate::service::work_ledger::settle_running(&mut store);
         store.save(&h.policy.path).unwrap();
@@ -2788,7 +2787,7 @@ mod tests {
         child.payload = serde_json::json!({"project":"alpha","workflow":"task","prompt":"Implement the contract",
             "initiative":"shared","steering_action_id":action.id,"steering_external_context":action.external_context});
         child.source = Some(WorkSource::initiative("shared", 0));
-        std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+        foundry_sdk::files::create_dir(path.with_extension("json.tmp")).unwrap();
         assert!(h.policy.prepare(&child, None).is_err());
         assert_eq!(h.items().len(), 1);
         assert_eq!(
@@ -2800,7 +2799,7 @@ mod tests {
                 .len(),
             1
         );
-        std::fs::remove_dir(path.with_extension("json.tmp")).unwrap();
+        foundry_sdk::files::remove_dir(path.with_extension("json.tmp")).unwrap();
         h.policy.prepare(&child, None).expect("acknowledge same queued child");
         assert_eq!(h.items().len(), 1);
         let store = foundry_sdk::campaign::CampaignStore::load(&path).unwrap();
@@ -3017,10 +3016,24 @@ mod tests {
     #[test]
     fn changed_git_evidence_refuses_and_discards_a_child_before_ledger_admission() {
         let h = Harness::new(true);
+        // The checkout is real, because Git reads it; the stores stay in memory.
+        let checkout = tempfile::tempdir().unwrap();
+        checkout.path().join("alpha").to_str().unwrap().clone_into(
+            &mut h
+                .policy
+                .registry
+                .write()
+                .unwrap()
+                .projects
+                .iter_mut()
+                .find(|project| project.name == "alpha")
+                .unwrap()
+                .path,
+        );
         let registry = h.policy.registry.read().unwrap().clone();
         let project = registry.find_project("alpha").unwrap();
         let repo = std::path::Path::new(&project.path);
-        std::fs::create_dir(repo).unwrap();
+        foundry_sdk::files::create_dir(repo).unwrap();
         let git = |args: &[&str]| {
             let output =
                 std::process::Command::new("git").current_dir(repo).args(args).output().unwrap();
@@ -3045,7 +3058,7 @@ mod tests {
         let mut context = synthetic_external_context();
         context.repositories.push(foundry_sdk::initiative::SteeringRepositoryIdentity {
             project: "alpha".into(),
-            root: repo.canonicalize().unwrap().display().to_string(),
+            root: repo.resolved().unwrap().display().to_string(),
             registry: serde_json::to_string(project).unwrap(),
             trunk: git(&["rev-parse", "refs/heads/main"]),
             head: git(&["rev-parse", "HEAD"]),
@@ -3070,7 +3083,7 @@ mod tests {
             .unwrap();
         let action = store.bind_external_context("shared", &action.id, context).unwrap();
         store.save(&path).unwrap();
-        std::fs::write(repo.join("new-evidence.txt"), "The repository changed").unwrap();
+        foundry_sdk::files::write(repo.join("new-evidence.txt"), "The repository changed").unwrap();
         let mut child = root(EventType::ExecutionRequested, "alpha");
         child.id = "evt_changed_context_dispatch".into();
         child.payload = serde_json::json!({"project":"alpha","workflow":"task","prompt":"Write contract","initiative":"shared","steering_action_id":action.id,"steering_external_context":action.external_context});
@@ -3305,12 +3318,13 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_escalated_steered_advance_wakes_steering_to_advance_another_member() {
         let policy = Arc::new(std::sync::OnceLock::new());
         let h = Harness::with_blocks(true, vec![Box::new(SteerFirstEligible(policy.clone()))]);
         policy.set(h.policy.clone()).ok().expect("one policy");
-        std::fs::write(h.dir.path().join("pacing.json"), r#"{"max_running":4}"#).unwrap();
+        foundry_sdk::files::write(h.dir.path().join("pacing.json"), r#"{"max_running":4}"#)
+            .unwrap();
         port_initiative(&h, |store| escalate(store, "alpha-port"));
         let campaigns = foundry_sdk::campaign::CampaignStore::load(&h.policy.campaigns_path)
             .unwrap()
@@ -3435,12 +3449,13 @@ mod tests {
         advance
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_steered_advance_that_dispatched_a_cycle_wakes_steering_to_fill_the_next_slot() {
         let policy = Arc::new(std::sync::OnceLock::new());
         let h = Harness::with_blocks(true, vec![Box::new(SteerFirstEligible(policy.clone()))]);
         policy.set(h.policy.clone()).ok().expect("one policy");
-        std::fs::write(h.dir.path().join("pacing.json"), r#"{"max_running":4}"#).unwrap();
+        foundry_sdk::files::write(h.dir.path().join("pacing.json"), r#"{"max_running":4}"#)
+            .unwrap();
         port_initiative(&h, |_| {});
         let advance = start_steer_issued_advance(&h, "alpha-port", "alpha");
         dispatch_cycle(&h, "alpha-port", "alpha");

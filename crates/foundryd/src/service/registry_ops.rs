@@ -381,7 +381,6 @@ pub(super) fn edit(
 mod tests {
     use std::sync::{Arc, RwLock};
 
-    use tempfile::NamedTempFile;
     use tonic::Request;
 
     use foundry_sdk::registry::{
@@ -428,8 +427,8 @@ mod tests {
         })
     }
 
-    fn tmp_path() -> (NamedTempFile, std::path::PathBuf) {
-        let f = NamedTempFile::new().unwrap();
+    fn tmp_path() -> (foundry_sdk::test_support::MemoryFile, std::path::PathBuf) {
+        let f = foundry_sdk::test_support::MemoryFile::new();
         let p = f.path().to_path_buf();
         (f, p)
     }

@@ -1,3 +1,4 @@
+use foundry_sdk::files::FileProbe as _;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -127,7 +128,7 @@ impl TaskBlock for ValidateProject {
             let expected_branch = entry.branch.clone();
 
             // 1. Directory must exist.
-            if !path.exists() {
+            if !path.present() {
                 tracing::warn!(%project, path = %path.display(), "project directory not found");
                 return Ok(error_result(&project, throttle, "directory not found"));
             }
@@ -179,7 +180,7 @@ impl TaskBlock for ValidateProject {
             };
 
             // 4. Check for .hone-gates.json (warning only — validation still passes).
-            let has_gates = path.join(".hone-gates.json").exists();
+            let has_gates = path.join(".hone-gates.json").present();
             if !has_gates {
                 tracing::warn!(%project, "missing .hone-gates.json");
             }
@@ -302,7 +303,7 @@ mod tests {
     /// Init a repo at `path` on `main` with one commit, pushed to a bare
     /// `origin` created inside the returned tempdir.
     fn init_git_repo(path: &std::path::Path) -> tempfile::TempDir {
-        let origin = tempfile::tempdir().expect("origin tempdir");
+        let origin = tempfile::tempdir().unwrap();
         git(origin.path(), &["init", "--bare", "-b", "main"]);
         std::process::Command::new("git")
             .args(["init", "-b", "main"])
@@ -384,7 +385,7 @@ mod tests {
 
     #[tokio::test]
     async fn correct_branch_emits_ok_with_fake() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let path = dir.path();
         let registry = make_registry(vec![ProjectEntry {
             name: "my-project".to_string(),
@@ -426,7 +427,7 @@ mod tests {
 
     #[tokio::test]
     async fn wrong_branch_emits_error_with_fake() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let path = dir.path();
         let registry = make_registry(vec![ProjectEntry {
             name: "my-project".to_string(),
@@ -463,7 +464,7 @@ mod tests {
 
     #[tokio::test]
     async fn detached_head_recovery_success() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let path = dir.path();
         let registry = make_registry(vec![ProjectEntry {
             name: "my-project".to_string(),
@@ -497,7 +498,7 @@ mod tests {
 
     #[tokio::test]
     async fn detached_head_recovery_failure() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let path = dir.path();
         let registry = make_registry(vec![ProjectEntry {
             name: "my-project".to_string(),
@@ -538,7 +539,7 @@ mod tests {
 
     #[tokio::test]
     async fn git_rev_parse_failure_emits_error() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let path = dir.path();
         let registry = make_registry(vec![ProjectEntry {
             name: "my-project".to_string(),
@@ -577,7 +578,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_gates_still_emits_ok() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().unwrap();
         let path = dir.path();
         let _origin = init_git_repo(path);
 
@@ -612,12 +613,12 @@ mod tests {
 
     #[tokio::test]
     async fn gates_file_present_sets_has_gates_true() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().unwrap();
         let path = dir.path();
         let _origin = init_git_repo(path);
 
         // Create and commit the gates file (an untracked file would be a dirty tree).
-        std::fs::write(path.join(".hone-gates.json"), b"{}").expect("write gates");
+        foundry_sdk::files::write(path.join(".hone-gates.json"), b"{}").expect("write gates");
         git(path, &["add", ".hone-gates.json"]);
         git(path, &["commit", "-m", "gates"]);
 
@@ -661,7 +662,7 @@ mod tests {
 
     #[tokio::test]
     async fn clean_and_behind_fast_forwards_and_records_count() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let shell = FakeShellGateway::sequence(vec![
             ok_result("main"),
             ok_result(""),
@@ -687,7 +688,7 @@ mod tests {
 
     #[tokio::test]
     async fn dirty_tree_fails_with_typed_reason_and_no_mutations() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let shell = FakeShellGateway::sequence(vec![ok_result("main"), ok_result(" M src/lib.rs")]);
         let block =
             ValidateProject::with_gateways(sync_registry(dir.path()), Arc::clone(&shell) as _);
@@ -703,7 +704,7 @@ mod tests {
 
     #[tokio::test]
     async fn diverged_fails_with_typed_reason_and_no_checkout_mutation() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let shell = FakeShellGateway::sequence(vec![
             ok_result("main"),
             ok_result(""),
@@ -728,7 +729,7 @@ mod tests {
 
     #[tokio::test]
     async fn dry_run_reports_would_fast_forward_without_fetch_or_merge() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let shell =
             FakeShellGateway::sequence(vec![ok_result("main"), ok_result(""), ok_result("0\t5")]);
         let block =
@@ -757,12 +758,12 @@ mod tests {
 
     #[tokio::test]
     async fn real_git_behind_checkout_is_fast_forwarded_before_work() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().unwrap();
         let path = dir.path();
         let origin = init_git_repo(path);
 
         // Another host pushes two commits to origin.
-        let other = tempfile::tempdir().expect("other tempdir");
+        let other = tempfile::tempdir().unwrap();
         git(other.path(), &["clone", &origin.path().to_string_lossy(), "."]);
         git(other.path(), &["config", "user.email", "o@example.com"]);
         git(other.path(), &["config", "user.name", "Other"]);
@@ -786,7 +787,7 @@ mod tests {
     #[test]
     fn a_low_disk_refuses_the_run_with_a_clear_reason() {
         use foundry_sdk::disk::DiskThreshold;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let off = DiskThreshold {
             min_free_bytes: 0,
             min_free_percent: 0,

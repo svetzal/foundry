@@ -369,13 +369,13 @@ mod tests {
 
     #[test]
     fn offline_show_reads_the_files_and_keys_repositories_from_the_registry() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let ledger = dir.path().join("work-items.json");
         let pacing = PacingPaths {
             limits: dir.path().join("pacing.json"),
             state: dir.path().join("pacing-state.json"),
         };
-        std::fs::write(&pacing.limits, r#"{"max_running": 3}"#).unwrap();
+        foundry_sdk::files::write(&pacing.limits, r#"{"max_running": 3}"#).unwrap();
         let mut pauses = PauseState::default();
         pauses.pause(&[foundry_sdk::work_item::WorkLane::Campaign]);
         pauses.save(&pacing.state).unwrap();

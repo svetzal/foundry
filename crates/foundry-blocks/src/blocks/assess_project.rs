@@ -355,7 +355,7 @@ mod tests {
 
     #[tokio::test]
     async fn assesses_project_successfully() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::sequence(vec![
             // Assessment response
             crate::gateway::AgentResponse {

@@ -733,6 +733,7 @@ pub async fn reconcile(addr: &str, offline: bool, prune_branches: bool) -> Resul
 
 #[cfg(test)]
 mod tests {
+    use foundry_sdk::files::FileProbe as _;
     #[test]
     fn an_escalated_initiative_suppresses_member_campaigns_and_open_items() {
         let initiative = crate::proto::Initiative {
@@ -779,7 +780,6 @@ mod tests {
     use foundry_sdk::work_item::{
         WorkDisposition, WorkItemKind, WorkItemSpec, WorkItemStore, WorkLane,
     };
-    use tempfile::NamedTempFile;
 
     use super::*;
 
@@ -872,7 +872,7 @@ mod tests {
 
     #[test]
     fn offline_load_of_a_missing_path_is_an_empty_ledger() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let missing = dir.path().join("nope/work-items.json");
         let items = load_offline(&missing).expect("a missing ledger is empty, not a fault");
         assert!(items.is_empty(), "expected `items` to be empty: {items:?}");
@@ -880,7 +880,7 @@ mod tests {
 
     #[test]
     fn offline_overview_of_a_missing_path_renders_four_empty_groups() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let rendered = render_list(
             &load_offline(&dir.path().join("absent.json")).expect("empty ledger"),
             &[],
@@ -892,8 +892,8 @@ mod tests {
 
     #[test]
     fn offline_load_of_a_malformed_ledger_is_an_error_naming_the_parse_failure() {
-        let tmp = NamedTempFile::new().expect("tempfile");
-        std::fs::write(tmp.path(), b"{ not json").expect("write malformed ledger");
+        let tmp = foundry_sdk::test_support::MemoryFile::new();
+        foundry_sdk::files::write(tmp.path(), b"{ not json").expect("write malformed ledger");
 
         let err = load_offline(tmp.path()).expect_err("a malformed ledger must fail");
         let chain = format!("{err:#}");
@@ -915,7 +915,7 @@ mod tests {
             worktree_removed: Some(false),
         });
 
-        let tmp = NamedTempFile::new().expect("tempfile");
+        let tmp = foundry_sdk::test_support::MemoryFile::new();
         store(vec![settled]).save(tmp.path()).expect("save ledger");
 
         let items = load_offline(tmp.path()).expect("load ledger");
@@ -931,7 +931,7 @@ mod tests {
 
     #[test]
     fn offline_load_leaves_an_unsettled_item_with_no_settlement_fields() {
-        let tmp = NamedTempFile::new().expect("tempfile");
+        let tmp = foundry_sdk::test_support::MemoryFile::new();
         store(vec![item("wi_running", "alpha", WorkItemState::Running, 0)])
             .save(tmp.path())
             .expect("save ledger");
@@ -954,7 +954,7 @@ mod tests {
             },
         }
         .into_item(&parent, at(6));
-        let tmp = NamedTempFile::new().expect("tempfile");
+        let tmp = foundry_sdk::test_support::MemoryFile::new();
         store(vec![parent, follow_up]).save(tmp.path()).expect("save ledger");
 
         let items = load_offline(tmp.path()).expect("load ledger");
@@ -992,7 +992,7 @@ mod tests {
             },
         }
         .into_item(&parent, at(6));
-        let tmp = NamedTempFile::new().expect("tempfile");
+        let tmp = foundry_sdk::test_support::MemoryFile::new();
         store(vec![parent, red]).save(tmp.path()).expect("save ledger");
 
         let items = load_offline(tmp.path()).expect("load ledger");
@@ -1025,12 +1025,12 @@ mod tests {
 
     #[tokio::test]
     async fn offline_list_never_contacts_the_daemon() {
-        let tmp = NamedTempFile::new().expect("tempfile");
+        let tmp = foundry_sdk::test_support::MemoryFile::new();
         store(vec![item("wi_running", "alpha", WorkItemState::Running, 0)])
             .save(tmp.path())
             .expect("save ledger");
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let campaigns = dir.path().join("campaigns.json");
         let events = dir.path().join("events");
         let paths = ListPaths {
@@ -1048,7 +1048,7 @@ mod tests {
         list(paths, "http://127.0.0.1:0", true, View::Overview, false, Some("operator:desk"))
             .await
             .expect("offline overview with a source filter should succeed");
-        assert!(!campaigns.exists(), "an offline read never creates the campaign store");
+        assert!(!campaigns.present(), "an offline read never creates the campaign store");
     }
 
     // ── source filter ─────────────────────────────────────────────────────────
@@ -1113,7 +1113,7 @@ mod tests {
 
     #[test]
     fn offline_campaign_selection_distinguishes_members_of_one_initiative() {
-        let tmp = NamedTempFile::new().expect("tempfile");
+        let tmp = foundry_sdk::test_support::MemoryFile::new();
         let mut alpha_new = item("wi_alpha_new", "project", WorkItemState::Running, 0);
         let mut alpha_old = item("wi_alpha_old", "project", WorkItemState::Landed, 2_000);
         let mut beta = item("wi_beta", "project", WorkItemState::Running, 0);
@@ -1172,8 +1172,8 @@ mod tests {
 
     #[tokio::test]
     async fn offline_show_finds_a_seeded_id_and_rejects_an_unknown_one() {
-        let tmp = NamedTempFile::new().expect("tempfile");
-        let dir = tempfile::tempdir().expect("tempdir");
+        let tmp = foundry_sdk::test_support::MemoryFile::new();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let events_dir = dir.path().join("events");
         store(vec![item("wi_running", "alpha", WorkItemState::Running, 0)])
             .save(tmp.path())
@@ -1191,7 +1191,7 @@ mod tests {
 
     #[test]
     fn offline_show_of_an_unreadable_events_log_is_an_error_not_no_events() {
-        let tmp = NamedTempFile::new().expect("tempfile");
+        let tmp = foundry_sdk::test_support::MemoryFile::new();
         store(vec![item("wi_running", "alpha", WorkItemState::Running, 0)])
             .save(tmp.path())
             .expect("save ledger");
@@ -1207,11 +1207,11 @@ mod tests {
 
     #[test]
     fn offline_show_of_a_missing_events_dir_is_the_record_with_no_events() {
-        let tmp = NamedTempFile::new().expect("tempfile");
+        let tmp = foundry_sdk::test_support::MemoryFile::new();
         store(vec![item("wi_running", "alpha", WorkItemState::Running, 0)])
             .save(tmp.path())
             .expect("save ledger");
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let (record, events) =
             load_one_offline(tmp.path(), &dir.path().join("absent"), "wi_running")
                 .expect("a missing events dir is empty, not a fault");
@@ -1311,12 +1311,12 @@ mod tests {
 
     #[test]
     fn offline_campaigns_recover_a_pre_record_reason_and_create_nothing() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let campaigns_path = dir.path().join("campaigns.json");
         let missing = load_campaigns_offline(&campaigns_path, &dir.path().join("events"))
             .expect("a missing store has no campaigns");
         assert!(missing.is_empty(), "expected `missing` to be empty: {missing:?}");
-        assert!(!campaigns_path.exists(), "a read never creates the store");
+        assert!(!campaigns_path.present(), "a read never creates the store");
 
         let mut legacy: foundry_sdk::campaign::Campaign =
             serde_json::from_value(serde_json::json!({
@@ -1334,8 +1334,8 @@ mod tests {
         .save(&campaigns_path)
         .expect("save store");
         let events = dir.path().join("events");
-        std::fs::create_dir_all(&events).expect("events dir");
-        std::fs::write(
+        foundry_sdk::files::create_dir_all(&events).expect("events dir");
+        foundry_sdk::files::write(
             events.join("2026-10.jsonl"),
             "{\"id\":\"e1\",\"event_type\":\"campaign_escalated\",\"project\":\"p\",\
              \"occurred_at\":\"2026-10-11T03:00:00Z\",\"recorded_at\":\"2026-10-11T03:00:00Z\",\

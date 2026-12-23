@@ -120,15 +120,15 @@ pub fn project_entry_with_repo(name: &str, path: &str, repo: &str) -> ProjectEnt
 
 /// Build a project entry with optional AGENTS.md in a temporary directory.
 ///
-/// Returns `(ProjectEntry, Option<TempDir>)`. The caller must hold the `TempDir`
+/// Returns `(ProjectEntry, Option<foundry_sdk::test_support::MemoryDir>)`. The caller must hold the `foundry_sdk::test_support::MemoryDir`
 /// for the duration of the test to keep the directory alive.
 pub fn project_entry_with_agents_md(
     name: &str,
     has_agents_md: bool,
-) -> (ProjectEntry, Option<tempfile::TempDir>) {
+) -> (ProjectEntry, Option<foundry_sdk::test_support::MemoryDir>) {
     if has_agents_md {
-        let dir = tempfile::TempDir::new().unwrap();
-        std::fs::write(dir.path().join("AGENTS.md"), "# Agent guidance").unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(dir.path().join("AGENTS.md"), "# Agent guidance").unwrap();
         let entry = ProjectEntry {
             path: dir.path().to_str().unwrap().to_string(),
             ..project_entry(name, "/nonexistent")
@@ -142,11 +142,11 @@ pub fn project_entry_with_agents_md(
 /// Create a temporary project directory with standard files for chain tests.
 ///
 /// Creates `CHARTER.md` (100 × "a") and `.hone-gates.json` with a single `fmt` gate.
-/// Caller must hold the returned `TempDir` for the test duration.
-pub fn test_project_dir() -> tempfile::TempDir {
-    let dir = tempfile::TempDir::new().unwrap();
-    std::fs::write(dir.path().join("CHARTER.md"), "a".repeat(100)).unwrap();
-    std::fs::write(
+/// Caller must hold the returned `foundry_sdk::test_support::MemoryDir` for the test duration.
+pub fn test_project_dir() -> foundry_sdk::test_support::MemoryDir {
+    let dir = foundry_sdk::test_support::MemoryDir::new();
+    foundry_sdk::files::write(dir.path().join("CHARTER.md"), "a".repeat(100)).unwrap();
+    foundry_sdk::files::write(
         dir.path().join(".hone-gates.json"),
         r#"{"gates":[{"name":"fmt","command":"cargo fmt --check","required":true}]}"#,
     )
@@ -155,9 +155,9 @@ pub fn test_project_dir() -> tempfile::TempDir {
 }
 
 /// Create a temporary project directory without a CHARTER.md (charter check will fail).
-pub fn test_project_dir_no_charter() -> tempfile::TempDir {
-    let dir = tempfile::TempDir::new().unwrap();
-    std::fs::write(
+pub fn test_project_dir_no_charter() -> foundry_sdk::test_support::MemoryDir {
+    let dir = foundry_sdk::test_support::MemoryDir::new();
+    foundry_sdk::files::write(
         dir.path().join(".hone-gates.json"),
         r#"{"gates":[{"name":"fmt","command":"cargo fmt --check","required":true}]}"#,
     )
@@ -333,7 +333,7 @@ pub mod git_repo {
     }
 
     pub fn commit(dir: &Path, file: &str, contents: &str, message: &str) {
-        std::fs::write(dir.join(file), contents).unwrap();
+        foundry_sdk::files::write(dir.join(file), contents).unwrap();
         git(dir, &["add", "-A"]);
         git(dir, &["commit", "-q", "-m", message]);
     }
@@ -349,7 +349,7 @@ pub mod git_repo {
         let root = tempfile::tempdir().unwrap();
         let remote = root.path().join("origin.git");
         let work = root.path().join("work");
-        std::fs::create_dir_all(&remote).unwrap();
+        foundry_sdk::files::create_dir_all(&remote).unwrap();
         git(&remote, &["init", "-q", "--bare", "-b", "main"]);
         git(root.path(), &["clone", "-q", remote.to_str().unwrap(), "work"]);
         git(&work, &["config", "user.email", "test@example.com"]);

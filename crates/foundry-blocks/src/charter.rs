@@ -29,7 +29,7 @@ pub fn check_charter(project_dir: &Path) -> CharterResult {
 
     // Simple content-length checks: read file, verify trimmed length meets threshold.
     for (filename, label) in &[("CHARTER.md", "CHARTER.md"), ("README.md", "README.md")] {
-        match std::fs::read_to_string(project_dir.join(filename)) {
+        match foundry_sdk::files::read_to_string(project_dir.join(filename)) {
             Ok(content) if content.trim().len() >= MIN_CONTENT_LENGTH => {
                 sources.push((*label).to_string());
             }
@@ -44,7 +44,7 @@ pub fn check_charter(project_dir: &Path) -> CharterResult {
     }
 
     // CLAUDE.md: requires section extraction rather than a raw length check.
-    match std::fs::read_to_string(project_dir.join("CLAUDE.md")) {
+    match foundry_sdk::files::read_to_string(project_dir.join("CLAUDE.md")) {
         Ok(content) => {
             if let Some(section) = extract_section(&content, "## Project Charter")
                 && section.trim().len() >= MIN_CONTENT_LENGTH
@@ -63,7 +63,7 @@ pub fn check_charter(project_dir: &Path) -> CharterResult {
     }
 
     // Cargo.toml: presence of a description field inside [package].
-    match std::fs::read_to_string(project_dir.join("Cargo.toml")) {
+    match foundry_sdk::files::read_to_string(project_dir.join("Cargo.toml")) {
         Ok(content) if content.contains("[package]") && content.contains("description") => {
             sources.push("Cargo.toml (package description)".to_string());
         }
@@ -76,7 +76,7 @@ pub fn check_charter(project_dir: &Path) -> CharterResult {
     }
 
     // package.json: non-empty "description" key.
-    match std::fs::read_to_string(project_dir.join("package.json")) {
+    match foundry_sdk::files::read_to_string(project_dir.join("package.json")) {
         Ok(content) => match serde_json::from_str::<serde_json::Value>(&content) {
             Ok(json) => {
                 if json
@@ -151,9 +151,9 @@ mod tests {
 
     #[test]
     fn passes_with_charter_md() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let content = "a".repeat(100);
-        std::fs::write(dir.path().join("CHARTER.md"), &content).unwrap();
+        foundry_sdk::files::write(dir.path().join("CHARTER.md"), &content).unwrap();
 
         let result = check_charter(dir.path());
         assert!(result.passed);
@@ -162,8 +162,8 @@ mod tests {
 
     #[test]
     fn fails_with_short_charter_md() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("CHARTER.md"), "too short").unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(dir.path().join("CHARTER.md"), "too short").unwrap();
 
         let result = check_charter(dir.path());
         assert!(!result.passed);
@@ -171,9 +171,9 @@ mod tests {
 
     #[test]
     fn passes_with_readme_md() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let content = "b".repeat(150);
-        std::fs::write(dir.path().join("README.md"), &content).unwrap();
+        foundry_sdk::files::write(dir.path().join("README.md"), &content).unwrap();
 
         let result = check_charter(dir.path());
         assert!(result.passed);
@@ -182,12 +182,12 @@ mod tests {
 
     #[test]
     fn passes_with_claude_md_charter_section() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let content = format!(
             "# My Project\n\nSome text.\n\n## Project Charter\n\n{}\n\n## Other Section\n",
             "c".repeat(120)
         );
-        std::fs::write(dir.path().join("CLAUDE.md"), &content).unwrap();
+        foundry_sdk::files::write(dir.path().join("CLAUDE.md"), &content).unwrap();
 
         let result = check_charter(dir.path());
         assert!(result.passed);
@@ -196,7 +196,7 @@ mod tests {
 
     #[test]
     fn fails_with_no_files() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let result = check_charter(dir.path());
         assert!(!result.passed);
         assert!(result.guidance.contains("No charter sources found"));
@@ -204,8 +204,8 @@ mod tests {
 
     #[test]
     fn passes_with_cargo_toml_description() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(
             dir.path().join("Cargo.toml"),
             "[package]\nname = \"test\"\ndescription = \"A test project\"\n",
         )
@@ -218,8 +218,8 @@ mod tests {
 
     #[test]
     fn passes_with_package_json_description() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(
             dir.path().join("package.json"),
             r#"{"name": "test", "description": "A test project"}"#,
         )

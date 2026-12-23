@@ -1,3 +1,4 @@
+use foundry_sdk::files::FileProbe as _;
 use foundry_sdk::initiative::derive::IntentProjection;
 use foundry_sdk::initiative::{Initiative, SteeringExternalContext, SteeringRepositoryIdentity};
 use foundry_sdk::registry::Registry;
@@ -51,7 +52,7 @@ pub fn capture(
         let entry = registry
             .find_project(project)
             .ok_or_else(|| anyhow::anyhow!("initiative project is no longer registered"))?;
-        let root = Path::new(&entry.path).canonicalize()?;
+        let root = Path::new(&entry.path).resolved()?;
         let branch = format!("refs/heads/{}", entry.branch);
         repositories.push(SteeringRepositoryIdentity {
             project: project.clone(),
@@ -75,7 +76,7 @@ pub fn capture(
         brief_content: initiative
             .brief
             .as_ref()
-            .map(|brief| std::fs::read_to_string(&brief.path))
+            .map(|brief| foundry_sdk::files::read_to_string(&brief.path))
             .transpose()?,
     })
 }
@@ -91,7 +92,7 @@ pub fn validate_steering_external_context(
         let Some(entry) = registry.find_project(&repo.project) else {
             return Ok(false);
         };
-        let root = Path::new(&entry.path).canonicalize()?;
+        let root = Path::new(&entry.path).resolved()?;
         if root.to_string_lossy() != repo.root || serde_json::to_string(entry)? != repo.registry {
             return Ok(false);
         }
@@ -114,7 +115,7 @@ pub fn validate_steering_external_context(
     let brief = expected
         .brief
         .as_ref()
-        .map(|brief| std::fs::read_to_string(&brief.path))
+        .map(|brief| foundry_sdk::files::read_to_string(&brief.path))
         .transpose()?;
     Ok(intent == expected.intent && brief == expected.brief_content)
 }

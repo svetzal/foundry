@@ -10,6 +10,7 @@
 //! recorded zero invocations, so "it was settled" cannot be confused with
 //! "it ran and failed".
 
+use foundry_sdk::files::FileProbe as _;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Command;
@@ -91,8 +92,8 @@ fn task_project(dir: &Path) -> PathBuf {
     assert!(git_ok(None, &["init", "-b", "main", checkout.to_str().unwrap()]));
     assert!(git_ok(Some(&checkout), &["config", "user.email", "foundry-test@example.com"]));
     assert!(git_ok(Some(&checkout), &["config", "user.name", "Foundry Test"]));
-    std::fs::write(checkout.join("CHARTER.md"), "a".repeat(100)).unwrap();
-    std::fs::write(
+    foundry_sdk::files::write(checkout.join("CHARTER.md"), "a".repeat(100)).unwrap();
+    foundry_sdk::files::write(
         checkout.join(".hone-gates.json"),
         r#"{"gates":[{"name":"fmt","command":"true","required":true}]}"#,
     )
@@ -234,7 +235,7 @@ pub(super) fn settle_queued_reasons(items: &mut [WorkItem]) {
 /// another runs needs a second registered repository.
 fn register_other_repository(dir: &Path, registry: &Arc<RwLock<Registry>>) {
     let other_dir = dir.join("other");
-    std::fs::create_dir(&other_dir).unwrap();
+    foundry_sdk::files::create_dir(&other_dir).unwrap();
     let other_checkout = task_project(&other_dir);
     let mut registry = registry.write().unwrap();
     let mut other = registry.projects[0].clone();
@@ -528,9 +529,9 @@ async fn one_dispatch_broadcasts_and_logs_its_three_work_item_events() {
         );
     }
 
-    let logged: String = std::fs::read_dir(&events_dir)
+    let logged: String = foundry_sdk::files::read_dir(&events_dir)
         .unwrap()
-        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+        .map(|entry| foundry_sdk::files::read_to_string(entry.unwrap().path()).unwrap())
         .collect();
     for wanted in [
         "work_item_submitted",
@@ -605,7 +606,7 @@ async fn a_charter_failed_dispatch_settles_failed_without_ever_invoking_the_agen
     let dir = tempfile::tempdir().unwrap();
     let checkout = task_project(dir.path());
     // The one thing that makes the charter check fail: no intent documentation.
-    std::fs::remove_file(checkout.join("CHARTER.md")).unwrap();
+    foundry_sdk::files::remove_file(checkout.join("CHARTER.md")).unwrap();
 
     let store_path = dir.path().join("work-items.json");
     let registry = test_helpers::registry_with_project("test-project", checkout.to_str().unwrap());
@@ -703,7 +704,7 @@ async fn a_preflight_failed_dispatch_settles_failed_naming_the_gate_without_invo
 async fn a_charter_failed_dispatch_broadcasts_its_three_work_item_events() {
     let dir = tempfile::tempdir().unwrap();
     let checkout = task_project(dir.path());
-    std::fs::remove_file(checkout.join("CHARTER.md")).unwrap();
+    foundry_sdk::files::remove_file(checkout.join("CHARTER.md")).unwrap();
     let store_path = dir.path().join("work-items.json");
     let registry = test_helpers::registry_with_project("test-project", checkout.to_str().unwrap());
     let agent = LedgerReadingAgent::new(store_path.clone(), vec!["never reached"]);
@@ -785,7 +786,8 @@ impl AgentGateway for ContinuationAgent {
         *calls += 1;
         if first {
             assert_eq!(
-                std::fs::read_to_string(request.working_dir.join("preserved.txt")).unwrap(),
+                foundry_sdk::files::read_to_string(request.working_dir.join("preserved.txt"))
+                    .unwrap(),
                 "preserved change"
             );
             let store = WorkItemStore::load(&self.ledger).unwrap();
@@ -814,26 +816,21 @@ impl AgentGateway for ContinuationAgent {
     }
 }
 
-async fn resume_service(
+fn resume_service(
     dir: &Path,
     registry: Arc<RwLock<Registry>>,
     engine: Engine,
-) -> (
-    crate::proto::foundry_client::FoundryClient<tonic::transport::Channel>,
-    tokio::task::JoinHandle<()>,
-    tokio::sync::broadcast::Receiver<Event>,
-) {
-    let (client, server, events, _) = resume_service_tracked(dir, registry, engine).await;
-    (client, server, events)
+) -> (crate::chain_tests::InProcessClient, tokio::sync::broadcast::Receiver<Event>) {
+    let (client, events, _) = resume_service_tracked(dir, registry, engine);
+    (client, events)
 }
 
-async fn resume_service_tracked(
+fn resume_service_tracked(
     dir: &Path,
     registry: Arc<RwLock<Registry>>,
     engine: Engine,
 ) -> (
-    crate::proto::foundry_client::FoundryClient<tonic::transport::Channel>,
-    tokio::task::JoinHandle<()>,
+    crate::chain_tests::InProcessClient,
     tokio::sync::broadcast::Receiver<Event>,
     Arc<crate::workflow_tracker::WorkflowTracker>,
 ) {
@@ -894,17 +891,8 @@ async fn resume_service_tracked(
         },
     )
     .with_pacing(pacing_paths_beside(&ledger), wake);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move {
-        tonic::transport::Server::builder()
-            .add_service(crate::proto::foundry_server::FoundryServer::new(service))
-            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
-            .await
-            .unwrap();
-    });
-    let client = crate::proto::foundry_client::FoundryClient::connect(addr).await.unwrap();
-    (client, server, events, tracker)
+    let client = crate::chain_tests::in_process_client(service);
+    (client, events, tracker)
 }
 
 /// `after` is `before`, an item an owner cancelled while a successor started
@@ -927,7 +915,7 @@ pub(super) fn assert_released_after_successor_settled(after: &WorkItem, before: 
 
 fn preserved_parent(checkout: &Path) -> WorkItem {
     assert!(git_ok(Some(checkout), &["checkout", "-b", "foundry-task/preserved-work"]));
-    std::fs::write(checkout.join("preserved.txt"), "preserved change").unwrap();
+    foundry_sdk::files::write(checkout.join("preserved.txt"), "preserved change").unwrap();
     assert!(git_ok(Some(checkout), &["add", "preserved.txt"]));
     assert!(git_ok(Some(checkout), &["commit", "-m", "preserved work"]));
     assert!(git_ok(Some(checkout), &["checkout", "main"]));
@@ -1053,7 +1041,7 @@ async fn assert_resume_landing(source: &str) {
         verdict: r#"{"verdict":"complete"}"#,
     });
     let engine = continuation_engine(agent.clone(), registry.clone(), &ledger);
-    let (mut client, server, mut events) = resume_service(dir.path(), registry, engine).await;
+    let (mut client, mut events) = resume_service(dir.path(), registry, engine);
     let watch = client
         .watch(crate::proto::WatchRequest {
             project: parent.project.clone(),
@@ -1126,7 +1114,6 @@ async fn assert_resume_landing(source: &str) {
     }
     assert_terminal_redelivery_is_inert(&ledger, &observed).await;
     assert_eq!(*agent.calls.lock().unwrap(), 2);
-    server.abort();
 }
 
 #[tokio::test]
@@ -1170,9 +1157,8 @@ async fn resume_generated_client_refuses_every_other_state_and_failed_admission_
     }
     .save(&ledger)
     .unwrap();
-    let (mut client, server, mut events) =
-        resume_service(dir.path(), registry, Engine::new()).await;
-    let before = std::fs::read(&ledger).unwrap();
+    let (mut client, mut events) = resume_service(dir.path(), registry, Engine::new());
+    let before = foundry_sdk::files::read(&ledger).unwrap();
     for other in items.iter().skip(1) {
         let error = client
             .resume_work_item(crate::proto::ResumeWorkItemRequest {
@@ -1184,7 +1170,7 @@ async fn resume_generated_client_refuses_every_other_state_and_failed_admission_
             .await
             .unwrap_err();
         assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{}", other.id);
-        assert_eq!(std::fs::read(&ledger).unwrap(), before);
+        assert_eq!(foundry_sdk::files::read(&ledger).unwrap(), before);
     }
     for (id, origin, code) in [
         ("absent", "host desk", tonic::Code::NotFound),
@@ -1205,7 +1191,7 @@ async fn resume_generated_client_refuses_every_other_state_and_failed_admission_
             code
         );
     }
-    std::fs::create_dir(ledger.with_extension("json.tmp")).unwrap();
+    foundry_sdk::files::create_dir(ledger.with_extension("json.tmp")).unwrap();
     assert_eq!(
         client
             .resume_work_item(crate::proto::ResumeWorkItemRequest {
@@ -1219,10 +1205,9 @@ async fn resume_generated_client_refuses_every_other_state_and_failed_admission_
             .code(),
         tonic::Code::Internal
     );
-    assert_eq!(std::fs::read(&ledger).unwrap(), before);
+    assert_eq!(foundry_sdk::files::read(&ledger).unwrap(), before);
     assert!(events.try_recv().is_err());
-    assert!(!dir.path().join("events").exists());
-    server.abort();
+    assert!(!dir.path().join("events").present());
 }
 
 fn continuation_engine(
@@ -1275,9 +1260,9 @@ async fn resume_nonlanding_results_and_pre_agent_failure_keep_parent_open() {
                 &["merge", "--ff-only", "foundry-task/preserved-work"]
             ));
         } else if mode == "dirty-trunk" {
-            std::fs::write(checkout.join("dirty.txt"), "owner work").unwrap();
+            foundry_sdk::files::write(checkout.join("dirty.txt"), "owner work").unwrap();
         } else if mode == "no-charter" {
-            std::fs::remove_file(checkout.join("CHARTER.md")).unwrap();
+            foundry_sdk::files::remove_file(checkout.join("CHARTER.md")).unwrap();
         }
         let ledger = dir.path().join("work-items.json");
         WorkItemStore {
@@ -1295,7 +1280,7 @@ async fn resume_nonlanding_results_and_pre_agent_failure_keep_parent_open() {
             verdict,
         });
         let engine = continuation_engine(agent.clone(), registry.clone(), &ledger);
-        let (mut client, server, mut events) = resume_service(dir.path(), registry, engine).await;
+        let (mut client, mut events) = resume_service(dir.path(), registry, engine);
         let child = client
             .resume_work_item(crate::proto::ResumeWorkItemRequest {
                 id: parent.id.clone(),
@@ -1345,7 +1330,6 @@ async fn resume_nonlanding_results_and_pre_agent_failure_keep_parent_open() {
         if mode == "no-charter" {
             assert_eq!(*agent.calls.lock().unwrap(), 0);
         }
-        server.abort();
     }
 }
 
@@ -1365,7 +1349,9 @@ impl AgentGateway for HeldContinuationAgent {
             if request.access == foundry_sdk::gateway::AgentAccess::Full {
                 if !self.held.swap(true, std::sync::atomic::Ordering::SeqCst) {
                     assert_eq!(
-                        std::fs::read_to_string(request.working_dir.join("preserved.txt"))?,
+                        foundry_sdk::files::read_to_string(
+                            request.working_dir.join("preserved.txt")
+                        )?,
                         "preserved change"
                     );
                     self.started.notify_one();
@@ -1374,7 +1360,7 @@ impl AgentGateway for HeldContinuationAgent {
                 Ok(AgentResponse::success("Implemented"))
             } else {
                 if let Some(path) = &self.fail_save {
-                    std::fs::create_dir(path)?;
+                    foundry_sdk::files::create_dir(path)?;
                 }
                 Ok(AgentResponse::success(
                     r#"```json
@@ -1423,7 +1409,7 @@ async fn resume_owner_cancel_before_landing_and_unrelated_settlement_preserve_ex
         .path()
         .join("events")
         .join(format!("{}.jsonl", foundry_sdk::time::UtcDateTime::now().format("%Y-%m")));
-    let history = std::fs::read(&log_path).unwrap();
+    let history = foundry_sdk::files::read(&log_path).unwrap();
     let registry = test_helpers::registry_with_project("test-project", checkout.to_str().unwrap());
     register_other_repository(dir.path(), &registry);
     let agent = Arc::new(HeldContinuationAgent {
@@ -1433,7 +1419,7 @@ async fn resume_owner_cancel_before_landing_and_unrelated_settlement_preserve_ex
         fail_save: None,
     });
     let engine = continuation_engine(agent.clone(), registry.clone(), &ledger);
-    let (mut client, server, mut events) = resume_service(dir.path(), registry, engine).await;
+    let (mut client, mut events) = resume_service(dir.path(), registry, engine);
     let child = client
         .resume_work_item(crate::proto::ResumeWorkItemRequest {
             id: parent.id.clone(),
@@ -1484,7 +1470,7 @@ async fn resume_owner_cancel_before_landing_and_unrelated_settlement_preserve_ex
     assert_released_after_successor_settled(store.find(&parent.id).unwrap(), &cancelled);
     assert_eq!(store.find(&unrelated), Some(&sibling));
     assert_eq!(store.find(&child.id).unwrap().resumes.as_ref(), Some(&parent.id));
-    let log = std::fs::read(&log_path).unwrap();
+    let log = foundry_sdk::files::read(&log_path).unwrap();
     assert!(log.starts_with(&history));
     let recorded = foundry_sdk::work_item_events::read_work_item_events(
         &dir.path().join("events"),
@@ -1494,7 +1480,6 @@ async fn resume_owner_cancel_before_landing_and_unrelated_settlement_preserve_ex
     assert_eq!(recorded[0].event_id, previous.id);
     assert_eq!(recorded[1].payload.state, WorkItemState::Cancelled);
     assert_eq!(recorded.len(), 2);
-    server.abort();
 }
 
 fn preservation_source(checkout: &Path, dir: &Path, source: &str) -> String {
@@ -1560,7 +1545,7 @@ async fn resume_settlement_save_failure_emits_no_false_child_or_parent_settlemen
         fail_save: Some(ledger.with_extension("json.tmp")),
     });
     let engine = continuation_engine(agent.clone(), registry.clone(), &ledger);
-    let (mut client, server, mut events) = resume_service(dir.path(), registry, engine).await;
+    let (mut client, mut events) = resume_service(dir.path(), registry, engine);
     let child = client
         .resume_work_item(crate::proto::ResumeWorkItemRequest {
             id: parent.id.clone(),
@@ -1576,7 +1561,7 @@ async fn resume_settlement_save_failure_emits_no_false_child_or_parent_settlemen
     tokio::time::timeout(std::time::Duration::from_secs(30), agent.started.notified())
         .await
         .unwrap();
-    let admitted_bytes = std::fs::read(&ledger).unwrap();
+    let admitted_bytes = foundry_sdk::files::read(&ledger).unwrap();
     agent.release.notify_one();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     let terminal = loop {
@@ -1602,7 +1587,7 @@ async fn resume_settlement_save_failure_emits_no_false_child_or_parent_settlemen
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     let store = WorkItemStore::load(&ledger).unwrap();
-    assert_eq!(std::fs::read(&ledger).unwrap(), admitted_bytes);
+    assert_eq!(foundry_sdk::files::read(&ledger).unwrap(), admitted_bytes);
     assert_eq!(store.find(&parent.id), Some(&parent));
     assert_eq!(store.find(&child.id).unwrap().state, WorkItemState::Running);
     assert!(
@@ -1623,7 +1608,6 @@ async fn resume_settlement_save_failure_emits_no_false_child_or_parent_settlemen
     while let Ok(event) = events.try_recv() {
         assert_ne!(event.event_type, EventType::WorkItemSettled);
     }
-    server.abort();
 }
 
 async fn assert_terminal_redelivery_is_inert(ledger: &Path, observed: &[Event]) {
@@ -1632,14 +1616,14 @@ async fn assert_terminal_redelivery_is_inert(ledger: &Path, observed: &[Event]) 
         .find(|e| e.event_type == EventType::TaskRunCompleted)
         .unwrap()
         .clone();
-    let before = std::fs::read(ledger).unwrap();
+    let before = foundry_sdk::files::read(ledger).unwrap();
     let settle = foundry_blocks::blocks::SettleWorkItem::new(ledger.to_path_buf());
     let unexpected = settle.execute(&terminal).await.unwrap().events;
     assert!(
         unexpected.is_empty(),
         "expected `settle.execute(&terminal).await.unwrap().events` to be empty: {unexpected:?}"
     );
-    assert_eq!(std::fs::read(ledger).unwrap(), before);
+    assert_eq!(foundry_sdk::files::read(ledger).unwrap(), before);
 }
 
 fn assert_lifecycle_log_matches(events_dir: &Path, id: &str, observed: &[Event]) {
@@ -1693,11 +1677,14 @@ impl foundry_sdk::task_block::TaskBlock for BreakResumeLog {
     > {
         Box::pin(async move {
             if let Some(ledger) = &self.ledger {
-                std::fs::create_dir(ledger.with_extension("json.tmp"))?;
+                foundry_sdk::files::create_dir(ledger.with_extension("json.tmp"))?;
             } else {
                 let month = foundry_sdk::time::UtcDateTime::now().format("%Y-%m.jsonl");
-                std::fs::rename(self.events.join(&month), self.events.join("retained.jsonl"))?;
-                std::fs::create_dir(self.events.join(month))?;
+                foundry_sdk::files::rename(
+                    self.events.join(&month),
+                    self.events.join("retained.jsonl"),
+                )?;
+                foundry_sdk::files::create_dir(self.events.join(month))?;
             }
             Ok(foundry_sdk::task_block::TaskBlockResult::success(
                 "destination now fails",
@@ -1724,7 +1711,7 @@ async fn resume_generated_client_rejects_first_append_and_final_save_persistence
         .save(&ledger)
         .unwrap();
         let events_dir = dir.path().join("events");
-        std::fs::create_dir(&events_dir).unwrap();
+        foundry_sdk::files::create_dir(&events_dir).unwrap();
         let history = events_dir.join("2000-01.jsonl");
         let mut prior_event = Event::new(
             EventType::WorkItemSettled,
@@ -1740,9 +1727,9 @@ async fn resume_generated_client_rejects_first_append_and_final_save_persistence
         foundry_engine::event_writer::EventWriter::new(&events_dir)
             .write(&prior_event)
             .unwrap();
-        let prior = std::fs::read(&history).unwrap();
+        let prior = foundry_sdk::files::read(&history).unwrap();
         if failure == "first" {
-            std::fs::create_dir(
+            foundry_sdk::files::create_dir(
                 events_dir.join(foundry_sdk::time::UtcDateTime::now().format("%Y-%m.jsonl")),
             )
             .unwrap();
@@ -1762,8 +1749,8 @@ async fn resume_generated_client_rejects_first_append_and_final_save_persistence
                 ledger: final_save.then(|| ledger.clone()),
             }));
         }
-        let (mut client, server, mut events, tracker) =
-            resume_service_tracked(dir.path(), registry, engine).await;
+        let (mut client, mut events, tracker) =
+            resume_service_tracked(dir.path(), registry, engine);
         let watch = client
             .watch(crate::proto::WatchRequest {
                 project: parent.project.clone(),
@@ -1788,7 +1775,7 @@ async fn resume_generated_client_rejects_first_append_and_final_save_persistence
         assert_eq!(*agent.calls.lock().unwrap(), 0);
         let store = WorkItemStore::load(&ledger).unwrap();
         let child = assert_rejected_resume_record(&store, &parent, &sibling);
-        assert_eq!(std::fs::read(history).unwrap(), prior);
+        assert_eq!(foundry_sdk::files::read(history).unwrap(), prior);
         // The receiver sees all synchronous admission output before the RPC returns.
         let mut observed = Vec::new();
         while let Ok(event) = events.try_recv() {
@@ -1803,7 +1790,6 @@ async fn resume_generated_client_rejects_first_append_and_final_save_persistence
             .collect();
         assert_rejected_resume_history(child, &parent, &events_dir, failure, &lifecycle, &observed);
         assert_watch_through_barrier(&mut client, &parent.project, watch, &lifecycle).await;
-        server.abort();
     }
 }
 
@@ -1915,7 +1901,7 @@ fn assert_rejected_resume_record<'a>(
 }
 
 async fn assert_watch_through_barrier(
-    client: &mut crate::proto::foundry_client::FoundryClient<tonic::transport::Channel>,
+    client: &mut crate::chain_tests::InProcessClient,
     project: &str,
     mut watch: tonic::Streaming<crate::proto::WatchResponse>,
     lifecycle: &[&Event],

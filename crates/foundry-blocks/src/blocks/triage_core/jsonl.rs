@@ -34,7 +34,7 @@ pub fn read_events_jsonl(events_dir: &Path, since: UtcDateTime) -> Vec<Event> {
 }
 
 fn read_jsonl_file(path: &Path, since: UtcDateTime, out: &mut Vec<Event>) {
-    let content = match std::fs::read_to_string(path) {
+    let content = match foundry_sdk::files::read_to_string(path) {
         Ok(c) => c,
         Err(err) => {
             // Unreadable file is operationally meaningful (permissions,
@@ -77,13 +77,12 @@ mod tests {
     use foundry_sdk::event::{Event, EventType};
     use foundry_sdk::throttle::Throttle;
     use foundry_sdk::time::{SignedDuration, UtcDateTime};
-    use tempfile::TempDir;
 
     use super::*;
 
     #[test]
     fn read_events_jsonl_reads_events_after_since() {
-        let dir = TempDir::new().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
 
         let event1 = Event::new(
             EventType::PreflightCompleted,
@@ -101,10 +100,10 @@ mod tests {
         let now = UtcDateTime::now();
         let month = now.format("%Y-%m");
         let path = dir.path().join(format!("{month}.jsonl"));
-        let mut f = std::fs::File::create(&path).unwrap();
+        let mut f = Vec::new();
         writeln!(f, "{}", serde_json::to_string(&event1).unwrap()).unwrap();
         writeln!(f, "{}", serde_json::to_string(&event2).unwrap()).unwrap();
-        drop(f);
+        foundry_sdk::files::write(&path, f).unwrap();
 
         let since = now - SignedDuration::from_hours(1);
         let loaded = read_events_jsonl(dir.path(), since);
@@ -114,11 +113,11 @@ mod tests {
 
     #[test]
     fn read_events_jsonl_skips_malformed_lines() {
-        let dir = TempDir::new().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let now = UtcDateTime::now();
         let month = now.format("%Y-%m");
         let path = dir.path().join(format!("{month}.jsonl"));
-        let mut f = std::fs::File::create(&path).unwrap();
+        let mut f = Vec::new();
         writeln!(f, "this is not json at all").unwrap();
 
         let good = Event::new(
@@ -128,7 +127,7 @@ mod tests {
             serde_json::json!({"project": "proj", "workflow": "maintain", "all_passed": true, "required_passed": true, "results": []}),
         );
         writeln!(f, "{}", serde_json::to_string(&good).unwrap()).unwrap();
-        drop(f);
+        foundry_sdk::files::write(&path, f).unwrap();
 
         let since = now - SignedDuration::from_hours(1);
         let events = read_events_jsonl(dir.path(), since);

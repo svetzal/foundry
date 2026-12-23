@@ -453,7 +453,7 @@ mod tests {
     /// must carry the single-turn rule too.
     #[tokio::test]
     async fn continue_assessment_prompt_ends_with_the_single_turn_discipline() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success_with("{\"continue\": false, \"reason\": \"done\"}");
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());
@@ -515,7 +515,7 @@ mod tests {
 
     #[tokio::test]
     async fn inner_completed_continue_true_emits_next_iteration() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent =
             FakeAgentGateway::success_with(r#"{"continue": true, "reason": "more work needed"}"#);
         let registry =
@@ -546,7 +546,7 @@ mod tests {
 
     #[tokio::test]
     async fn inner_completed_continue_false_completes_loop() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success_with(
             r#"{"continue": false, "reason": "quality plateau reached"}"#,
         );
@@ -577,7 +577,7 @@ mod tests {
 
     #[tokio::test]
     async fn forwards_actions_on_continue() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success_with(r#"{"continue": true, "reason": "more work"}"#);
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());

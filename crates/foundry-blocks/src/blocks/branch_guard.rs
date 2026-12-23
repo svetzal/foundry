@@ -147,7 +147,7 @@ mod tests {
     }
 
     fn commit(dir: &Path, file: &str, message: &str) {
-        std::fs::write(dir.join(file), message).unwrap();
+        foundry_sdk::files::write(dir.join(file), message).unwrap();
         git(dir, &["add", "-A"]);
         git(dir, &["commit", "-q", "-m", message]);
     }
@@ -201,13 +201,13 @@ mod tests {
         let dir = repo();
         git(dir.path(), &["checkout", "-q", "-b", "agent-work"]);
         commit(dir.path(), "a.txt", "committed");
-        std::fs::write(dir.path().join("README.md"), "left uncommitted").unwrap();
+        foundry_sdk::files::write(dir.path().join("README.md"), "left uncommitted").unwrap();
 
         let guard = restore_configured_branch(&ProcessShellGateway, dir.path(), "main").await;
 
         assert!(matches!(guard, BranchGuard::Restored { .. }), "{guard:?}");
         assert_eq!(
-            std::fs::read_to_string(dir.path().join("README.md")).unwrap(),
+            foundry_sdk::files::read_to_string(dir.path().join("README.md")).unwrap(),
             "left uncommitted"
         );
     }
@@ -257,7 +257,7 @@ mod tests {
 
     #[tokio::test]
     async fn not_a_git_checkout_is_unknown_not_a_failure() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let guard = restore_configured_branch(&ProcessShellGateway, dir.path(), "main").await;
         assert!(matches!(guard, BranchGuard::Unknown(_)), "{guard:?}");
     }

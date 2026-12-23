@@ -17,7 +17,7 @@
 //! work retains that slot until the traversal, including cleanup, completes.
 
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::time::UtcDateTime;
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::StoreError;
 use crate::event::{Event, EventType};
 use crate::payload::{TaskRunCompletedPayload, TaskVerdict};
+use crate::store_file;
 use crate::trunk_ci::{TrunkCiConclusion, TrunkCiState, TrunkCiWatch};
 use crate::work_source::WorkSource;
 
@@ -1090,15 +1091,25 @@ impl Default for WorkItemStore {
     }
 }
 
-/// The same-directory temp file a save writes through before renaming.
-///
-/// Same directory matters: a rename across filesystems is not atomic, and the
-/// ledger must never be observed half-written.
-fn temp_path(path: &Path) -> PathBuf {
-    path.with_extension("json.tmp")
-}
-
 impl WorkItemStore {
+    /// Decode the store from the text of its file.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `text` is not valid JSON for this store.
+    pub fn from_json(text: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(text)
+    }
+
+    /// Encode the store as the text of its file.
+    ///
+    /// # Errors
+    ///
+    /// Fails when serialization fails, which it does not for this type.
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
     /// Load the ledger from `path`.
     ///
     /// A missing file is an empty ledger — the daemon's first dispatch creates
@@ -1109,17 +1120,10 @@ impl WorkItemStore {
     /// Returns [`StoreError::Io`] on read failure and [`StoreError::Parse`]
     /// when the file contains malformed JSON.
     pub fn load(path: &Path) -> Result<Self, StoreError> {
-        if !path.exists() {
-            return Ok(Self::default());
+        match store_file::read(path)? {
+            Some(text) => Self::from_json(&text).map_err(store_file::json_at(path)),
+            None => Ok(Self::default()),
         }
-        let content = std::fs::read_to_string(path).map_err(|source| StoreError::Io {
-            path: path.to_owned(),
-            source,
-        })?;
-        serde_json::from_str(&content).map_err(|source| StoreError::Parse {
-            path: path.to_owned(),
-            source,
-        })
     }
 
     /// Save the ledger to `path` through a same-directory temp file rename.
@@ -1133,37 +1137,7 @@ impl WorkItemStore {
     /// [`StoreError::Parse`] if serialization fails (which it does not for
     /// this type).
     pub fn save(&self, path: &Path) -> Result<(), StoreError> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|source| StoreError::Io {
-                path: parent.to_owned(),
-                source,
-            })?;
-        }
-        let content = serde_json::to_string_pretty(self).map_err(|source| StoreError::Parse {
-            path: path.to_owned(),
-            source,
-        })?;
-        let tmp = temp_path(path);
-        std::fs::write(&tmp, content).map_err(|source| StoreError::Io {
-            path: tmp.clone(),
-            source,
-        })?;
-        std::fs::rename(&tmp, path).map_err(|source| {
-            // Best-effort: the save already failed and the caller is being told
-            // so; all that is left is not to leave a half-written sibling of the
-            // ledger on disk for the next reader to trip over.
-            if let Err(cleanup) = std::fs::remove_file(&tmp) {
-                tracing::warn!(
-                    path = %tmp.display(),
-                    error = %cleanup,
-                    "could not remove the work-item ledger temp file after a failed rename"
-                );
-            }
-            StoreError::Io {
-                path: path.to_owned(),
-                source,
-            }
-        })
+        store_file::replace(path, &self.to_json().map_err(store_file::json_at(path))?)
     }
 
     /// Look up an item by id.
@@ -1659,6 +1633,7 @@ pub fn ledger_write_gate() -> &'static std::sync::Mutex<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::files::FileProbe as _;
     use crate::payload::LoopContext;
 
     fn spec() -> WorkItemSpec {
@@ -1735,7 +1710,7 @@ mod tests {
 
     #[test]
     fn a_store_round_trips_through_the_file() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::MemoryDir::new();
         let path = dir.path().join("work-items.json");
         let mut store = WorkItemStore::default();
         store.upsert(WorkItem::dispatched(spec(), now()));
@@ -1748,16 +1723,16 @@ mod tests {
 
     #[test]
     fn a_save_writes_through_a_temp_file_in_the_same_directory_and_leaves_none_behind() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::MemoryDir::new();
         let path = dir.path().join("work-items.json");
-        let tmp = temp_path(&path);
+        let tmp = path.with_extension("json.tmp");
         assert_eq!(tmp.parent(), path.parent(), "the temp file must be a sibling");
 
         WorkItemStore::default().save(&path).unwrap();
 
-        assert!(path.exists());
-        assert!(!tmp.exists(), "a successful save must leave no temp file behind");
-        let strays: Vec<PathBuf> = std::fs::read_dir(dir.path())
+        assert!(path.present());
+        assert!(!tmp.present(), "a successful save must leave no temp file behind");
+        let strays: Vec<std::path::PathBuf> = crate::files::read_dir(dir.path())
             .unwrap()
             .filter_map(|entry| entry.ok().map(|e| e.path()))
             .filter(|p| p.to_string_lossy().ends_with(".tmp"))
@@ -1767,7 +1742,7 @@ mod tests {
 
     #[test]
     fn a_recorded_source_round_trips_through_the_file_and_an_absent_one_stays_absent() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::MemoryDir::new();
         let path = dir.path().join("work-items.json");
         let mut store = WorkItemStore::default();
         let sourced = WorkItem::dispatched(spec(), now())
@@ -1785,7 +1760,7 @@ mod tests {
         assert_eq!(loaded.find(&unsourced.id).unwrap().source, None);
 
         let json: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            serde_json::from_str(&crate::files::read_to_string(&path).unwrap()).unwrap();
         let records = json["items"].as_array().unwrap();
         assert_eq!(records[0]["source"]["kind"], "campaign");
         assert_eq!(records[0]["source"]["ref"], "tidy-cli");
@@ -1795,13 +1770,13 @@ mod tests {
 
     #[test]
     fn a_record_written_before_the_source_existed_loads_with_none() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::MemoryDir::new();
         let path = dir.path().join("work-items.json");
         let mut store = WorkItemStore::default();
         store.upsert(WorkItem::dispatched(spec(), now()));
         let mut json: serde_json::Value = serde_json::to_value(&store).unwrap();
         json["items"][0].as_object_mut().unwrap().remove("source");
-        std::fs::write(&path, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+        crate::files::write(&path, serde_json::to_string_pretty(&json).unwrap()).unwrap();
 
         let loaded = WorkItemStore::load(&path).unwrap();
         assert_eq!(loaded.items[0].source, None, "absence reads as not recorded");
@@ -1809,7 +1784,7 @@ mod tests {
 
     #[test]
     fn loading_a_missing_path_yields_an_empty_ledger() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::MemoryDir::new();
         let store = WorkItemStore::load(&dir.path().join("absent.json")).unwrap();
         assert!(store.items.is_empty(), "expected `store.items` to be empty: {:?}", store.items);
         assert_eq!(store.version, WORK_ITEM_STORE_VERSION);
@@ -1817,45 +1792,33 @@ mod tests {
 
     #[test]
     fn loading_malformed_json_is_a_typed_parse_error() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::MemoryDir::new();
         let path = dir.path().join("work-items.json");
-        std::fs::write(&path, "{ not json").unwrap();
+        crate::files::write(&path, "{ not json").unwrap();
         let err = WorkItemStore::load(&path).unwrap_err();
         assert!(matches!(err, StoreError::Parse { .. }), "got {err:?}");
     }
 
     #[test]
     fn a_failed_save_leaves_the_prior_bytes_unchanged() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::MemoryDir::new();
         let path = dir.path().join("work-items.json");
         let mut store = WorkItemStore::default();
         store.upsert(WorkItem::dispatched(spec(), now()));
         store.save(&path).unwrap();
-        let before = std::fs::read(&path).unwrap();
+        let before = crate::files::read(&path).unwrap();
 
-        let mut perms = std::fs::metadata(dir.path()).unwrap().permissions();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            perms.set_mode(0o500);
-        }
-        std::fs::set_permissions(dir.path(), perms).unwrap();
+        dir.refuse_writes(dir.path());
 
         let mut changed = store.clone();
         changed.items.clear();
         let result = changed.save(&path);
 
-        let mut restore = std::fs::metadata(dir.path()).unwrap().permissions();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            restore.set_mode(0o700);
-        }
-        std::fs::set_permissions(dir.path(), restore).unwrap();
+        dir.accept_writes(dir.path());
 
         assert!(result.is_err(), "a read-only directory must fail the save");
-        assert_eq!(std::fs::read(&path).unwrap(), before, "prior bytes must be intact");
-        assert!(!temp_path(&path).exists(), "no stray temp file");
+        assert_eq!(crate::files::read(&path).unwrap(), before, "prior bytes must be intact");
+        assert!(!path.with_extension("json.tmp").present(), "no stray temp file");
     }
 
     #[test]
@@ -2024,7 +1987,7 @@ mod tests {
 
     #[test]
     fn a_queued_item_round_trips_its_root_dependencies_and_not_before_through_the_file() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::MemoryDir::new();
         let path = dir.path().join("work-items.json");
         let mut item = WorkItem::queued(spec(), sample_root(), now());
         item.depends_on = vec!["wi_a".to_string()];
@@ -2037,7 +2000,7 @@ mod tests {
         assert_eq!(loaded.items, vec![item]);
 
         let json: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            serde_json::from_str(&crate::files::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(json["items"][0]["state"], "queued");
         assert_eq!(json["items"][0]["depends_on"], serde_json::json!(["wi_a"]));
         assert!(json["items"][0]["pending_root"].is_object());

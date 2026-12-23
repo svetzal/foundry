@@ -1,3 +1,4 @@
+use foundry_sdk::files::FileProbe as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
@@ -93,7 +94,7 @@ fn surviving_workspaces(
     campaign: &str,
 ) -> Vec<(PathBuf, String)> {
     let dir = worktrees_root.join(workspace::slug(project_name));
-    let Ok(entries) = std::fs::read_dir(&dir) else {
+    let Ok(entries) = foundry_sdk::files::read_dir(&dir) else {
         return vec![];
     };
 
@@ -220,7 +221,7 @@ fn cancellation_disposition(disposal: &Disposal) -> Option<WorkDisposition> {
         landed_commit: None,
         preservation_ref: disposed.preservation_ref.clone(),
         worktree: Some(disposed.worktree.display().to_string()),
-        worktree_removed: Some(!disposed.worktree.exists()),
+        worktree_removed: Some(!disposed.worktree.present()),
     })
 }
 
@@ -485,14 +486,14 @@ mod tests {
     fn worktrees_root_with(dir: &Path, ids: &[&str]) -> PathBuf {
         let root = dir.join("worktrees");
         for id in ids {
-            std::fs::create_dir_all(root.join("demo").join(id)).unwrap();
+            foundry_sdk::files::create_dir_all(root.join("demo").join(id)).unwrap();
         }
         root
     }
 
     #[tokio::test]
     async fn absent_worktree_directory_disposes_nothing_and_runs_no_commands() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let shell = FakeShellGateway::success();
 
         let summary = dispose(
@@ -512,7 +513,7 @@ mod tests {
 
     #[tokio::test]
     async fn discard_removes_the_worktree_and_branch_but_never_the_remote() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let root = worktrees_root_with(dir.path(), &["ship-billing-c2-abcdef"]);
 
         let shell = FakeShellGateway::success();
@@ -542,7 +543,7 @@ mod tests {
 
     #[tokio::test]
     async fn preserve_commits_pushes_then_removes_the_worktree() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let root = worktrees_root_with(dir.path(), &["ship-billing-c1-abcdef"]);
 
         // Report a dirty tree and then a non-empty staged diff after the
@@ -603,7 +604,7 @@ mod tests {
     /// another's work, including a concurrent plain task on the same project.
     #[tokio::test]
     async fn never_touches_another_campaigns_or_a_plain_tasks_worktree() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let root = worktrees_root_with(
             dir.path(),
             &[
@@ -667,7 +668,7 @@ mod tests {
                     // cannot perform is not the behaviour under test — the
                     // assertion reads the filesystem either way.
                     // Disposal fake removes the test-owned cancelled campaign workspace.
-                    if let Err(error) = std::fs::remove_dir_all(path) {
+                    if let Err(error) = foundry_sdk::files::remove_dir_all(path) {
                         tracing::warn!(%path, error = %error, "fake worktree removal failed");
                     }
                 }
@@ -732,7 +733,7 @@ mod tests {
 
     #[tokio::test]
     async fn discarding_settles_the_cycles_item_cancelled_with_the_operators_reason() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let root = worktrees_root_with(dir.path(), &["ship-billing-c2-abcdef"]);
         let (ledger, id) = ledger_with_running_cycle(dir.path());
         let shell = GitLikeShell { fail_prefix: None };
@@ -760,7 +761,7 @@ mod tests {
 
     #[tokio::test]
     async fn disposal_releases_the_exact_aborted_owner_after_typed_settlement() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let root = worktrees_root_with(dir.path(), &[]);
         let (ledger, id) = ledger_with_running_cycle(dir.path());
         for (kind, state) in [
@@ -811,7 +812,7 @@ mod tests {
 
     #[tokio::test]
     async fn preserving_records_the_ref_the_work_is_recoverable_from() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let root = worktrees_root_with(dir.path(), &["ship-billing-c2-abcdef"]);
         let (ledger, id) = ledger_with_running_cycle(dir.path());
         let shell = GitLikeShell { fail_prefix: None };
@@ -847,7 +848,7 @@ mod tests {
     /// directory is then the only copy of the work.
     #[tokio::test]
     async fn a_failed_preserve_reports_the_worktree_it_left_behind() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let root = worktrees_root_with(dir.path(), &["ship-billing-c2-abcdef"]);
         let (ledger, _id) = ledger_with_running_cycle(dir.path());
         // Fail at `status`, so `commit_worktree` errors before `preserve` runs
@@ -878,7 +879,7 @@ mod tests {
     /// stays preserved, kept for the owner, and a landing stays landed.
     #[tokio::test]
     async fn an_already_settled_cycle_keeps_its_own_result_without_discard() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let root = worktrees_root_with(dir.path(), &[]);
         let (ledger, id) = ledger_with_running_cycle(dir.path());
         for (state, kept) in [
@@ -917,25 +918,29 @@ mod tests {
 
     #[tokio::test]
     async fn a_cancellation_that_aborted_nothing_settles_nothing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let root = worktrees_root_with(dir.path(), &[]);
         let (ledger, id) = ledger_with_running_cycle(dir.path());
-        let before = std::fs::read(&ledger).unwrap();
+        let before = foundry_sdk::files::read(&ledger).unwrap();
 
         let disposal =
             dispose(&shell_success(), &root, dir.path(), "demo", "ship-billing", true).await;
         assert!(settle_cancelled_cycle(&ledger, "demo", &payload(true, None), &disposal).is_none());
 
-        assert_eq!(std::fs::read(&ledger).unwrap(), before, "the ledger file is untouched");
+        assert_eq!(
+            foundry_sdk::files::read(&ledger).unwrap(),
+            before,
+            "the ledger file is untouched"
+        );
         assert!(settled_item(&ledger, &id).is_running());
     }
 
     #[tokio::test]
     async fn a_trace_no_running_item_carries_settles_nothing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let root = worktrees_root_with(dir.path(), &[]);
         let (ledger, id) = ledger_with_running_cycle(dir.path());
-        let before = std::fs::read(&ledger).unwrap();
+        let before = foundry_sdk::files::read(&ledger).unwrap();
 
         let disposal =
             dispose(&shell_success(), &root, dir.path(), "demo", "ship-billing", true).await;
@@ -946,20 +951,24 @@ mod tests {
             "no fallback to the project's newest running item"
         );
 
-        assert_eq!(std::fs::read(&ledger).unwrap(), before, "the ledger file is untouched");
+        assert_eq!(
+            foundry_sdk::files::read(&ledger).unwrap(),
+            before,
+            "the ledger file is untouched"
+        );
         assert!(settled_item(&ledger, &id).is_running());
     }
 
     #[tokio::test]
     async fn an_unwritable_ledger_settles_nothing_and_faults_nowhere() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let root = worktrees_root_with(dir.path(), &[]);
         let disposal =
             dispose(&shell_success(), &root, dir.path(), "demo", "ship-billing", true).await;
 
         // A directory where the ledger file should be: unreadable as JSON.
         let ledger = dir.path().join("not-a-file");
-        std::fs::create_dir(&ledger).unwrap();
+        foundry_sdk::files::create_dir(&ledger).unwrap();
         assert!(
             settle_cancelled_cycle(&ledger, "demo", &payload(true, Some(TRACE)), &disposal)
                 .is_none()
@@ -968,7 +977,7 @@ mod tests {
 
     #[test]
     fn the_cancelled_event_names_the_item_and_stays_on_its_trace() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let (ledger, id) = ledger_with_running_cycle(dir.path());
         let mut item = settled_item(&ledger, &id);
         item.settle_cancelled(
@@ -994,7 +1003,7 @@ mod tests {
     /// Work never sees it.
     #[test]
     fn a_kept_cycle_is_announced_settled_on_its_trace() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let (ledger, id) = ledger_with_running_cycle(dir.path());
         let mut item = settled_item(&ledger, &id);
         item.settle_kept_by_campaign_cancel(

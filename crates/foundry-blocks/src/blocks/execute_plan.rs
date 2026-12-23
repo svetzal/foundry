@@ -271,7 +271,7 @@ async fn prepare_task_run(
 ) -> anyhow::Result<super::task_workspace::TaskWorkspace> {
     let workspace =
         prepare_with_reconciliation(shell, entry, workspace_id, base_ref, payload).await?;
-    crate::scratch::allocate_into(payload, &foundry_sdk::paths::evidence_dir(), trace_id)
+    crate::scratch::allocate_into(payload, &crate::run_home::evidence_dir(), trace_id)
         .map_err(|error| anyhow::anyhow!("cannot create the task's scratch directory: {error}"))?;
     Ok(workspace)
 }
@@ -286,8 +286,7 @@ fn plan_prompt(
     payload: &mut serde_json::Value,
     trace_id: Option<&str>,
 ) -> std::io::Result<String> {
-    let scratch =
-        crate::scratch::ensure_in(payload, &foundry_sdk::paths::evidence_dir(), trace_id)?;
+    let scratch = crate::scratch::ensure_in(payload, &crate::run_home::evidence_dir(), trace_id)?;
     let mut prompt = build_execution_prompt(
         project,
         &plan_payload.plan,
@@ -480,6 +479,7 @@ fn build_execution_prompt(
 
 #[cfg(test)]
 mod tests {
+    use foundry_sdk::files::FileProbe as _;
     use std::sync::{Arc, RwLock};
 
     use foundry_sdk::event::{Event, EventType};
@@ -507,7 +507,7 @@ mod tests {
         use crate::gateway::fakes::FakeShellGateway;
         use crate::shell::CommandResult;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success_with("Changes applied successfully");
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());
@@ -545,7 +545,7 @@ mod tests {
 
     #[tokio::test]
     async fn agent_failure_emits_execution_completed_with_failure() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::failure("compilation error");
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());
@@ -562,7 +562,7 @@ mod tests {
 
     #[tokio::test]
     async fn forwards_actions_from_payload() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success();
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());
@@ -683,12 +683,19 @@ mod tests {
         let path = std::path::Path::new(payload["task_worktree"].as_str().unwrap());
         let trunk = git(&fixture.work, &["rev-parse", "main"]);
         assert_eq!(git(path, &["rev-parse", "HEAD"]), trunk);
-        assert_eq!(std::fs::read_to_string(path.join("README.md")).unwrap(), "trunk edit");
+        assert_eq!(
+            foundry_sdk::files::read_to_string(path.join("README.md")).unwrap(),
+            "trunk edit"
+        );
         let preserved = git(&fixture.work, &["show", "foundry-task/refused:README.md"]);
         assert_eq!(preserved, "preserved edit");
         assert_eq!(git(&fixture.work, &["status", "--porcelain"]), "");
         // Model the coding gateway's adaptation, then exercise the real finalizer.
-        std::fs::write(path.join("README.md"), "trunk edit\npreserved behavior adapted\n").unwrap();
+        foundry_sdk::files::write(
+            path.join("README.md"),
+            "trunk edit\npreserved behavior adapted\n",
+        )
+        .unwrap();
         let review = Event::new(
             EventType::TaskReviewed,
             "execute-plan-refusal".into(),
@@ -722,7 +729,7 @@ mod tests {
             git(&fixture.work, &["show", "foundry-task/refused:README.md"]),
             "preserved edit"
         );
-        assert!(!path.exists());
+        assert!(!path.present());
     }
 
     /// A campaign cycle through the whole task chain. The executor is given a
@@ -766,9 +773,9 @@ mod tests {
         let worktree = std::path::PathBuf::from(payload["task_worktree"].as_str().unwrap());
         let scratch = std::path::PathBuf::from(payload["scratch_dir"].as_str().unwrap());
         assert_ne!(scratch, std::path::Path::new("/inherited/from/an/earlier/run"));
-        assert!(scratch.starts_with(foundry_sdk::paths::evidence_dir()), "{}", scratch.display());
+        assert!(scratch.starts_with(crate::run_home::evidence_dir()), "{}", scratch.display());
         assert!(!scratch.starts_with(&worktree) && !scratch.starts_with(&fixture.work));
-        assert!(scratch.join("logs").is_dir());
+        assert!(scratch.join("logs").is_present_dir());
         let invocation = &agent.invocations()[0];
         assert!(
             invocation.env.contains(&(
@@ -784,14 +791,14 @@ mod tests {
 
         // Model the executor: a project change, proof and its log in scratch,
         // and a stray log an old habit left in the worktree.
-        std::fs::write(worktree.join("NOTES.md"), "documented\n").unwrap();
+        foundry_sdk::files::write(worktree.join("NOTES.md"), "documented\n").unwrap();
         let log = scratch.join("logs/corrected.log");
-        std::fs::write(&log, "book built").unwrap();
+        foundry_sdk::files::write(&log, "book built").unwrap();
         let proof = serde_json::json!({"kind":"direct", "reason":"documentation-only objective",
             "corrected":{"command":"mdbook build book","exit_code":0,"log":log}});
-        std::fs::write(&proof_path, proof.to_string()).unwrap();
-        std::fs::create_dir_all(worktree.join(".foundry/logs")).unwrap();
-        std::fs::write(worktree.join(".foundry/logs/1.stdout.log"), "stray").unwrap();
+        foundry_sdk::files::write(&proof_path, proof.to_string()).unwrap();
+        foundry_sdk::files::create_dir_all(worktree.join(".foundry/logs")).unwrap();
+        foundry_sdk::files::write(worktree.join(".foundry/logs/1.stdout.log"), "stray").unwrap();
 
         let verified =
             super::super::RunVerifyGates::new(Arc::new(CleanProcessShellGateway), registry())
@@ -821,16 +828,16 @@ mod tests {
         let result = &finalized.events[0].payload;
         assert_eq!(result["landed"], true, "{result}");
         assert_eq!(result["proof_evidence"], scratch.to_string_lossy().as_ref());
-        assert_eq!(std::fs::read_to_string(&proof_path).unwrap(), proof.to_string());
+        assert_eq!(foundry_sdk::files::read_to_string(&proof_path).unwrap(), proof.to_string());
         assert_eq!(
             git(&fixture.work, &["ls-tree", "-r", "--name-only", "main", "--", ".foundry"]),
             "",
             "nothing under .foundry reaches trunk"
         );
         assert_eq!(git(&fixture.work, &["show", "main:NOTES.md"]), "documented");
-        assert!(!worktree.exists());
+        assert!(!worktree.present());
         // Test fixture owns the scratch directory it caused to be created.
-        std::fs::remove_dir_all(&scratch).unwrap();
+        foundry_sdk::files::remove_dir_all(&scratch).unwrap();
     }
 
     /// The start preparation recorded travels with the run, so finalize can
@@ -867,7 +874,7 @@ mod tests {
         // Test fixture owns the worktree and branch it created.
         git(&fixture.work, &["worktree", "remove", "--force", worktree.to_str().unwrap()]);
         git(&fixture.work, &["branch", "-D", payload["task_branch"].as_str().unwrap()]);
-        let _ = std::fs::remove_dir(worktree.parent().unwrap());
+        let _ = foundry_sdk::files::remove_dir(worktree.parent().unwrap());
     }
 
     #[tokio::test]
@@ -887,7 +894,7 @@ mod tests {
         use crate::gateway::fakes::FakeShellGateway;
         use crate::shell::CommandResult;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success_with("Changes applied");
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());
@@ -928,7 +935,7 @@ mod tests {
     async fn reports_no_changes_when_tree_clean() {
         use crate::gateway::fakes::FakeShellGateway;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success();
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());
@@ -949,7 +956,7 @@ mod tests {
     async fn iterate_clean_tree_overrides_to_failure() {
         use crate::gateway::fakes::FakeShellGateway;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success();
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());
@@ -978,7 +985,7 @@ mod tests {
     async fn iterate_clean_tree_no_correction_needed_succeeds() {
         use crate::gateway::fakes::FakeShellGateway;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success_with("THIS SHOULD NEVER RUN");
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());
@@ -1015,7 +1022,7 @@ mod tests {
     async fn iterate_no_correction_needed_emits_reason_in_execution_output() {
         use crate::gateway::fakes::FakeShellGateway;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success_with("THIS SHOULD NEVER RUN");
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());
@@ -1050,7 +1057,7 @@ mod tests {
         use crate::gateway::fakes::FakeShellGateway;
         use crate::shell::CommandResult;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success();
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());
@@ -1090,7 +1097,7 @@ mod tests {
     async fn tolerates_git_status_failure() {
         use crate::gateway::fakes::FakeShellGateway;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success_with("Changes applied");
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());

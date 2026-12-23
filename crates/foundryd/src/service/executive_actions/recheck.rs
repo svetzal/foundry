@@ -170,7 +170,7 @@ mod tests {
 
     #[test]
     fn recheck_refuses_a_different_owner_a_paused_campaign_or_superseded_request() {
-        let home = tempfile::tempdir().unwrap();
+        let home = foundry_sdk::test_support::MemoryDir::new();
         let path = home.path().join("campaigns.json");
         let ledger = home.path().join("work-items.json");
         let owner = "4cddeef3-a864-4e75-a447-2241ce026745";

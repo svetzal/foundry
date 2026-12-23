@@ -56,7 +56,7 @@ use tokio::sync::{Notify, broadcast};
 
 use foundry_blocks::blocks::ADMITTED_WORK_ITEM_KEY;
 use foundry_sdk::event::{Event, EventType, mint_span_id};
-use foundry_sdk::pacing::{self, Decision, PacingPaths};
+use foundry_sdk::pacing::{self, Decision, Limits, PacingPaths, PauseState};
 use foundry_sdk::payload::WorkItemEventPayload;
 use foundry_sdk::throttle::Throttle;
 use foundry_sdk::work_item::{WorkItem, WorkItemStore, ledger_write_gate};
@@ -154,15 +154,7 @@ impl PacingScheduler {
         loop {
             let outcome = self.tick().await;
             let now = (self.clock)();
-            let wait = outcome
-                .next_not_before
-                .and_then(|at| std::time::Duration::try_from(at - now).ok())
-                .map_or(IDLE_TICK, |until| until.min(IDLE_TICK));
-            tokio::select! {
-                () = tokio::time::sleep(wait) => {}
-                () = wake_on_ledger_event(&mut events) => {}
-                () = self.wake.notified() => {}
-            }
+            wait_for_wake(next_wait(outcome.next_not_before, now), &mut events, &self.wake).await;
         }
     }
 
@@ -238,6 +230,24 @@ impl PacingScheduler {
     }
 }
 
+/// How long the loop sleeps when nothing wakes it: until the earliest
+/// `not_before` still ahead of `now`, and never longer than [`IDLE_TICK`].
+fn next_wait(next_not_before: Option<UtcDateTime>, now: UtcDateTime) -> Duration {
+    next_not_before
+        .and_then(|at| Duration::try_from(at - now).ok())
+        .map_or(IDLE_TICK, |until| until.min(IDLE_TICK))
+}
+
+/// Return when `wait` has passed, a ledger or pacing event arrives, or an
+/// owner control pokes `wake`, whichever is first.
+async fn wait_for_wake(wait: Duration, events: &mut broadcast::Receiver<Event>, wake: &Notify) {
+    tokio::select! {
+        () = tokio::time::sleep(wait) => {}
+        () = wake_on_ledger_event(events) => {}
+        () = wake.notified() => {}
+    }
+}
+
 /// Block until a ledger or pacing event arrives on the broadcast. A lagged
 /// receiver counts as a wake: the tick reads the ledger, not the events.
 async fn wake_on_ledger_event(events: &mut broadcast::Receiver<Event>) {
@@ -290,8 +300,33 @@ fn apply_tick(
     };
     let limits = pacing::limits_in_force(&pacing.limits);
     let pauses = pacing::pauses_in_force(&pacing.state);
-    let revived = revive_dependents(&mut store);
-    let verdicts = pacing::evaluate(&store.items, &limits, &pauses, now, repository_of);
+    let (outcome, save) = decide_tick(&mut store, &limits, &pauses, now, repository_of);
+    if !save {
+        return outcome;
+    }
+    if let Err(error) = store.save(path) {
+        // Best-effort: nothing was written, so nothing is announced or
+        // dispatched; the next tick decides again from the ledger as it was.
+        tracing::warn!(path = %path.display(), %error, "could not write the work-item ledger; pacing tick starts nothing");
+        return TickOutcome {
+            next_not_before: outcome.next_not_before,
+            ..TickOutcome::default()
+        };
+    }
+    outcome
+}
+
+/// What a tick does to `store`, with no I/O: apply every verdict, and say what
+/// to announce and dispatch and whether the ledger changed and must be saved.
+fn decide_tick(
+    store: &mut WorkItemStore,
+    limits: &Limits,
+    pauses: &PauseState,
+    now: UtcDateTime,
+    repository_of: &dyn Fn(&str) -> String,
+) -> (TickOutcome, bool) {
+    let revived = revive_dependents(store);
+    let verdicts = pacing::evaluate(&store.items, limits, pauses, now, repository_of);
 
     let mut outcome = TickOutcome::default();
     let mut changed = !revived.is_empty();
@@ -335,19 +370,8 @@ fn apply_tick(
     outcome.next_not_before =
         store.queued().filter_map(|item| item.not_before).filter(|at| *at > now).min();
 
-    if !changed && outcome.started.is_empty() && outcome.settled.is_empty() {
-        return outcome;
-    }
-    if let Err(error) = store.save(path) {
-        // Best-effort: nothing was written, so nothing is announced or
-        // dispatched; the next tick decides again from the ledger as it was.
-        tracing::warn!(path = %path.display(), %error, "could not write the work-item ledger; pacing tick starts nothing");
-        return TickOutcome {
-            next_not_before: outcome.next_not_before,
-            ..TickOutcome::default()
-        };
-    }
-    outcome
+    let save = changed || !outcome.started.is_empty() || !outcome.settled.is_empty();
+    (outcome, save)
 }
 
 /// Return to `queued` every item a dependency decision no longer holds (see
@@ -414,7 +438,6 @@ mod tests {
     use std::sync::{Mutex, RwLock};
 
     use foundry_engine::engine::Engine;
-    use foundry_sdk::pacing::{Limits, PauseState};
     use foundry_sdk::registry::Registry;
     use foundry_sdk::time::UtcDateTime;
     use foundry_sdk::work_item::{WorkItemKind, WorkItemSpec, WorkItemState, WorkLane};
@@ -488,16 +511,15 @@ mod tests {
     /// A scheduler over a temp ledger, with a recording dispatcher, a pinned
     /// clock and a broadcasting engine so announcements can be observed.
     struct Harness {
-        dir: tempfile::TempDir,
+        dir: foundry_sdk::test_support::MemoryDir,
         scheduler: PacingScheduler,
         dispatched: Arc<Mutex<Vec<Event>>>,
         events: broadcast::Receiver<Event>,
-        clock: Arc<Mutex<UtcDateTime>>,
     }
 
     impl Harness {
         fn new(items: Vec<WorkItem>) -> Self {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = foundry_sdk::test_support::MemoryDir::new();
             let ledger = dir.path().join("work-items.json");
             WorkItemStore { version: 1, items }.save(&ledger).expect("seed ledger");
             let (event_tx, events) = broadcast::channel(256);
@@ -526,8 +548,6 @@ mod tests {
             };
             let dispatched: Arc<Mutex<Vec<Event>>> = Arc::new(Mutex::new(Vec::new()));
             let recorder = Arc::clone(&dispatched);
-            let clock = Arc::new(Mutex::new(at(30)));
-            let clock_state = Arc::clone(&clock);
             let scheduler = PacingScheduler::new(
                 ctx,
                 ledger,
@@ -535,13 +555,12 @@ mod tests {
                 Arc::new(Notify::new()),
             )
             .with_dispatch(Arc::new(move |event| recorder.lock().expect("lock").push(event)))
-            .with_clock(Arc::new(move || *clock_state.lock().expect("lock")));
+            .with_clock(Arc::new(|| at(30)));
             Self {
                 dir,
                 scheduler,
                 dispatched,
                 events,
-                clock,
             }
         }
 
@@ -591,19 +610,67 @@ mod tests {
             }
             out
         }
+    }
 
-        fn set_clock(&self, now: UtcDateTime) {
-            *self.clock.lock().expect("lock") = now;
+    /// The scheduling rules alone: an in-memory ledger, limits and pauses fed
+    /// to [`decide_tick`], and the ids it would have dispatched.
+    struct Rules {
+        store: WorkItemStore,
+        limits: Limits,
+        now: UtcDateTime,
+        dispatched: Vec<String>,
+        saved: bool,
+    }
+
+    impl Rules {
+        fn new(items: Vec<WorkItem>) -> Self {
+            Self {
+                store: WorkItemStore { version: 1, items },
+                limits: Limits::default(),
+                now: at(30),
+                dispatched: Vec::new(),
+                saved: false,
+            }
+        }
+
+        fn tick(&mut self) -> TickOutcome {
+            let (outcome, save) = decide_tick(
+                &mut self.store,
+                &self.limits,
+                &PauseState::default(),
+                self.now,
+                &str::to_string,
+            );
+            self.saved = save;
+            self.dispatched.extend(outcome.started.iter().map(|(_, started)| {
+                started.payload[ADMITTED_WORK_ITEM_KEY].as_str().expect("id").to_string()
+            }));
+            outcome
+        }
+
+        fn item(&self, id: &str) -> WorkItem {
+            self.store.find(id).cloned().unwrap_or_else(|| panic!("{id} in the ledger"))
+        }
+
+        fn settle(&mut self, id: &str, state: WorkItemState) {
+            let item = self.store.find_mut(id).expect("item");
+            item.state = state;
+            item.execution_completed = true;
+            item.settled_at = Some(at(40));
+        }
+
+        fn dispatched_ids(&self) -> Vec<String> {
+            self.dispatched.clone()
         }
     }
 
     // --- the first review statement: repository, host, idle -----------------
 
-    #[tokio::test]
-    async fn two_tasks_on_one_project_run_one_after_the_other() {
-        let h = Harness::new(vec![task("wi_first", "alpha", 1), task("wi_second", "alpha", 2)]);
+    #[test]
+    fn two_tasks_on_one_project_run_one_after_the_other() {
+        let mut h = Rules::new(vec![task("wi_first", "alpha", 1), task("wi_second", "alpha", 2)]);
 
-        let outcome = h.scheduler.tick().await;
+        let outcome = h.tick();
         assert_eq!(outcome.started.len(), 1);
         assert_eq!(h.dispatched_ids(), vec!["wi_first"]);
         assert_eq!(h.item("wi_first").state, WorkItemState::Running);
@@ -612,31 +679,32 @@ mod tests {
         assert_eq!(h.item("wi_second").state, WorkItemState::Queued);
         assert_eq!(h.item("wi_second").reason, "repository busy: wi_first");
 
-        h.scheduler.tick().await;
+        h.tick();
         assert_eq!(h.dispatched_ids(), vec!["wi_first"], "still busy: nothing else starts");
+        assert!(!h.saved, "nothing changed, so there is nothing to save");
 
         h.settle("wi_first", WorkItemState::Landed);
-        h.scheduler.tick().await;
+        h.tick();
         assert_eq!(h.dispatched_ids(), vec!["wi_first", "wi_second"]);
         assert_eq!(h.item("wi_second").state, WorkItemState::Running);
     }
 
-    #[tokio::test]
-    async fn two_tasks_on_different_projects_run_at_once_and_a_third_waits_for_the_host() {
-        let h = Harness::new(vec![
+    #[test]
+    fn two_tasks_on_different_projects_run_at_once_and_a_third_waits_for_the_host() {
+        let mut h = Rules::new(vec![
             task("wi_a", "alpha", 1),
             task("wi_b", "beta", 2),
             task("wi_c", "gamma", 3),
         ]);
 
-        h.scheduler.tick().await;
+        h.tick();
 
         assert_eq!(h.dispatched_ids(), vec!["wi_a", "wi_b"]);
         assert_eq!(h.item("wi_c").state, WorkItemState::Queued);
         assert_eq!(h.item("wi_c").reason, "host at capacity 2/2");
 
         h.settle("wi_a", WorkItemState::Landed);
-        h.scheduler.tick().await;
+        h.tick();
         assert_eq!(h.dispatched_ids(), vec!["wi_a", "wi_b", "wi_c"]);
     }
 
@@ -676,18 +744,18 @@ mod tests {
 
     // --- the second review statement: --after and --not-before --------------
 
-    #[tokio::test]
-    async fn a_dependent_waits_on_its_dependency_and_starts_once_it_lands() {
+    #[test]
+    fn a_dependent_waits_on_its_dependency_and_starts_once_it_lands() {
         let mut dependent = task("wi_b", "beta", 2);
         dependent.depends_on = vec!["wi_a".to_string()];
-        let h = Harness::new(vec![task("wi_a", "alpha", 1), dependent]);
+        let mut h = Rules::new(vec![task("wi_a", "alpha", 1), dependent]);
 
-        h.scheduler.tick().await;
+        h.tick();
         assert_eq!(h.dispatched_ids(), vec!["wi_a"]);
         assert_eq!(h.item("wi_b").reason, "waits on wi_a");
 
         h.settle("wi_a", WorkItemState::Landed);
-        h.scheduler.tick().await;
+        h.tick();
         assert_eq!(h.dispatched_ids(), vec!["wi_a", "wi_b"]);
     }
 
@@ -762,13 +830,13 @@ mod tests {
         assert_eq!(h.dispatched_ids(), vec!["wi_a"]);
     }
 
-    #[tokio::test]
-    async fn not_before_holds_the_item_until_the_time_and_the_tick_reports_when_to_wake() {
+    #[test]
+    fn not_before_holds_the_item_until_the_time_and_the_tick_reports_when_to_wake() {
         let mut item = task("wi_late", "alpha", 1);
         item.not_before = Some(at(45));
-        let h = Harness::new(vec![item]);
+        let mut h = Rules::new(vec![item]);
 
-        let outcome = h.scheduler.tick().await;
+        let outcome = h.tick();
         assert!(
             outcome.started.is_empty(),
             "expected `outcome.started` to be empty: {:?}",
@@ -777,8 +845,8 @@ mod tests {
         assert_eq!(outcome.next_not_before, Some(at(45)));
         assert_eq!(h.item("wi_late").reason, "not before 2026-10-10T12:00:45+00:00");
 
-        h.set_clock(at(45));
-        let outcome = h.scheduler.tick().await;
+        h.now = at(45);
+        let outcome = h.tick();
         assert_eq!(outcome.started.len(), 1);
         assert_eq!(outcome.next_not_before, None);
         assert_eq!(h.dispatched_ids(), vec!["wi_late"]);
@@ -876,8 +944,8 @@ mod tests {
 
     // --- the fifth review statement: every task-shaped kind, one scheduler ----
 
-    #[tokio::test]
-    async fn a_campaign_cycle_a_majors_task_and_a_resume_child_pass_through_the_same_scheduler() {
+    #[test]
+    fn a_campaign_cycle_a_majors_task_and_a_resume_child_pass_through_the_same_scheduler() {
         let mut cycle =
             queued("wi_cycle", "alpha", WorkItemKind::CampaignCycle, WorkLane::Campaign, 1);
         cycle.source = Some(WorkSource::campaign("tidy", 1));
@@ -885,11 +953,10 @@ mod tests {
             queued("wi_major", "beta", WorkItemKind::MajorUpgrade, WorkLane::Maintenance, 2);
         let mut child = task("wi_child", "gamma", 3);
         child.resumes = Some("wi_parent".to_string());
-        let h = Harness::new(vec![cycle, major, child]);
-        std::fs::write(Harness::pacing_paths(h.dir.path()).limits, r#"{"max_running": 3}"#)
-            .expect("limits");
+        let mut h = Rules::new(vec![cycle, major, child]);
+        h.limits.max_running = 3;
 
-        h.scheduler.tick().await;
+        h.tick();
 
         assert_eq!(
             h.dispatched_ids(),
@@ -901,14 +968,14 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_running_maintenance_item_blocks_an_interactive_task_on_the_same_repository() {
-        let h = Harness::new(vec![
+    #[test]
+    fn a_running_maintenance_item_blocks_an_interactive_task_on_the_same_repository() {
+        let mut h = Rules::new(vec![
             running("wi_nightly", "alpha", WorkItemKind::Maintenance),
             task("wi_task", "alpha", 1),
         ]);
 
-        h.scheduler.tick().await;
+        h.tick();
 
         assert!(
             h.dispatched_ids().is_empty(),
@@ -927,7 +994,7 @@ mod tests {
         ]);
         h.scheduler.tick().await;
         assert_eq!(h.dispatched_ids().len(), 2);
-        std::fs::write(
+        foundry_sdk::files::write(
             Harness::pacing_paths(h.dir.path()).limits,
             serde_json::to_string(&Limits { max_running: 3 }).expect("json"),
         )
@@ -938,13 +1005,13 @@ mod tests {
 
     // --- faults --------------------------------------------------------------
 
-    #[tokio::test]
-    async fn a_queued_item_with_no_root_settles_failed_and_names_why() {
+    #[test]
+    fn a_queued_item_with_no_root_settles_failed_and_names_why() {
         let mut orphan = task("wi_orphan", "alpha", 1);
         orphan.pending_root = None;
-        let h = Harness::new(vec![orphan]);
+        let mut h = Rules::new(vec![orphan]);
 
-        let outcome = h.scheduler.tick().await;
+        let outcome = h.tick();
 
         assert!(
             outcome.started.is_empty(),
@@ -964,7 +1031,8 @@ mod tests {
     async fn an_unwritable_ledger_dispatches_nothing() {
         let h = Harness::new(vec![task("wi_a", "alpha", 1)]);
         // A directory where the temp file would go makes the save fail.
-        std::fs::create_dir(h.ledger_path().with_extension("json.tmp")).expect("block the save");
+        foundry_sdk::files::create_dir(h.ledger_path().with_extension("json.tmp"))
+            .expect("block the save");
 
         let outcome = h.scheduler.tick().await;
 
@@ -981,24 +1049,6 @@ mod tests {
         assert_eq!(h.item("wi_a").state, WorkItemState::Queued, "the ledger is as it was");
     }
 
-    #[tokio::test]
-    async fn the_wake_handle_ticks_the_loop_without_an_event() {
-        let h = Harness::new(vec![]);
-        let ledger = h.ledger_path();
-        let dispatched = Arc::clone(&h.dispatched);
-        let wake = Arc::clone(&h.scheduler.wake);
-        tokio::spawn(h.scheduler.run());
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        {
-            let _guard = ledger_write_gate().lock().expect("gate");
-            let mut store = WorkItemStore::load(&ledger).expect("load");
-            store.upsert(task("wi_quiet", "alpha", 1));
-            store.save(&ledger).expect("save");
-        }
-        wake.notify_one();
-        assert!(wait_until(|| dispatched.lock().expect("lock").len() == 1).await);
-    }
-
     #[test]
     fn only_ledger_and_pacing_events_wake_the_scheduler() {
         assert!(wakes_scheduler(&EventType::WorkItemSubmitted));
@@ -1009,31 +1059,66 @@ mod tests {
         assert!(!wakes_scheduler(&EventType::ExecutionRequested));
     }
 
-    /// Poll until `done` holds or five seconds pass.
-    async fn wait_until(done: impl Fn() -> bool) -> bool {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while tokio::time::Instant::now() < deadline {
-            if done() {
-                return true;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        done()
+    #[test]
+    fn the_loop_waits_for_the_earliest_start_and_never_past_the_idle_interval() {
+        assert_eq!(next_wait(None, at(30)), IDLE_TICK);
+        assert_eq!(next_wait(Some(at(34)), at(30)), Duration::from_secs(4));
+        assert_eq!(next_wait(Some(at(59)), at(30)), IDLE_TICK);
+        assert_eq!(next_wait(Some(at(10)), at(30)), IDLE_TICK, "already past");
     }
 
-    #[tokio::test]
-    async fn the_loop_starts_an_item_admitted_after_it_began_waiting() {
-        let h = Harness::new(vec![]);
+    /// The paused-clock time [`wait_for_wake`] took to return.
+    async fn waited(events: &mut broadcast::Receiver<Event>, wake: &Notify) -> Duration {
+        let began = tokio::time::Instant::now();
+        wait_for_wake(Duration::from_secs(9), events, wake).await;
+        began.elapsed()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_wait_ends_on_the_wake_handle_a_ledger_event_or_the_interval() {
+        let (event_tx, mut events) = broadcast::channel(16);
+        let wake = Notify::new();
+        assert_eq!(waited(&mut events, &wake).await, Duration::from_secs(9), "the interval");
+
+        wake.notify_one();
+        assert_eq!(waited(&mut events, &wake).await, Duration::ZERO, "the wake handle");
+
+        let submitted = lifecycle_event(EventType::WorkItemSubmitted, &task("wi_a", "alpha", 1));
+        event_tx.send(submitted).expect("broadcast");
+        assert_eq!(waited(&mut events, &wake).await, Duration::ZERO, "a ledger event");
+
+        event_tx.send(root("alpha", &serde_json::json!({}))).expect("broadcast");
+        assert_eq!(
+            waited(&mut events, &wake).await,
+            Duration::from_secs(9),
+            "an unrelated event does not end it"
+        );
+
+        drop(event_tx);
+        assert_eq!(
+            waited(&mut events, &wake).await,
+            Duration::from_secs(9),
+            "a closed broadcast falls back to the interval"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_loop_starts_an_item_admitted_after_it_began() {
+        let h = Harness::new(vec![task("wi_first", "alpha", 1)]);
         let ledger = h.ledger_path();
-        let dispatched = Arc::clone(&h.dispatched);
         let event_tx = h.scheduler.ctx.event_tx.clone();
-        tokio::spawn(h.scheduler.run());
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(dispatched.lock().expect("lock").is_empty());
+        let (dispatch, mut dispatched) = tokio::sync::mpsc::unbounded_channel();
+        let scheduler = h.scheduler.with_dispatch(Arc::new(move |event: Event| {
+            // The receiver outlives the loop's last dispatch in this test.
+            dispatch.send(event.payload[ADMITTED_WORK_ITEM_KEY].clone()).expect("receiver");
+        }));
+        let began = tokio::time::Instant::now();
+        tokio::spawn(scheduler.run());
+        assert_eq!(dispatched.recv().await, Some(serde_json::json!("wi_first")));
 
         // An admission: the ledger gains a queued item and the submitted event
         // reaches the broadcast, exactly as the admission block does it.
-        let item = task("wi_new", "alpha", 1);
+        let item = task("wi_new", "beta", 2);
         {
             let _guard = ledger_write_gate().lock().expect("gate");
             let mut store = WorkItemStore::load(&ledger).expect("load");
@@ -1043,15 +1128,7 @@ mod tests {
         event_tx
             .send(lifecycle_event(EventType::WorkItemSubmitted, &item))
             .expect("broadcast");
-        assert!(wait_until(|| !dispatched.lock().expect("lock").is_empty()).await);
-        assert_eq!(
-            dispatched
-                .lock()
-                .expect("lock")
-                .iter()
-                .map(|e| e.payload[ADMITTED_WORK_ITEM_KEY].clone())
-                .collect::<Vec<_>>(),
-            vec![serde_json::json!("wi_new")]
-        );
+        assert_eq!(dispatched.recv().await, Some(serde_json::json!("wi_new")));
+        assert!(began.elapsed() < IDLE_TICK, "the event woke the loop, not the interval");
     }
 }

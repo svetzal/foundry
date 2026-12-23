@@ -233,6 +233,7 @@ fn render_benign(out: &mut String, payload: &MaintenanceTriageCompletedPayload) 
 #[cfg(test)]
 mod tests {
     use foundry_sdk::event::EventType;
+    use foundry_sdk::files::FileProbe as _;
     use foundry_sdk::triage::{Decision, FailureClass, FailureVerdict, InfraIncident};
 
     use super::*;
@@ -321,25 +322,25 @@ mod tests {
 
     #[tokio::test]
     async fn dry_run_skips_file_write() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let block = WriteTriageDigest::new(dir.path());
         let payload = sample_payload(5);
         let result = block.execute(&trigger_with(&payload, Throttle::DryRun)).await.unwrap();
         assert!(result.success);
-        assert!(!today_path(dir.path()).exists(), "dry-run must not write the file");
+        assert!(!today_path(dir.path()).present(), "dry-run must not write the file");
     }
 
     #[tokio::test]
     async fn full_throttle_writes_dated_file() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let block = WriteTriageDigest::new(dir.path());
         let payload = sample_payload(5);
         let result = block.execute(&trigger_with(&payload, Throttle::Full)).await.unwrap();
         assert!(result.success);
         let expected = today_path(dir.path());
-        assert!(expected.exists(), "file should have been written");
+        assert!(expected.present(), "file should have been written");
 
-        let contents = std::fs::read_to_string(&expected).unwrap();
+        let contents = foundry_sdk::files::read_to_string(&expected).unwrap();
         assert!(contents.starts_with("# Maintenance Triage — "));
         assert!(contents.contains("Auto-fixable"));
 
@@ -360,7 +361,7 @@ mod tests {
 
     #[tokio::test]
     async fn skipped_payload_returns_success_with_no_file() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let block = WriteTriageDigest::new(dir.path());
         let payload = MaintenanceTriageCompletedPayload {
             success: true,
@@ -369,15 +370,15 @@ mod tests {
         };
         let result = block.execute(&trigger_with(&payload, Throttle::Full)).await.unwrap();
         assert!(result.success);
-        assert!(!today_path(dir.path()).exists());
+        assert!(!today_path(dir.path()).present());
         assert!(result.events.is_empty(), "skipped case emits no new event");
     }
 
     #[tokio::test]
     async fn unwritable_dir_emits_failure_event() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let blocker = dir.path().join("blocker");
-        std::fs::write(&blocker, b"i am a file").unwrap();
+        foundry_sdk::files::write(&blocker, b"i am a file").unwrap();
         let unwritable = blocker.join("nested");
         let block = WriteTriageDigest::new(&unwritable);
         let payload = sample_payload(5);

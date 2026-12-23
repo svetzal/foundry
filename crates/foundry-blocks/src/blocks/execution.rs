@@ -278,7 +278,7 @@ fn with_scratch_dir(
     let mut payload = ctx.payload.clone();
     match crate::scratch::ensure_in(
         &mut payload,
-        &foundry_sdk::paths::evidence_dir(),
+        &crate::run_home::evidence_dir(),
         ctx.trace_id.as_deref(),
     ) {
         Ok(directory) => Ok((payload, directory)),
@@ -945,9 +945,9 @@ mod tests {
     #[tokio::test]
     async fn standalone_initiative_executor_enforces_its_selected_worktree() {
         use crate::{blocks::test_helpers, gateway::fakes::FakeAgentGateway};
-        let directory = tempfile::tempdir().unwrap();
+        let directory = foundry_sdk::test_support::MemoryDir::new();
         let store = directory.path().join("store.json");
-        std::fs::write(&store,serde_json::json!({"initiatives":[{"name":"i","outcome":"work","projects":["p"],"done_evidence":[],"status":"active"}]}).to_string()).unwrap();
+        foundry_sdk::files::write(&store,serde_json::json!({"initiatives":[{"name":"i","outcome":"work","projects":["p"],"done_evidence":[],"status":"active"}]}).to_string()).unwrap();
         let agent = FakeAgentGateway::success_with("done");
         let shell = test_helpers::passing_shell();
         let entry = test_helpers::project_entry("p", "/repo/isolated-task");
@@ -988,7 +988,7 @@ mod tests {
     async fn terminal_or_unreadable_initiatives_settle_without_invoking_a_provider() {
         use crate::{blocks::test_helpers, gateway::fakes::FakeAgentGateway};
         use foundry_sdk::event::EventType;
-        let directory = tempfile::tempdir().unwrap();
+        let directory = foundry_sdk::test_support::MemoryDir::new();
         let store_path = directory.path().join("campaigns.json");
         for state in [
             "completed",
@@ -998,9 +998,9 @@ mod tests {
             "active",
         ] {
             if state == "invalid-json" {
-                std::fs::write(&store_path, "{").unwrap();
+                foundry_sdk::files::write(&store_path, "{").unwrap();
             } else {
-                std::fs::write(&store_path, serde_json::json!({"initiatives": if state == "missing" { serde_json::json!([]) } else { serde_json::json!([{"name":"i", "outcome":"done", "projects":["p"], "done_evidence":[], "status":state}]) }}).to_string()).unwrap();
+                foundry_sdk::files::write(&store_path, serde_json::json!({"initiatives": if state == "missing" { serde_json::json!([]) } else { serde_json::json!([{"name":"i", "outcome":"done", "projects":["p"], "done_evidence":[], "status":state}]) }}).to_string()).unwrap();
             }
             let agent = FakeAgentGateway::success_with("must not run");
             let shell = test_helpers::passing_shell();
@@ -1449,7 +1449,7 @@ mod tests {
             exit_code: 0,
             success: true,
         });
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let entry = crate::blocks::test_helpers::project_entry(
             "ops-visualizer",
             dir.path().to_str().unwrap(),
@@ -1479,7 +1479,7 @@ mod tests {
             exit_code: 0,
             success: true,
         });
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let entry = crate::blocks::test_helpers::project_entry("p", dir.path().to_str().unwrap());
         let ok = crate::gateway::AgentOutcome::Success {
             stdout: "done".to_string(),
@@ -1693,7 +1693,8 @@ mod tests {
         fn allowlisting_agent()
         -> std::sync::Arc<crate::blocks::test_helpers::ActingAgent<fn(&std::path::Path)>> {
             fn act(dir: &std::path::Path) {
-                std::fs::write(dir.join(".supply-chain-allow.json"), SUPPRESSION).unwrap();
+                foundry_sdk::files::write(dir.join(".supply-chain-allow.json"), SUPPRESSION)
+                    .unwrap();
             }
             std::sync::Arc::new(crate::blocks::test_helpers::ActingAgent {
                 act: act as fn(&std::path::Path),

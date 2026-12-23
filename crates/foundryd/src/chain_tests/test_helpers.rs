@@ -81,11 +81,11 @@ pub fn sequenced_agent(responses: Vec<&str>) -> Arc<dyn AgentGateway> {
 /// Create a temporary project directory with standard files for chain tests.
 ///
 /// Creates `CHARTER.md` (100 × "a") and `.hone-gates.json` with a single `fmt` gate.
-/// Caller must hold the returned `TempDir` for the test duration.
-pub fn test_project_dir() -> tempfile::TempDir {
-    let dir = tempfile::TempDir::new().unwrap();
-    std::fs::write(dir.path().join("CHARTER.md"), "a".repeat(100)).unwrap();
-    std::fs::write(
+/// Caller must hold the returned `foundry_sdk::test_support::MemoryDir` for the test duration.
+pub fn test_project_dir() -> foundry_sdk::test_support::MemoryDir {
+    let dir = foundry_sdk::test_support::MemoryDir::new();
+    foundry_sdk::files::write(dir.path().join("CHARTER.md"), "a".repeat(100)).unwrap();
+    foundry_sdk::files::write(
         dir.path().join(".hone-gates.json"),
         r#"{"gates":[{"name":"fmt","command":"cargo fmt --check","required":true}]}"#,
     )
@@ -94,9 +94,9 @@ pub fn test_project_dir() -> tempfile::TempDir {
 }
 
 /// Create a temporary project directory without a CHARTER.md (charter check will fail).
-pub fn test_project_dir_no_charter() -> tempfile::TempDir {
-    let dir = tempfile::TempDir::new().unwrap();
-    std::fs::write(
+pub fn test_project_dir_no_charter() -> foundry_sdk::test_support::MemoryDir {
+    let dir = foundry_sdk::test_support::MemoryDir::new();
+    foundry_sdk::files::write(
         dir.path().join(".hone-gates.json"),
         r#"{"gates":[{"name":"fmt","command":"cargo fmt --check","required":true}]}"#,
     )

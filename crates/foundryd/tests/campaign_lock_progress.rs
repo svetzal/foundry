@@ -119,7 +119,7 @@ fn campaign_controls_wait_without_stalling_formation_or_reads() {
 }
 
 fn formation_service(
-    dir: &tempfile::TempDir,
+    dir: &foundry_sdk::test_support::MemoryDir,
     path: &std::path::Path,
     agent: Arc<ControlledAgent>,
 ) -> (Arc<FoundryService>, broadcast::Receiver<foundry_sdk::event::Event>) {
@@ -163,7 +163,7 @@ fn formation_service(
 }
 
 async fn prove_progress() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
     let path = dir.path().join("campaigns.json");
     let mut store = CampaignStore::default();
     store.add(active_campaign("forming")).unwrap();

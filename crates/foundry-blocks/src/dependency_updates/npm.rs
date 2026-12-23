@@ -1,6 +1,7 @@
 //! npm: direct dependencies from `package.json`, locked versions from
 //! `package-lock.json` or Bun's text `bun.lock`, releases from the npm registry.
 
+use foundry_sdk::files::FileProbe as _;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -16,16 +17,18 @@ pub(super) fn scopes(root: &Path, rel: &str) -> Vec<Scope> {
         Ok(t) => t,
         Err(reason) => return vec![unclassified(Ecosystem::Npm, rel, reason)],
     };
-    let locked = if root.join("package-lock.json").is_file() {
+    let locked = if root.join("package-lock.json").is_present_file() {
         read_text(&root.join("package-lock.json")).and_then(|t| parse_package_lock(&t))
-    } else if root.join("bun.lock").is_file() {
+    } else if root.join("bun.lock").is_present_file() {
         read_text(&root.join("bun.lock")).and_then(|t| parse_bun_lock(&t))
-    } else if root.join("bun.lockb").is_file() {
+    } else if root.join("bun.lockb").is_present_file() {
         Err(
             "bun.lockb is binary; switch to the text lockfile (bun install --save-text-lockfile)"
                 .to_string(),
         )
-    } else if root.join("yarn.lock").is_file() || root.join("pnpm-lock.yaml").is_file() {
+    } else if root.join("yarn.lock").is_present_file()
+        || root.join("pnpm-lock.yaml").is_present_file()
+    {
         Err("yarn and pnpm lockfiles are not supported".to_string())
     } else {
         Err("no lockfile (package-lock.json or bun.lock)".to_string())

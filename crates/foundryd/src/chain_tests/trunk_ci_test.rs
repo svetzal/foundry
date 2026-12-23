@@ -30,7 +30,7 @@ const CAMPAIGN: &str = "tidy";
 
 /// One landing's ledger, engine, watcher and GitHub double.
 struct Fixture {
-    dir: tempfile::TempDir,
+    dir: foundry_sdk::test_support::MemoryDir,
     store_path: PathBuf,
     campaigns_path: PathBuf,
     registry: Arc<RwLock<Registry>>,
@@ -43,7 +43,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let store_path = dir.path().join("work-items.json");
         let campaigns_path = dir.path().join("campaigns.json");
         let registry = test_helpers::registry_with_project(PROJECT, dir.path().to_str().unwrap());

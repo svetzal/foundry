@@ -7,6 +7,7 @@
 //! author sees what formation will see before any cycle runs. A second copy of
 //! this loop would let the probe and formation disagree about the same gate.
 
+use foundry_sdk::files::FileProbe as _;
 use std::path::Path;
 
 use foundry_sdk::campaign::DoneEvidence;
@@ -95,7 +96,7 @@ fn artifact_error(repo: &Path, artifacts: &[String]) -> Option<String> {
         if !safe {
             return Some(format!("campaign gate artifact must be repository-relative: {artifact}"));
         }
-        if !repo.join(relative).exists() {
+        if !repo.join(relative).present() {
             return Some(format!("campaign gate artifact missing: {artifact}"));
         }
         None
@@ -113,7 +114,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_declared_artifact_fails_gate_without_running_command() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let shell = FakeShellGateway::success();
         let evidence = vec![DoneEvidence::Gate {
             command: "mix test test/required_test.exs".to_string(),
@@ -131,9 +132,9 @@ mod tests {
 
     #[tokio::test]
     async fn present_declared_artifact_allows_gate_command_to_run() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("test")).unwrap();
-        std::fs::write(dir.path().join("test/required_test.exs"), "test").unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::create_dir_all(dir.path().join("test")).unwrap();
+        foundry_sdk::files::write(dir.path().join("test/required_test.exs"), "test").unwrap();
         let shell = FakeShellGateway::success();
         let evidence = vec![DoneEvidence::Gate {
             command: "mix test test/required_test.exs".to_string(),
@@ -152,7 +153,7 @@ mod tests {
     /// nothing, and each command runs in the checkout it was given.
     #[tokio::test]
     async fn gates_are_named_by_position_and_run_in_the_checkout() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let shell = FakeShellGateway::always(CommandResult {
             stdout: "src/net.rs:3: java.net.SocketTimeoutException".to_string(),
             stderr: String::new(),

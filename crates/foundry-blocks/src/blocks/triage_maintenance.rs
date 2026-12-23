@@ -223,7 +223,7 @@ mod tests {
 
     #[tokio::test]
     async fn emits_triage_completed_with_skipped_when_no_failures() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let block = TriageMaintenance::new(dir.path(), 14);
 
         // Empty events dir → no failures.
@@ -244,13 +244,13 @@ mod tests {
     async fn emits_triage_completed_with_verdicts_when_failures_present() {
         use std::io::Write as _;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
 
         // Write a JSONL file with a preflight failure inside the run window.
         let now = foundry_sdk::time::UtcDateTime::now();
         let month = now.format("%Y-%m");
         let path = dir.path().join(format!("{month}.jsonl"));
-        let mut f = std::fs::File::create(&path).unwrap();
+        let mut f = Vec::new();
 
         let failure_event = Event::new(
             EventType::PreflightCompleted,
@@ -272,7 +272,7 @@ mod tests {
             }),
         );
         writeln!(f, "{}", serde_json::to_string(&failure_event).unwrap()).unwrap();
-        drop(f);
+        foundry_sdk::files::write(&path, f).unwrap();
 
         // Trigger with a short duration so the window includes the event.
         let block = TriageMaintenance::new(dir.path(), 14);

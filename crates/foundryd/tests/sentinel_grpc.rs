@@ -2,6 +2,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/in_process.rs"]
+mod in_process;
+
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -13,16 +16,12 @@ use foundry_sdk::throttle::Throttle;
 use foundryd::{
     proto::{
         SentinelDisableRequest, SentinelEnableRequest, SentinelListRequest, SentinelShowRequest,
-        foundry_client::FoundryClient, foundry_server::FoundryServer,
     },
     service::{FoundryService, RuntimeContext, StoreConfig},
     trace_store::TraceStore,
     workflow_tracker::WorkflowTracker,
 };
-use tempfile::{NamedTempFile, TempDir};
 use tokio::sync::{Notify, broadcast};
-use tokio_stream::wrappers::TcpListenerStream;
-use tonic::transport::Server;
 
 fn daemon_sentinels() -> SentinelStore {
     SentinelStore {
@@ -56,10 +55,14 @@ fn daemon_sentinels() -> SentinelStore {
 
 fn make_service_with_sentinels(
     sentinels_data: SentinelStore,
-) -> (FoundryService, NamedTempFile, TempDir) {
+) -> (
+    FoundryService,
+    foundry_sdk::test_support::MemoryFile,
+    foundry_sdk::test_support::MemoryDir,
+) {
     let (event_tx, _rx) = broadcast::channel(64);
     let engine = Arc::new(Engine::new().with_event_broadcaster(event_tx.clone()));
-    let tmp_traces = tempfile::tempdir().expect("tempdir for traces");
+    let tmp_traces = foundry_sdk::test_support::MemoryDir::new();
     let trace_writer =
         Arc::new(TraceWriter::new(tmp_traces.path().to_str().expect("trace dir must be UTF-8")));
     let trace_store = Arc::new(TraceStore::with_trace_writer(
@@ -71,12 +74,12 @@ fn make_service_with_sentinels(
         version: 2,
         projects: vec![],
     }));
-    let tmp_registry = NamedTempFile::new().expect("tempfile for registry");
+    let tmp_registry = foundry_sdk::test_support::MemoryFile::new();
     let registry_path = tmp_registry.path().to_path_buf();
-    let tmp_campaigns = NamedTempFile::new().expect("tempfile for campaigns");
+    let tmp_campaigns = foundry_sdk::test_support::MemoryFile::new();
     let campaigns_path = tmp_campaigns.path().to_path_buf();
     let sentinels = Arc::new(RwLock::new(sentinels_data));
-    let tmp_sentinels = NamedTempFile::new().expect("tempfile for sentinels");
+    let tmp_sentinels = foundry_sdk::test_support::MemoryFile::new();
     let sentinels_path = tmp_sentinels.path().to_path_buf();
     let scheduler_reload = Arc::new(Notify::new());
 
@@ -101,28 +104,15 @@ fn make_service_with_sentinels(
     (FoundryService::new(ctx, stores), tmp_sentinels, tmp_traces)
 }
 
-async fn start_server(service: FoundryService) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind ephemeral port");
-    let port = listener.local_addr().expect("local addr").port();
-    let incoming = TcpListenerStream::new(listener);
-
-    tokio::spawn(async move {
-        Server::builder()
-            .add_service(FoundryServer::new(service))
-            .serve_with_incoming(incoming)
-            .await
-            .expect("gRPC server error");
-    });
-    tokio::task::yield_now().await;
-
-    format!("http://127.0.0.1:{port}")
+fn start_server(service: FoundryService) -> String {
+    in_process::serve(service)
 }
 
 #[tokio::test]
 async fn list_returns_full_daemon_owned_sentinel_fields() {
     let (service, _tmp_sentinels, _tmp_traces) = make_service_with_sentinels(daemon_sentinels());
-    let addr = start_server(service).await;
-    let mut client = FoundryClient::connect(addr).await.expect("connect client");
+    let addr = start_server(service);
+    let mut client = in_process::connect(addr);
 
     let response = client
         .sentinel_list(SentinelListRequest {})
@@ -144,8 +134,8 @@ async fn list_returns_full_daemon_owned_sentinel_fields() {
 #[tokio::test]
 async fn show_returns_full_daemon_owned_sentinel_fields() {
     let (service, _tmp_sentinels, _tmp_traces) = make_service_with_sentinels(daemon_sentinels());
-    let addr = start_server(service).await;
-    let mut client = FoundryClient::connect(addr).await.expect("connect client");
+    let addr = start_server(service);
+    let mut client = in_process::connect(addr);
 
     let response = client
         .sentinel_show(SentinelShowRequest {
@@ -168,8 +158,8 @@ async fn show_returns_full_daemon_owned_sentinel_fields() {
 #[tokio::test]
 async fn enable_and_disable_round_trip_via_generated_client() {
     let (service, tmp_sentinels, _tmp_traces) = make_service_with_sentinels(daemon_sentinels());
-    let addr = start_server(service).await;
-    let mut client = FoundryClient::connect(addr).await.expect("connect client");
+    let addr = start_server(service);
+    let mut client = in_process::connect(addr);
 
     let enabled = client
         .sentinel_enable(SentinelEnableRequest {

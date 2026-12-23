@@ -187,7 +187,7 @@ pub(crate) fn render_trace(response: &TraceResponse, verbose: bool) {
 fn read_index_from_dir(dir: &Path, project_filter: Option<&str>) -> Vec<TraceIndex> {
     // Best-effort: a missing date directory just means no traces for that
     // day; callers treat an empty listing the same as "not found".
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(entries) = foundry_sdk::files::read_dir(dir) else {
         return vec![];
     };
     let mut indices_with_time = Vec::new();
@@ -199,7 +199,7 @@ fn read_index_from_dir(dir: &Path, project_filter: Option<&str>) -> Vec<TraceInd
         // Best-effort: a trace file that can't be read or parsed is skipped
         // so one corrupt/unreadable file doesn't fail the whole listing; the
         // remaining valid traces are still returned.
-        let content = match std::fs::read_to_string(&path) {
+        let content = match foundry_sdk::files::read_to_string(&path) {
             Ok(content) => content,
             Err(err) => {
                 tracing::warn!(path = %path.display(), error = %err, "failed to read trace file, skipping");
@@ -462,7 +462,7 @@ mod tests {
         use foundry_sdk::throttle::Throttle;
         use foundry_sdk::trace::BlockExecution;
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = foundry_sdk::test_support::MemoryDir::new();
 
         let event = Event::new(
             EventType::GreetingRequested,
@@ -491,12 +491,12 @@ mod tests {
             total_duration_ms: 1,
         };
 
-        std::fs::write(
+        foundry_sdk::files::write(
             dir.path().join(format!("{event_id}.json")),
             serde_json::to_string_pretty(&result).expect("serialize"),
         )
         .expect("write good trace");
-        std::fs::write(dir.path().join("evt_bad.json"), "not valid json")
+        foundry_sdk::files::write(dir.path().join("evt_bad.json"), "not valid json")
             .expect("write corrupt trace");
 
         let indices = read_index_from_dir(dir.path(), None);

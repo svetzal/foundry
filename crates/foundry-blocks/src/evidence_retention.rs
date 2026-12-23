@@ -157,7 +157,7 @@ pub(crate) fn prune_evidence(
     max_age: Duration,
     in_flight: &HashSet<String>,
 ) -> std::io::Result<PruneReport> {
-    let listing = match std::fs::read_dir(root) {
+    let listing = match foundry_sdk::files::read_dir(root) {
         Ok(listing) => listing,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(PruneReport::default());
@@ -190,7 +190,7 @@ pub(crate) fn prune_evidence(
             continue;
         }
         let bytes = crate::gate_runner::tree_bytes(&path).unwrap_or(0);
-        match std::fs::remove_dir_all(&path) {
+        match foundry_sdk::files::remove_dir_all(&path) {
             Ok(()) => {
                 report.removed += 1;
                 report.bytes += bytes;
@@ -206,8 +206,8 @@ pub(crate) fn prune_evidence(
 /// The newest modification time of `trace` and of the directories directly
 /// in it (its attempts).
 fn newest_write(trace: &Path) -> std::io::Result<SystemTime> {
-    let mut newest = std::fs::symlink_metadata(trace)?.modified()?;
-    for entry in std::fs::read_dir(trace)? {
+    let mut newest = foundry_sdk::files::symlink_metadata(trace)?.modified()?;
+    for entry in foundry_sdk::files::read_dir(trace)? {
         let entry = entry?;
         if entry.file_type()?.is_dir() {
             newest = newest.max(entry.metadata()?.modified()?);
@@ -219,6 +219,7 @@ fn newest_write(trace: &Path) -> std::io::Result<SystemTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use foundry_sdk::files::FileProbe as _;
     use foundry_sdk::time::UtcDateTime;
     use foundry_sdk::work_item::{WorkItemKind, WorkItemSpec, WorkLane};
 
@@ -311,13 +312,13 @@ mod tests {
     /// read.
     #[test]
     fn prune_deletes_expired_trace_directories_only() {
-        let root = tempfile::tempdir().unwrap();
+        let root = foundry_sdk::test_support::MemoryDir::new();
         for name in ["expired", "held", GATE_LOGS_DIR] {
             let attempt = root.path().join(name).join("attempt");
-            std::fs::create_dir_all(&attempt).unwrap();
-            std::fs::write(attempt.join("proof.json"), "{}").unwrap();
+            foundry_sdk::files::create_dir_all(&attempt).unwrap();
+            foundry_sdk::files::write(attempt.join("proof.json"), "{}").unwrap();
         }
-        std::fs::write(root.path().join("stray-file"), "x").unwrap();
+        foundry_sdk::files::write(root.path().join("stray-file"), "x").unwrap();
         let written = newest_write(&root.path().join("expired")).unwrap();
         let later = written + DAY * 31;
 
@@ -331,20 +332,20 @@ mod tests {
                 bytes: 2
             }
         );
-        assert!(!root.path().join("expired").exists());
-        assert!(root.path().join("held").exists());
-        assert!(root.path().join(GATE_LOGS_DIR).exists());
-        assert!(root.path().join("stray-file").exists());
+        assert!(!root.path().join("expired").present());
+        assert!(root.path().join("held").present());
+        assert!(root.path().join(GATE_LOGS_DIR).present());
+        assert!(root.path().join("stray-file").present());
 
         // Within the retention nothing goes.
         let report = prune_evidence(root.path(), written, DAY * 30, &HashSet::new()).unwrap();
         assert_eq!(report, PruneReport::default());
-        assert!(root.path().join("held").exists());
+        assert!(root.path().join("held").present());
     }
 
     #[test]
     fn a_missing_evidence_root_is_an_empty_store() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let report =
             prune_evidence(&dir.path().join("absent"), now(), DAY, &HashSet::new()).unwrap();
         assert_eq!(report, PruneReport::default());
@@ -352,25 +353,25 @@ mod tests {
 
     #[test]
     fn an_unreadable_ledger_deletes_nothing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let root = dir.path().join("evidence");
-        std::fs::create_dir_all(root.join("expired")).unwrap();
+        foundry_sdk::files::create_dir_all(root.join("expired")).unwrap();
         let ledger = dir.path().join("work-items.json");
-        std::fs::write(&ledger, "not json").unwrap();
+        foundry_sdk::files::write(&ledger, "not json").unwrap();
         let later = newest_write(&root.join("expired")).unwrap() + DAY * 365;
 
         let error = prune_evidence_store(&root, &ledger, DAY, later).unwrap_err();
 
         assert!(error.to_string().contains("ledger unreadable"), "{error}");
-        assert!(root.join("expired").exists());
+        assert!(root.join("expired").present());
     }
 
     #[test]
     fn the_ledger_protects_a_trace_with_work_in_flight() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let root = dir.path().join("evidence");
         for name in ["t-queued", "t-old"] {
-            std::fs::create_dir_all(root.join(name).join("attempt")).unwrap();
+            foundry_sdk::files::create_dir_all(root.join(name).join("attempt")).unwrap();
         }
         let ledger = dir.path().join("work-items.json");
         WorkItemStore {
@@ -384,7 +385,7 @@ mod tests {
         let report = prune_evidence_store(&root, &ledger, DAY, later).unwrap();
 
         assert_eq!(report.removed, 1);
-        assert!(root.join("t-queued").exists());
-        assert!(!root.join("t-old").exists());
+        assert!(root.join("t-queued").present());
+        assert!(!root.join("t-old").present());
     }
 }

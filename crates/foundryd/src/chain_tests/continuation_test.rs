@@ -22,8 +22,11 @@ impl AgentGateway for FollowUpAgent {
         *calls += 1;
         let reply = if *calls == 1 {
             if self.deliver {
-                std::fs::write(request.working_dir.join("follow-up.txt"), "review findings fixed")
-                    .unwrap();
+                foundry_sdk::files::write(
+                    request.working_dir.join("follow-up.txt"),
+                    "review findings fixed",
+                )
+                .unwrap();
             }
             "Implemented".to_string()
         } else {

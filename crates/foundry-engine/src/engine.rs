@@ -921,7 +921,7 @@ mod tests {
 
     #[tokio::test]
     async fn engine_with_event_writer_persists_all_events() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = foundry_sdk::test_support::MemoryDir::new();
         let writer = Arc::new(EventWriter::new(tmp.path()));
 
         let mut engine = Engine::new().with_event_writer(Arc::clone(&writer));
@@ -950,11 +950,13 @@ mod tests {
 
         // Verify domain events and non-routable block audit observations were
         // all persisted.
-        let entries: Vec<_> =
-            std::fs::read_dir(tmp.path()).unwrap().filter_map(Result::ok).collect();
+        let entries: Vec<_> = foundry_sdk::files::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
         assert_eq!(entries.len(), 1, "exactly one JSONL file should exist");
 
-        let contents = std::fs::read_to_string(entries[0].path()).unwrap();
+        let contents = foundry_sdk::files::read_to_string(entries[0].path()).unwrap();
         let lines: Vec<&str> = contents.lines().collect();
         assert_eq!(lines.len(), 7, "JSONL file should contain 7 events");
 
@@ -1013,7 +1015,7 @@ mod tests {
     #[tokio::test]
     async fn engine_with_event_writer_persists_root_event_even_with_no_matching_blocks() {
         // Root event must be written even when no blocks fire.
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = foundry_sdk::test_support::MemoryDir::new();
         let writer = Arc::new(EventWriter::new(tmp.path()));
 
         let engine = Engine::new().with_event_writer(Arc::clone(&writer));
@@ -1028,10 +1030,12 @@ mod tests {
 
         // No blocks registered — root event still written to JSONL
         assert_eq!(result.block_executions.len(), 0);
-        let entries: Vec<_> =
-            std::fs::read_dir(tmp.path()).unwrap().filter_map(Result::ok).collect();
+        let entries: Vec<_> = foundry_sdk::files::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
         assert_eq!(entries.len(), 1, "expected one JSONL file");
-        let contents = std::fs::read_to_string(entries[0].path()).unwrap();
+        let contents = foundry_sdk::files::read_to_string(entries[0].path()).unwrap();
         assert_eq!(contents.lines().count(), 1, "expected one event line");
     }
 
@@ -1715,9 +1719,9 @@ mod tests {
 
     #[tokio::test]
     async fn required_root_rejects_before_routing_while_ordinary_scatter_remains_best_effort() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let destination = dir.path().join("events");
-        std::fs::write(&destination, "earlier bytes").unwrap();
+        foundry_sdk::files::write(&destination, "earlier bytes").unwrap();
         let (tx, mut rx) = broadcast::channel(64);
         let mut engine = Engine::new()
             .with_event_writer(Arc::new(EventWriter::new(&destination)))
@@ -1753,12 +1757,12 @@ mod tests {
         }
         assert!(observed.iter().any(|event| event.event_type.as_str() == "block_started"));
         assert!(observed.iter().any(|event| event.event_type.as_str() == "block_completed"));
-        assert_eq!(std::fs::read_to_string(destination).unwrap(), "earlier bytes");
+        assert_eq!(foundry_sdk::files::read_to_string(destination).unwrap(), "earlier bytes");
     }
 
     #[tokio::test]
     async fn required_notification_is_durable_but_never_routes_work() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let destination = dir.path().join("events");
         let (tx, mut rx) = broadcast::channel(16);
         let mut engine = Engine::new()
@@ -1784,11 +1788,11 @@ mod tests {
         assert!(rx.try_recv().is_err(), "publication cannot route work or progress");
         let file = destination.join(format!("{}.jsonl", notification.occurred_at.format("%Y-%m")));
         let logged: Event =
-            serde_json::from_str(std::fs::read_to_string(file).unwrap().trim()).unwrap();
+            serde_json::from_str(foundry_sdk::files::read_to_string(file).unwrap().trim()).unwrap();
         assert_eq!(logged, notification);
 
         let blocked = dir.path().join("blocked");
-        std::fs::write(&blocked, "not a directory").unwrap();
+        foundry_sdk::files::write(&blocked, "not a directory").unwrap();
         let (tx, mut rx) = broadcast::channel(16);
         let refused = Engine::new()
             .with_event_writer(Arc::new(EventWriter::new(&blocked)))

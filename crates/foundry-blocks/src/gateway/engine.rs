@@ -89,17 +89,17 @@ pub(crate) struct RunFiles {
 impl RunFiles {
     pub(crate) fn create(directory: PathBuf) -> Result<Self> {
         if let Some(parent) = directory.parent() {
-            std::fs::create_dir_all(parent)?;
+            foundry_sdk::files::create_dir_all(parent)?;
         }
         // Never reuse a previous invocation's directory or follow its symlink.
-        std::fs::create_dir(&directory)?;
+        foundry_sdk::files::create_private_dir(&directory)?;
         Ok(Self { directory })
     }
 }
 
 impl Drop for RunFiles {
     fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_dir_all(&self.directory) {
+        if let Err(error) = foundry_sdk::files::remove_dir_all(&self.directory) {
             // Best-effort: private scratch cleanup cannot change a completed
             // session's verdict, but leftover files must remain visible.
             tracing::warn!(%error, path = %self.directory.display(), "agent scratch cleanup failed");

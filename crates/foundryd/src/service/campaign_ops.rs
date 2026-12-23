@@ -1,3 +1,4 @@
+use foundry_sdk::files::FileProbe as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
@@ -199,7 +200,7 @@ fn validate_context_paths(
     campaign: &foundry_sdk::campaign::Campaign,
     repo_path: &Path,
 ) -> Result<(), Status> {
-    let repo = repo_path.canonicalize().map_err(|e| {
+    let repo = repo_path.resolved().map_err(|e| {
         tracing::error!(
             error = %e,
             campaign = %campaign.name,
@@ -240,14 +241,14 @@ fn validate_context_path(
     }
 
     let candidate = repo.join(relative);
-    if !candidate.exists() {
+    if !candidate.present() {
         return Err(Status::failed_precondition(format!(
             "campaign '{}' context path missing: {context_path}",
             campaign.name
         )));
     }
 
-    let canonical = candidate.canonicalize().map_err(|e| {
+    let canonical = candidate.resolved().map_err(|e| {
         tracing::error!(
             error = %e,
             campaign = %campaign.name,
@@ -265,7 +266,7 @@ fn validate_context_path(
             campaign.name
         )));
     }
-    if !canonical.is_file() {
+    if !canonical.is_present_file() {
         return Err(Status::failed_precondition(format!(
             "campaign '{}' context path must be a file: {context_path}",
             campaign.name
@@ -1407,8 +1408,8 @@ mod tests {
 
     // ── GetCampaign unit tests ────────────────────────────────────────────────
 
-    fn write_store_with(campaigns: Vec<Campaign>) -> tempfile::NamedTempFile {
-        let tmp = tempfile::NamedTempFile::new().expect("tempfile");
+    fn write_store_with(campaigns: Vec<Campaign>) -> foundry_sdk::test_support::MemoryFile {
+        let tmp = foundry_sdk::test_support::MemoryFile::new();
         let store = CampaignStore {
             findings: vec![],
             initiatives: vec![],
@@ -1523,8 +1524,8 @@ mod tests {
 
     #[test]
     fn get_returns_failed_precondition_on_malformed_store() {
-        let tmp = tempfile::NamedTempFile::new().expect("tempfile");
-        std::fs::write(tmp.path(), b"not valid json at all }{").expect("write");
+        let tmp = foundry_sdk::test_support::MemoryFile::new();
+        foundry_sdk::files::write(tmp.path(), b"not valid json at all }{").expect("write");
         let request = Request::new(GetCampaignRequest {
             name: "anything".to_string(),
         });
@@ -1535,7 +1536,7 @@ mod tests {
     #[test]
     fn get_returns_internal_on_unreadable_store() {
         // Use a directory path — CampaignStore::load on a directory produces an Io error.
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = foundry_sdk::test_support::MemoryDir::new();
         let request = Request::new(GetCampaignRequest {
             name: "anything".to_string(),
         });
@@ -1587,7 +1588,7 @@ mod tests {
             from_event_log: false,
         });
         let tmp = write_store_with(vec![campaign]);
-        let events = tempfile::tempdir().expect("events dir");
+        let events = foundry_sdk::test_support::MemoryDir::new();
         // A newer logged reason must not override the campaign's own record.
         log_escalation(events.path(), "asks", "a different logged reason");
 
@@ -1617,8 +1618,8 @@ mod tests {
     #[test]
     fn get_and_list_recover_a_pre_record_escalation_from_the_event_log() {
         let tmp = write_store_with(vec![escalated("legacy"), sample_campaign("busy", "proj")]);
-        let before = std::fs::read(tmp.path()).expect("read store");
-        let events = tempfile::tempdir().expect("events dir");
+        let before = foundry_sdk::files::read(tmp.path()).expect("read store");
+        let events = foundry_sdk::test_support::MemoryDir::new();
         log_escalation(events.path(), "legacy", "campaign cycle budget exhausted (6)");
         log_escalation(events.path(), "busy", "an escalation it has since moved past");
 
@@ -1655,6 +1656,10 @@ mod tests {
         let busy = listed.iter().find(|c| c.name == "busy").expect("listed");
         assert!(busy.open_escalation.is_none(), "only an escalated campaign carries a reason");
 
-        assert_eq!(std::fs::read(tmp.path()).expect("read store"), before, "a read writes nothing");
+        assert_eq!(
+            foundry_sdk::files::read(tmp.path()).expect("read store"),
+            before,
+            "a read writes nothing"
+        );
     }
 }

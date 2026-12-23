@@ -144,9 +144,9 @@ mod tests {
 
     #[test]
     fn required_append_failure_is_not_published_but_best_effort_is_unchanged() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let destination = dir.path().join("not-a-directory");
-        std::fs::write(&destination, "existing bytes").unwrap();
+        foundry_sdk::files::write(&destination, "existing bytes").unwrap();
         let (tx, mut rx) = broadcast::channel(16);
         let emitter = EventEmitter::new()
             .with_writer(Arc::new(EventWriter::new(&destination)))
@@ -163,7 +163,7 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap().id, event.id);
         emitter.record_progress(&event, "test_progress", serde_json::json!({}));
         assert_eq!(rx.try_recv().unwrap().causation_id, Some(event.id));
-        assert_eq!(std::fs::read_to_string(destination).unwrap(), "existing bytes");
+        assert_eq!(foundry_sdk::files::read_to_string(destination).unwrap(), "existing bytes");
     }
 
     #[test]
@@ -175,7 +175,7 @@ mod tests {
             serde_json::json!({}),
         );
         assert!(EventEmitter::new().persist_required(&event).is_err());
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         EventEmitter::new()
             .with_writer(Arc::new(EventWriter::new(dir.path())))
             .persist_required(&event)

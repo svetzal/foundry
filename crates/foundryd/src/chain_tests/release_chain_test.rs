@@ -75,9 +75,12 @@ fn release_engine(agent: Arc<dyn AgentGateway>, registry: Arc<RwLock<Registry>>)
 
 #[tokio::test]
 async fn happy_path_release_chain() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("AGENTS.md"), "# Release Process\n1. Run gates\n2. Tag")
-        .unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
+    foundry_sdk::files::write(
+        dir.path().join("AGENTS.md"),
+        "# Release Process\n1. Run gates\n2. Tag",
+    )
+    .unwrap();
 
     let registry = test_registry(dir.path().to_str().unwrap());
 
@@ -128,8 +131,8 @@ async fn happy_path_release_chain() {
 
 #[tokio::test]
 async fn action_flag_guard_stops_chain() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("AGENTS.md"), "# Agent guidance").unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
+    foundry_sdk::files::write(dir.path().join("AGENTS.md"), "# Agent guidance").unwrap();
 
     // Registry with release=false
     let registry = Arc::new(RwLock::new(Registry {
@@ -177,7 +180,7 @@ async fn action_flag_guard_stops_chain() {
 #[tokio::test]
 async fn missing_agents_md_fails_gracefully() {
     // Registry points to a path without AGENTS.md
-    let dir = tempfile::tempdir().unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
     // No AGENTS.md file created
 
     let registry = Arc::new(RwLock::new(Registry {
@@ -219,8 +222,8 @@ async fn missing_agents_md_fails_gracefully() {
 
 #[tokio::test]
 async fn no_install_config_completes_with_skipped() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("AGENTS.md"), "# Agent guidance").unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
+    foundry_sdk::files::write(dir.path().join("AGENTS.md"), "# Agent guidance").unwrap();
 
     let registry = test_registry(dir.path().to_str().unwrap());
 
@@ -255,8 +258,8 @@ async fn no_install_config_completes_with_skipped() {
 
 #[tokio::test]
 async fn dry_run_synthetic_events_flow_through_chain() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("AGENTS.md"), "# Agent guidance").unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
+    foundry_sdk::files::write(dir.path().join("AGENTS.md"), "# Agent guidance").unwrap();
 
     let registry = test_registry(dir.path().to_str().unwrap());
     let agent = FakeAgentGateway::success();

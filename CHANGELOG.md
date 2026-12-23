@@ -7,6 +7,20 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `foundry_sdk::files`, the gateway every Foundry file read and write goes
+  through. With the `test-support` feature, a path below a
+  `foundry_sdk::test_support::MemoryDir` is served from memory, so most tests
+  no longer touch the disk. A production build only calls `std::fs`.
+- `from_json` on the work-item, campaign, registry, sentinel and pacing stores,
+  and `to_json` on every one Foundry writes. File formats are unchanged.
+
+### Changed
+
+- The private directory an agent session uses is created with mode `0700`.
+- Tests of the pacing scheduler's decisions and waits no longer sleep.
+
 ## [0.66.0] - 2026-12-22
 
 ### Removed

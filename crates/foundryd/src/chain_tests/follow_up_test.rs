@@ -103,7 +103,7 @@ fn lifecycle_of(events: &[Event], id: &str) -> Vec<(EventType, serde_json::Value
 
 #[tokio::test]
 async fn a_standalone_landing_with_remaining_gaps_opens_a_follow_up_holding_them() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
     let store_path = dir.path().join("work-items.json");
     let task = running("wi_task", None);
     save(&store_path, vec![task.clone()]);
@@ -157,7 +157,7 @@ async fn a_standalone_landing_with_remaining_gaps_opens_a_follow_up_holding_them
 
 #[tokio::test]
 async fn a_campaign_cycle_landing_with_remaining_gaps_opens_no_follow_up() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
     let store_path = dir.path().join("work-items.json");
     let cycle = running("wi_cycle", Some("tidy-cli"));
     save(&store_path, vec![cycle.clone()]);
@@ -181,7 +181,7 @@ async fn a_campaign_cycle_landing_with_remaining_gaps_opens_no_follow_up() {
 
 #[tokio::test]
 async fn resuming_a_follow_up_runs_a_task_from_trunk_whose_landing_settles_it() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
     let store_path = dir.path().join("work-items.json");
     let task = running("wi_task", None);
     save(&store_path, vec![task.clone()]);

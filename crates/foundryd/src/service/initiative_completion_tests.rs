@@ -149,7 +149,7 @@ impl Fixture {
     fn new(extra: Vec<serde_json::Value>, journey: bool) -> Self {
         let home = tempfile::tempdir().unwrap();
         let repo = home.path().join("repo");
-        std::fs::create_dir(&repo).unwrap();
+        foundry_sdk::files::create_dir(&repo).unwrap();
         git(&repo, &["init", "--quiet", "--initial-branch=main"]);
         git(&repo, &["config", "user.name", "Test"]);
         git(&repo, &["config", "user.email", "test@example.invalid"]);
@@ -158,9 +158,12 @@ impl Fixture {
         ];
         interactions.extend(extra);
         let projection: IntentProjection = serde_json::from_value(json!({"goals":[{"id":"outcome", "description":"A usable outcome", "success_criteria":"The owner can use it", "state":"create"}], "interactions":interactions, "journeys":[{"id":"path", "goal":"outcome", "steps":["contract"]}]})).unwrap();
-        std::fs::create_dir(repo.join(".et")).unwrap();
-        std::fs::write(repo.join(".et/projection.json"), serde_json::to_vec(&projection).unwrap())
-            .unwrap();
+        foundry_sdk::files::create_dir(repo.join(".et")).unwrap();
+        foundry_sdk::files::write(
+            repo.join(".et/projection.json"),
+            serde_json::to_vec(&projection).unwrap(),
+        )
+        .unwrap();
         git(&repo, &["add", ".et/projection.json"]);
         git(&repo, &["commit", "--quiet", "-m", "Seed synthetic intent"]);
         let origin = home.path().join("origin.git");
@@ -234,9 +237,9 @@ fn failed_goal_close_retains_confirmation_and_interaction_receipt_then_retry_fin
             .count(),
         1
     );
-    let bytes = std::fs::read(&fixture.path).unwrap();
+    let bytes = foundry_sdk::files::read(&fixture.path).unwrap();
     assert!(!fixture.complete().unwrap().1);
-    assert_eq!(std::fs::read(&fixture.path).unwrap(), bytes);
+    assert_eq!(foundry_sdk::files::read(&fixture.path).unwrap(), bytes);
 }
 
 #[test]
@@ -330,7 +333,7 @@ fn unapproved_and_discarded_children_do_not_block_goal_reality() {
 #[test]
 fn a_new_trunk_invalidates_done_evidence_before_confirmation_or_tracker_writes() {
     let fixture = Fixture::new(vec![], false);
-    std::fs::write(fixture.repo.join("new.txt"), "A changed trunk").unwrap();
+    foundry_sdk::files::write(fixture.repo.join("new.txt"), "A changed trunk").unwrap();
     git(&fixture.repo, &["add", "new.txt"]);
     git(&fixture.repo, &["commit", "--quiet", "-m", "Change trunk"]);
     assert_eq!(fixture.complete().unwrap_err().code(), tonic::Code::FailedPrecondition);
@@ -353,7 +356,7 @@ fn origin_advancing_after_the_gate_cannot_be_hidden_by_an_unchanged_local_trunk(
     );
     git(&peer, &["config", "user.name", "Other author"]);
     git(&peer, &["config", "user.email", "other@example.invalid"]);
-    std::fs::write(peer.join("changed.txt"), "Remote changed").unwrap();
+    foundry_sdk::files::write(peer.join("changed.txt"), "Remote changed").unwrap();
     git(&peer, &["add", "changed.txt"]);
     git(&peer, &["commit", "--quiet", "-m", "Advance remote trunk"]);
     git(&peer, &["push", "--quiet", "origin", "main"]);

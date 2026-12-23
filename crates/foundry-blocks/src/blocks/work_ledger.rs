@@ -11,6 +11,7 @@
 //! process-wide gate ([`foundry_sdk::work_item::ledger_write_gate`]) so a
 //! record in one spawned workflow cannot interleave with a settle in another.
 
+use foundry_sdk::files::FileProbe as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
@@ -599,7 +600,7 @@ impl Settlement {
 /// honest reading is to look: the path is either still there or it is not.
 /// `None` when the run recorded no worktree at all.
 fn worktree_removed(result: &TaskRunCompletedPayload) -> Option<bool> {
-    result.context.task_worktree.as_deref().map(|path| !Path::new(path).exists())
+    result.context.task_worktree.as_deref().map(|path| !Path::new(path).present())
 }
 
 impl SimulatedSuccess for SettleWorkItem {
@@ -1185,7 +1186,7 @@ mod tests {
 
     /// Admit and start a dispatch, then hand `trigger` to `SettleFailedDispatch`.
     async fn record_then_abandon(trigger: Event) -> (WorkItemStore, Vec<Event>) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let path = dir.path().join("work-items.json");
         seed_dispatch(&path, &dispatch(&serde_json::json!({})));
         start_queued(&path);
@@ -1222,7 +1223,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_dispatch_on_another_trace_settles_nothing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let path = dir.path().join("work-items.json");
         seed_dispatch(&path, &dispatch(&serde_json::json!({})));
         start_queued(&path);
@@ -1246,7 +1247,7 @@ mod tests {
     // --- settling from the terminal task result ----------------------------
 
     async fn record_then_settle(trigger: Event) -> (WorkItemStore, Vec<Event>) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let path = dir.path().join("work-items.json");
         seed_dispatch(&path, &dispatch(&serde_json::json!({})));
         start_queued(&path);
@@ -1288,7 +1289,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_surviving_worktree_is_recorded_as_not_removed() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let worktree = dir.path().display().to_string();
         let (store, _) =
             record_then_settle(completion(TaskVerdict::Complete, true, Some(&worktree))).await;
@@ -1297,7 +1298,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_completion_with_no_ledger_item_announces_nothing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let path = dir.path().join("work-items.json");
         let result = SettleWorkItem::new(path)
             .execute(&completion(TaskVerdict::Complete, true, None))
@@ -1313,7 +1314,7 @@ mod tests {
 
     #[tokio::test]
     async fn settling_twice_leaves_the_first_settlement_alone() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let path = dir.path().join("work-items.json");
         seed_dispatch(&path, &dispatch(&serde_json::json!({})));
         start_queued(&path);
@@ -1350,7 +1351,7 @@ mod tests {
     /// present *and* the seeded one settled.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_concurrent_record_and_settle_both_reach_the_file() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let path = dir.path().join("work-items.json");
         let record_path = path.clone();
         let settle = Arc::new(SettleWorkItem::new(path.clone()));
@@ -1433,7 +1434,7 @@ mod tests {
                 detail: "agent crashed".into(),
             },
         ] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = foundry_sdk::test_support::MemoryDir::new();
             let path = dir.path().join("work-items.json");
             seed_dispatch(&path, &dispatch(&serde_json::json!({})));
             start_queued(&path);
@@ -1546,7 +1547,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_landed_continuation_supersedes_the_open_items_it_continues() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let (path, [preserved, needs_decision, cancelled, elsewhere]) =
             continuation_ledger(dir.path());
         let trigger = completion(TaskVerdict::Complete, true, None);
@@ -1603,7 +1604,7 @@ mod tests {
                 false,
             ),
         ] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = foundry_sdk::test_support::MemoryDir::new();
             let (path, continued) = continuation_ledger(dir.path());
             let trigger = completion(verdict.clone(), landed, None);
             let result = trigger.parse_payload::<TaskRunCompletedPayload>().unwrap();
@@ -1629,7 +1630,7 @@ mod tests {
 
     #[test]
     fn a_landed_remainder_opens_one_follow_up_and_a_replay_never_opens_another() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let path = dir.path().join("work-items.json");
         seed_dispatch(&path, &dispatch(&serde_json::json!({})));
         start_queued(&path);
@@ -1674,7 +1675,7 @@ mod tests {
 
     #[test]
     fn a_landed_campaign_cycle_remainder_opens_no_follow_up() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let path = dir.path().join("work-items.json");
         seed_dispatch(&path, &dispatch(&serde_json::json!({"campaign": "tidy-cli"})));
         start_queued(&path);
@@ -1699,7 +1700,7 @@ mod tests {
 
     #[test]
     fn a_landing_on_a_project_with_a_repo_records_a_pending_trunk_ci_watch_of_its_commit() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let path = dir.path().join("work-items.json");
         let (_, continued) = continuation_ledger(dir.path());
         let trigger = completion(TaskVerdict::Complete, true, None);
@@ -1733,7 +1734,7 @@ mod tests {
             (Some(registry_with_repo("o/alpha")), TaskVerdict::Complete, false),
             (Some(registry_with_repo("o/alpha")), remainder(&["gap"]), false),
         ] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = foundry_sdk::test_support::MemoryDir::new();
             let path = dir.path().join("work-items.json");
             seed_dispatch(&path, &dispatch(&serde_json::json!({})));
             start_queued(&path);

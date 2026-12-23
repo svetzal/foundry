@@ -209,7 +209,7 @@ mod tests {
 
     #[tokio::test]
     async fn executes_maintain_workflow() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success_with("Dependencies updated");
         let registry = test_helpers::registry_with_entry(test_helpers::project_entry_with_agent(
             "my-project",
@@ -243,7 +243,7 @@ mod tests {
 
     #[tokio::test]
     async fn emitted_event_includes_execution_output() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success_with("Dependencies updated");
         let registry = test_helpers::registry_with_entry(test_helpers::project_entry_with_agent(
             "my-project",
@@ -274,7 +274,7 @@ mod tests {
 
     #[tokio::test]
     async fn includes_gate_definitions_in_prompt() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success();
         let registry = test_helpers::registry_with_entry(test_helpers::project_entry_with_agent(
             "my-project",
@@ -328,7 +328,7 @@ mod tests {
 
     #[tokio::test]
     async fn agent_failure_emits_execution_completed_with_failure() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::failure("something went wrong");
         let registry = test_helpers::registry_with_entry(test_helpers::project_entry_with_agent(
             "my-project",
@@ -346,7 +346,7 @@ mod tests {
 
     #[tokio::test]
     async fn forwards_actions_from_payload() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success();
         let registry = test_helpers::registry_with_entry(test_helpers::project_entry_with_agent(
             "my-project",
@@ -419,7 +419,7 @@ mod tests {
         use crate::gateway::fakes::FakeShellGateway;
         use crate::shell::CommandResult;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success_with("Dependencies updated");
         let registry = test_helpers::registry_with_entry(test_helpers::project_entry_with_agent(
             "my-project",
@@ -466,7 +466,7 @@ mod tests {
     async fn reports_no_changes_when_tree_clean() {
         use crate::gateway::fakes::FakeShellGateway;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success();
         let registry = test_helpers::registry_with_entry(test_helpers::project_entry_with_agent(
             "my-project",
@@ -488,7 +488,7 @@ mod tests {
         use crate::gateway::fakes::FakeShellGateway;
 
         // Maintain workflow must NOT apply the iterate override — clean tree stays success.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success();
         let registry = test_helpers::registry_with_entry(test_helpers::project_entry_with_agent(
             "my-project",
@@ -513,7 +513,7 @@ mod tests {
     async fn tolerates_git_status_failure() {
         use crate::gateway::fakes::FakeShellGateway;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success_with("Dependencies updated");
         let registry = test_helpers::registry_with_entry(test_helpers::project_entry_with_agent(
             "my-project",
@@ -539,7 +539,7 @@ mod tests {
     }
 
     fn commit(dir: &std::path::Path, file: &str, message: &str) {
-        std::fs::write(dir.join(file), message).unwrap();
+        foundry_sdk::files::write(dir.join(file), message).unwrap();
         git(dir, &["add", "-A"]);
         git(dir, &["commit", "-q", "-m", message]);
     }
@@ -681,7 +681,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_prompt_lists_exactly_the_briefed_updates() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success();
         let registry = test_helpers::registry_with_entry(test_helpers::project_entry_with_agent(
             "my-project",

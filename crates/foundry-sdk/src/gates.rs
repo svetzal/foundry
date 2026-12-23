@@ -1,3 +1,4 @@
+use crate::files::FileProbe as _;
 use std::path::Path;
 use std::time::Duration;
 
@@ -56,11 +57,11 @@ struct RawGate {
 pub fn read_gates_file(project_dir: &Path) -> Result<Vec<GateDefinition>, StoreError> {
     let path = project_dir.join(".hone-gates.json");
 
-    if !path.exists() {
+    if !path.present() {
         return Ok(vec![]);
     }
 
-    let contents = std::fs::read_to_string(&path).map_err(|source| StoreError::Io {
+    let contents = crate::files::read_to_string(&path).map_err(|source| StoreError::Io {
         path: path.clone(),
         source,
     })?;
@@ -109,7 +110,7 @@ pub fn write_gates_file(project_dir: &Path, gates: &[GateDefinition]) -> Result<
         path: path.clone(),
         source,
     })?;
-    std::fs::write(&path, format!("{json}\n")).map_err(|source| StoreError::Io {
+    crate::files::write(&path, format!("{json}\n")).map_err(|source| StoreError::Io {
         path: path.clone(),
         source,
     })?;
@@ -303,8 +304,8 @@ mod tests {
 
     #[test]
     fn read_gates_file_valid() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
+        let dir = crate::test_support::MemoryDir::new();
+        crate::files::write(
             dir.path().join(".hone-gates.json"),
             r#"{"gates":[{"name":"fmt","command":"cargo fmt --check","required":true},{"name":"test","command":"cargo test","required":false,"timeout":120}]}"#,
         )
@@ -322,22 +323,22 @@ mod tests {
 
     #[test]
     fn read_gates_file_missing_returns_empty() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::MemoryDir::new();
         let gates = read_gates_file(dir.path()).unwrap();
         assert!(gates.is_empty());
     }
 
     #[test]
     fn read_gates_file_malformed_returns_error() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(".hone-gates.json"), "not json").unwrap();
+        let dir = crate::test_support::MemoryDir::new();
+        crate::files::write(dir.path().join(".hone-gates.json"), "not json").unwrap();
         let err = read_gates_file(dir.path()).unwrap_err();
         assert!(format!("{err:#}").contains("malformed JSON"));
     }
 
     #[test]
     fn write_and_read_round_trip() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::MemoryDir::new();
         let gates = vec![
             GateDefinition {
                 name: "fmt".to_string(),
@@ -371,8 +372,8 @@ mod tests {
 
     #[test]
     fn read_gates_file_with_fix_command() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
+        let dir = crate::test_support::MemoryDir::new();
+        crate::files::write(
             dir.path().join(".hone-gates.json"),
             r#"{"gates":[{"name":"format","command":"cmake --build build --target format-check","required":true,"fix_command":"cmake --build build --target format"}]}"#,
         )
@@ -385,7 +386,7 @@ mod tests {
 
     #[test]
     fn fix_command_omitted_from_json_when_absent() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::MemoryDir::new();
         let gates = vec![GateDefinition {
             name: "test".to_string(),
             command: "cargo test".to_string(),
@@ -394,13 +395,13 @@ mod tests {
             fix_command: None,
         }];
         write_gates_file(dir.path(), &gates).unwrap();
-        let contents = std::fs::read_to_string(dir.path().join(".hone-gates.json")).unwrap();
+        let contents = crate::files::read_to_string(dir.path().join(".hone-gates.json")).unwrap();
         assert!(!contents.contains("fix_command"));
     }
 
     #[test]
     fn write_gates_file_empty_gates() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::MemoryDir::new();
         write_gates_file(dir.path(), &[]).unwrap();
         let loaded = read_gates_file(dir.path()).unwrap();
         assert!(loaded.is_empty());

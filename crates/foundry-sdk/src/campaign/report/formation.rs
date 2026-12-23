@@ -70,7 +70,7 @@ pub(super) fn read_tool_activity(path: &Path) -> anyhow::Result<FormationToolAct
     let mut result = FormationToolActivity::default();
     let mut ids = BTreeSet::new();
     let mut commands = BTreeSet::new();
-    let mut reader = std::io::BufReader::new(std::fs::File::open(path)?);
+    let mut reader = std::io::BufReader::new(crate::files::open(path)?);
     let mut line = String::new();
     while reader.read_line(&mut line)? != 0 {
         let value: Value = match serde_json::from_str(&line) {
@@ -117,7 +117,7 @@ pub(super) fn find_native_log(root: &Path, id: &str) -> anyhow::Result<std::path
     let suffix = format!("-{id}.jsonl");
     let mut directories = vec![root.to_path_buf()];
     while let Some(directory) = directories.pop() {
-        for entry in std::fs::read_dir(directory)? {
+        for entry in crate::files::read_dir(directory)? {
             let entry = entry?;
             if entry.file_type()?.is_dir() {
                 directories.push(entry.path());
@@ -143,7 +143,7 @@ pub(super) fn read_native_observation(path: &Path) -> anyhow::Result<NativeForma
         tool_output_text_bytes: 0,
         tool_outputs_with_truncation_markers: 0,
     };
-    let mut reader = std::io::BufReader::new(std::fs::File::open(path)?);
+    let mut reader = std::io::BufReader::new(crate::files::open(path)?);
     let mut line = String::new();
     while reader.read_line(&mut line)? != 0 {
         let value: Value = match serde_json::from_str(&line) {
@@ -212,7 +212,7 @@ mod tests {
 
     #[test]
     fn completed_commands_are_deduplicated_and_partial_append_is_visible() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::MemoryDir::new();
         let path = dir.path().join("stream.jsonl");
         let item = json!({"type":"item.completed", "item":{"id":"one", "type":"command_execution", "command":"read", "exit_code":0, "aggregated_output":"é"}});
         let repeat = json!({"type":"item.completed", "item":{"id":"two", "type":"command_execution", "command":"read", "exit_code":1, "aggregated_output":"bad"}});
@@ -225,7 +225,7 @@ mod tests {
         ];
         let mut body = json_lines(&records);
         body.push_str("{broken");
-        std::fs::write(&path, body).unwrap();
+        crate::files::write(&path, body).unwrap();
         let activity = read_tool_activity(&path).unwrap();
         assert_eq!(activity.completed_commands, 2);
         assert_eq!(activity.repeated_commands, 1);
@@ -233,20 +233,20 @@ mod tests {
         assert_eq!(activity.captured_output_bytes, 5);
         assert_eq!(activity.incomplete_lines, 1);
         assert!(read_tool_activity(&dir.path().join("absent")).is_err());
-        std::fs::write(&path, "broken\n").unwrap();
+        crate::files::write(&path, "broken\n").unwrap();
         assert!(read_tool_activity(&path).is_err());
     }
 
     #[test]
     fn native_usage_retains_last_cumulative_observation_without_summing_snapshots() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::MemoryDir::new();
         let path = dir.path().join("rollout-id.jsonl");
         let events = [
             json!({"timestamp":"first","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":3},"last_token_usage":{"input_tokens":100}}}}),
             json!({"timestamp":"last","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":250,"cached_input_tokens":100,"output_tokens":7},"last_token_usage":{"input_tokens":150}}}}),
             json!({"type":"response_item","payload":{"type":"custom_tool_call_output","output":[{"type":"input_text","text":"Warning: truncated output"}]}}),
         ];
-        std::fs::write(&path, json_lines(&events)).unwrap();
+        crate::files::write(&path, json_lines(&events)).unwrap();
         let observation = read_native_observation(&path).unwrap();
         assert_eq!(observation.input_tokens_including_cache, 250);
         assert_eq!(observation.cached_input_tokens, 100);

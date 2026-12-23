@@ -1,3 +1,4 @@
+use foundry_sdk::files::FileProbe as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
@@ -70,7 +71,7 @@ fn same_ref(reference: &str, branch: &str) -> bool {
 
 fn same_worktree(left: &Path, right: &Path) -> bool {
     left == right
-        || match (left.canonicalize(), right.canonicalize()) {
+        || match (left.resolved(), right.resolved()) {
             (Ok(left), Ok(right)) => left == right,
             _ => false,
         }
@@ -158,8 +159,8 @@ async fn guarded_delete(
         return Ok(Some(reason));
     }
     if let Some(wt) = &worktree {
-        let root = paths.worktrees.join(crate::workspace::slug(&project)).canonicalize()?;
-        let canonical = wt.canonicalize()?;
+        let root = paths.worktrees.join(crate::workspace::slug(&project)).resolved()?;
+        let canonical = wt.resolved()?;
         if canonical == root || !canonical.starts_with(&root) {
             return Ok(Some("not Foundry-owned".into()));
         }
@@ -283,7 +284,7 @@ async fn remove_worktrees(
         };
         let wt = Path::new(wt_path);
         let root = paths.worktrees.join(crate::workspace::slug(project));
-        let owned = match (wt.canonicalize(), root.canonicalize()) {
+        let owned = match (wt.resolved(), root.resolved()) {
             (Ok(wt), Ok(root)) => wt != root && wt.starts_with(root),
             _ => false,
         };
@@ -423,6 +424,7 @@ impl TaskBlock for CleanupBranches {
 
 #[cfg(test)]
 mod tests {
+    use foundry_sdk::files::FileProbe as _;
     use std::sync::{Arc, RwLock};
 
     use foundry_sdk::event::{Event, EventType};
@@ -505,7 +507,7 @@ mod tests {
 
     #[test]
     fn accepts_returns_false_when_validation_not_ok() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = make_registry("my-project", dir.path().to_str().unwrap());
         let shell = FakeShellGateway::success();
         let block = CleanupBranches::with_gateways(registry, shell);
@@ -518,7 +520,7 @@ mod tests {
 
     #[test]
     fn accepts_returns_false_when_validation_skipped() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = make_registry("my-project", dir.path().to_str().unwrap());
         let shell = FakeShellGateway::success();
         let block = CleanupBranches::with_gateways(registry, shell);
@@ -531,7 +533,7 @@ mod tests {
 
     #[test]
     fn accepts_returns_true_for_ok_status() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = make_registry("my-project", dir.path().to_str().unwrap());
         let shell = FakeShellGateway::success();
         let block = CleanupBranches::with_gateways(registry, shell);
@@ -558,7 +560,7 @@ mod tests {
 
     #[tokio::test]
     async fn deletes_merged_branches() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = make_registry("my-project", dir.path().to_str().unwrap());
 
         // Sequence: git branch --merged → lists branches,
@@ -592,7 +594,7 @@ mod tests {
 
     #[tokio::test]
     async fn skips_current_and_target_branch() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = make_registry("my-project", dir.path().to_str().unwrap());
 
         // Only main listed (with * marker) — nothing to delete
@@ -618,7 +620,7 @@ mod tests {
 
     #[tokio::test]
     async fn keeps_non_foundry_worktrees() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = make_registry("my-project", dir.path().to_str().unwrap());
 
         let worktree_path = format!("{}/.claude/worktrees/agent-abc123", dir.path().display());
@@ -648,7 +650,7 @@ mod tests {
 
     #[tokio::test]
     async fn emits_no_downstream_events() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = make_registry("my-project", dir.path().to_str().unwrap());
 
         let shell = FakeShellGateway::sequence(vec![
@@ -671,7 +673,7 @@ mod tests {
 
     #[tokio::test]
     async fn branch_list_failure_is_graceful() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = make_registry("my-project", dir.path().to_str().unwrap());
 
         let shell = FakeShellGateway::sequence(vec![
@@ -707,7 +709,7 @@ mod tests {
         #[cfg(unix)]
         if name.starts_with("aliased_") {
             let actual = root.path().join("actual-worktrees");
-            std::fs::create_dir_all(&actual).unwrap();
+            foundry_sdk::files::create_dir_all(&actual).unwrap();
             std::os::unix::fs::symlink(actual, root.path().join("worktrees")).unwrap();
         }
         let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -748,7 +750,7 @@ mod tests {
         let mut store = WorkItemStore::load(&foundry_sdk::paths::work_items_path()).unwrap();
         store.items.push(item);
         store.save(&foundry_sdk::paths::work_items_path()).unwrap();
-        assert!(worktree.exists());
+        assert!(worktree.present());
     }
 
     struct AdmitAfterList {
@@ -866,7 +868,7 @@ mod tests {
         }
         let repo = repo();
         let root = foundry_sdk::paths::worktrees_dir().join("my-project");
-        std::fs::create_dir_all(&root).unwrap();
+        foundry_sdk::files::create_dir_all(&root).unwrap();
         let wt = if scenario == "manual" {
             repo.work.parent().unwrap().join("manual")
         } else {
@@ -889,7 +891,7 @@ mod tests {
         );
         record_fixture_state(scenario, &wt);
         if scenario == "dirty" {
-            std::fs::write(wt.join("untracked"), "reviewed work").unwrap();
+            foundry_sdk::files::write(wt.join("untracked"), "reviewed work").unwrap();
         }
         if scenario == "unpushed" {
             commit(&wt, "README.md", "unpreserved", "work");
@@ -925,13 +927,13 @@ mod tests {
             );
         } else if scenario == "orphan" {
             assert!(
-                !wt.exists(),
+                !wt.present(),
                 "clean remotely preserved orphan should be removed: {}",
                 result.summary
             );
             assert!(result.summary.contains("1 stale worktree(s)"));
         } else {
-            assert!(wt.exists(), "validation destroyed {scenario} workspace: {}", result.summary);
+            assert!(wt.present(), "validation destroyed {scenario} workspace: {}", result.summary);
             let reason = match scenario {
                 "manual" => "not Foundry-owned",
                 "campaign" => "owned by active campaign cycle mission",
@@ -939,7 +941,7 @@ mod tests {
                 _ => "owned by live work item wi_live",
             };
             assert!(result.summary.contains(reason), "{}", result.summary);
-            assert!(result.summary.contains(wt.canonicalize().unwrap().to_str().unwrap()));
+            assert!(result.summary.contains(wt.resolved().unwrap().to_str().unwrap()));
             if scenario == "running" || scenario == "race" {
                 // Review/finalization can still spawn Git after validation.
                 assert!(

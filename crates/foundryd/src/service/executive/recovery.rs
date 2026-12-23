@@ -22,7 +22,7 @@ struct RemediationPolicy {
 impl FoundryService {
     async fn allows_settlement_recheck(&self, project: &str) -> Result<bool, Status> {
         let path = self.work_items_path.with_file_name("executive-policy.json");
-        let policy: RemediationPolicy = match tokio::fs::read(path).await {
+        let policy: RemediationPolicy = match foundry_sdk::files::nonblocking::read(path).await {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
                 Status::unavailable(format!("Cannot read executive-policy.json: {error}"))
             })?,

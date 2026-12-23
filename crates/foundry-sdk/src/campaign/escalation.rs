@@ -190,7 +190,7 @@ fn read_escalated_events(events_dir: &Path) -> Result<Vec<Event>, EventLogReadEr
     let tag = EventType::CampaignEscalated.as_str();
     let mut events = Vec::new();
     for path in log_files(events_dir)? {
-        let bytes = std::fs::read(&path).map_err(|source| EventLogReadError {
+        let bytes = crate::files::read(&path).map_err(|source| EventLogReadError {
             path: path.clone(),
             source,
         })?;
@@ -308,8 +308,8 @@ mod tests {
             text.push_str(&serde_json::to_string(event).unwrap());
             text.push('\n');
         }
-        std::fs::create_dir_all(dir).unwrap();
-        std::fs::write(dir.join(file), text).unwrap();
+        crate::files::create_dir_all(dir).unwrap();
+        crate::files::write(dir.join(file), text).unwrap();
     }
 
     fn names(list: &[&str]) -> BTreeSet<String> {
@@ -336,7 +336,7 @@ mod tests {
 
     #[test]
     fn resolve_fills_only_escalated_campaigns_without_a_record_across_monthly_files() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::MemoryDir::new();
         let events = dir.path().join("events");
         write_log(&events, "2026-09.jsonl", &[escalated_event("legacy", "older stop", 100)]);
         write_log(
@@ -347,9 +347,9 @@ mod tests {
                 escalated_event("active", "an old escalation", 150),
             ],
         );
-        let mut damaged = std::fs::read_to_string(events.join("2026-10.jsonl")).unwrap();
+        let mut damaged = crate::files::read_to_string(events.join("2026-10.jsonl")).unwrap();
         damaged.push_str("{\"event_type\":\"campaign_escalated\", broken\n");
-        std::fs::write(events.join("2026-10.jsonl"), damaged).unwrap();
+        crate::files::write(events.join("2026-10.jsonl"), damaged).unwrap();
 
         let recorded = CampaignEscalation {
             reason: "kept as recorded".to_string(),
@@ -385,7 +385,7 @@ mod tests {
         // An unreadable path would fail if it were read.
         resolve_open_escalations(&mut campaigns, Path::new("/dev/null/not-a-dir")).unwrap();
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::MemoryDir::new();
         let mut escalated = vec![campaign("c", CampaignStatus::Escalated)];
         resolve_open_escalations(&mut escalated, &dir.path().join("absent")).unwrap();
         assert!(escalated[0].open_escalation.is_none());
@@ -393,7 +393,7 @@ mod tests {
 
     #[test]
     fn an_escalation_is_settled_once_its_campaign_moves_on_or_asks_again() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::MemoryDir::new();
         let events = dir.path().join("events");
         let first = escalated_event("c", "which port?", 100);
         let second = escalated_event("c", "budget exhausted (6)", 200);

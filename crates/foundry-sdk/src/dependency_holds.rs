@@ -37,6 +37,7 @@
 //! hold to one ecosystem when a repository has packages of the same name in
 //! two of them.
 
+use crate::files::FileProbe as _;
 use std::path::Path;
 
 use jiff::civil::Date;
@@ -173,10 +174,10 @@ impl HoldEntry {
 /// either: apply no holds and report the warning.
 pub fn read_holds(project_dir: &Path) -> Result<DependencyHolds, StoreError> {
     let path = project_dir.join(DEPENDENCY_HOLDS_FILE);
-    if !path.exists() {
+    if !path.present() {
         return Ok(DependencyHolds::default());
     }
-    let contents = std::fs::read_to_string(&path).map_err(|source| StoreError::Io {
+    let contents = crate::files::read_to_string(&path).map_err(|source| StoreError::Io {
         path: path.clone(),
         source,
     })?;
@@ -287,14 +288,14 @@ mod tests {
 
     #[test]
     fn a_missing_file_means_no_holds() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::MemoryDir::new();
         assert_eq!(read_holds(dir.path()).unwrap(), DependencyHolds::default());
     }
 
     #[test]
     fn the_documented_example_parses() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
+        let dir = crate::test_support::MemoryDir::new();
+        crate::files::write(
             dir.path().join(DEPENDENCY_HOLDS_FILE),
             r#"{"version":1,"holds":[{"package":"phoenix_live_view","max":"1.1","reason":"vendored Roost requires ~> 1.1","expires":"2026-12-24"}]}"#,
         )
@@ -305,8 +306,8 @@ mod tests {
 
     #[test]
     fn a_malformed_file_is_an_error_for_the_caller_to_fail_safe_on() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(DEPENDENCY_HOLDS_FILE), "{ not json").unwrap();
+        let dir = crate::test_support::MemoryDir::new();
+        crate::files::write(dir.path().join(DEPENDENCY_HOLDS_FILE), "{ not json").unwrap();
         assert!(read_holds(dir.path()).is_err());
     }
 }

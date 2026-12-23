@@ -1,3 +1,4 @@
+use foundry_sdk::files::FileProbe as _;
 use foundry_sdk::time::UtcDateTime;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -589,7 +590,7 @@ fn summary_path(
     let started = interrupted.map_or_else(UtcDateTime::now, |i| i.started_at);
     let runs_dir = audits_dir.join("runs").join(started.format("%Y-%m-%d"));
     let plain = runs_dir.join("summary.md");
-    if interrupted.is_some() && plain.exists() {
+    if interrupted.is_some() && plain.present() {
         return runs_dir.join(format!("summary-interrupted-{}.md", started.format("%H%M")));
     }
     plain
@@ -599,7 +600,7 @@ fn write_summary(summary_path: &std::path::Path, markdown: &str) -> anyhow::Resu
     let Some(runs_dir) = summary_path.parent() else {
         return Err(anyhow::anyhow!("summary path has no directory: {}", summary_path.display()));
     };
-    if let Err(e) = std::fs::create_dir_all(runs_dir) {
+    if let Err(e) = foundry_sdk::files::create_dir_all(runs_dir) {
         tracing::error!(
             error = %e,
             path = %runs_dir.display(),
@@ -608,7 +609,7 @@ fn write_summary(summary_path: &std::path::Path, markdown: &str) -> anyhow::Resu
         return Err(anyhow::anyhow!("Failed to create directory: {e}"));
     }
 
-    if let Err(e) = std::fs::write(summary_path, markdown) {
+    if let Err(e) = foundry_sdk::files::write(summary_path, markdown) {
         tracing::error!(
             error = %e,
             path = %summary_path.display(),
@@ -863,14 +864,14 @@ mod tests {
 
     #[test]
     fn sinks_on_expected() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let block = summary_block(make_trace_writer(dir.path()), dir.path());
         assert_eq!(block.sinks_on(), &[EventType::MajorUpgradesPlanned]);
     }
 
     #[test]
     fn kind_is() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let block = summary_block(make_trace_writer(dir.path()), dir.path());
         assert_eq!(block.kind(), BlockKind::Observer);
     }
@@ -879,8 +880,8 @@ mod tests {
 
     #[tokio::test]
     async fn writes_summary_for_successful_projects() {
-        let traces_dir = tempfile::tempdir().unwrap();
-        let audits_dir = tempfile::tempdir().unwrap();
+        let traces_dir = foundry_sdk::test_support::MemoryDir::new();
+        let audits_dir = foundry_sdk::test_support::MemoryDir::new();
         let tw = make_trace_writer(traces_dir.path());
 
         // Write traces for two projects.
@@ -910,7 +911,7 @@ mod tests {
 
         // Verify the file was written.
         let artifact_path = &result.audit_artifacts[0];
-        let content = std::fs::read_to_string(artifact_path).unwrap();
+        let content = foundry_sdk::files::read_to_string(artifact_path).unwrap();
         assert!(content.contains("alpha"));
         assert!(content.contains("beta"));
         assert!(content.contains("success"));
@@ -918,8 +919,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_interrupted_cycle_gets_a_dated_summary_that_names_the_unfinished_projects() {
-        let traces_dir = tempfile::tempdir().unwrap();
-        let audits_dir = tempfile::tempdir().unwrap();
+        let traces_dir = foundry_sdk::test_support::MemoryDir::new();
+        let audits_dir = foundry_sdk::test_support::MemoryDir::new();
         let tw = make_trace_writer(traces_dir.path());
         tw.write("evt_alpha", &successful_trace("alpha")).unwrap();
         // context-mixer2's partial trace has no failed block: without the
@@ -947,7 +948,7 @@ mod tests {
 
         let path = std::path::PathBuf::from(&result.audit_artifacts[0]);
         assert_eq!(path, audits_dir.path().join("runs/2026-09-26/summary.md"), "dated by the run");
-        let md = std::fs::read_to_string(&path).unwrap();
+        let md = foundry_sdk::files::read_to_string(&path).unwrap();
         assert!(md.contains("Cycle interrupted"), "{md}");
         assert!(
             md.starts_with("# Foundry Maintenance Run \u{2014} 2026-09-26 06:00:00 UTC"),
@@ -998,8 +999,8 @@ mod tests {
 
     #[tokio::test]
     async fn summary_reports_unpushed_commits_loudly() {
-        let traces_dir = tempfile::tempdir().unwrap();
-        let audits_dir = tempfile::tempdir().unwrap();
+        let traces_dir = foundry_sdk::test_support::MemoryDir::new();
+        let audits_dir = foundry_sdk::test_support::MemoryDir::new();
         let tw = make_trace_writer(traces_dir.path());
         tw.write("evt_foundry", &successful_trace("foundry")).unwrap();
         tw.write("evt_local", &successful_trace("local")).unwrap();
@@ -1025,7 +1026,7 @@ mod tests {
             "{}",
             result.summary
         );
-        let md = std::fs::read_to_string(&result.audit_artifacts[0]).unwrap();
+        let md = foundry_sdk::files::read_to_string(&result.audit_artifacts[0]).unwrap();
         assert!(md.contains("| foundry | **4 commit(s) ahead of origin/main** |"), "{md}");
         assert!(!md.contains("| local | **"), "push-disabled project not reported: {md}");
         assert_eq!(shell.invocations().len(), 1, "only the push-enabled project is checked");
@@ -1037,8 +1038,8 @@ mod tests {
 
     #[tokio::test]
     async fn summary_stays_quiet_when_everything_is_pushed() {
-        let traces_dir = tempfile::tempdir().unwrap();
-        let audits_dir = tempfile::tempdir().unwrap();
+        let traces_dir = foundry_sdk::test_support::MemoryDir::new();
+        let audits_dir = foundry_sdk::test_support::MemoryDir::new();
         let tw = make_trace_writer(traces_dir.path());
         tw.write("evt_foundry", &successful_trace("foundry")).unwrap();
         let shell =
@@ -1062,8 +1063,8 @@ mod tests {
 
     #[tokio::test]
     async fn summary_reports_a_check_that_could_not_run() {
-        let traces_dir = tempfile::tempdir().unwrap();
-        let audits_dir = tempfile::tempdir().unwrap();
+        let traces_dir = foundry_sdk::test_support::MemoryDir::new();
+        let audits_dir = foundry_sdk::test_support::MemoryDir::new();
         let tw = make_trace_writer(traces_dir.path());
         tw.write("evt_foundry", &successful_trace("foundry")).unwrap();
         let shell = crate::gateway::fakes::FakeShellGateway::failure("fatal: bad revision");
@@ -1076,7 +1077,7 @@ mod tests {
 
         let result = block.execute(&summary_request(&["foundry"])).await.unwrap();
 
-        let md = std::fs::read_to_string(&result.audit_artifacts[0]).unwrap();
+        let md = foundry_sdk::files::read_to_string(&result.audit_artifacts[0]).unwrap();
         assert!(
             md.contains("| foundry | could not check: could not resolve origin/main |"),
             "{md}"
@@ -1095,8 +1096,8 @@ mod tests {
 
     #[tokio::test]
     async fn summary_lists_scanner_failures_and_does_not_call_them_clean() {
-        let traces_dir = tempfile::tempdir().unwrap();
-        let audits_dir = tempfile::tempdir().unwrap();
+        let traces_dir = foundry_sdk::test_support::MemoryDir::new();
+        let audits_dir = foundry_sdk::test_support::MemoryDir::new();
         let tw = make_trace_writer(traces_dir.path());
         tw.write(
             "evt_bedrock",
@@ -1114,7 +1115,7 @@ mod tests {
 
         let result = block.execute(&summary_request(&["bedrock"])).await.unwrap();
 
-        let md = std::fs::read_to_string(&result.audit_artifacts[0]).unwrap();
+        let md = foundry_sdk::files::read_to_string(&result.audit_artifacts[0]).unwrap();
         assert!(md.contains("Scanner failures"), "{md}");
         assert!(md.contains("| bedrock | mix deps.audit could not be found |"), "{md}");
         assert!(
@@ -1130,8 +1131,8 @@ mod tests {
 
     #[tokio::test]
     async fn summary_lists_projects_skipped_for_wrong_branch() {
-        let traces_dir = tempfile::tempdir().unwrap();
-        let audits_dir = tempfile::tempdir().unwrap();
+        let traces_dir = foundry_sdk::test_support::MemoryDir::new();
+        let audits_dir = foundry_sdk::test_support::MemoryDir::new();
         let tw = make_trace_writer(traces_dir.path());
         tw.write(
             "evt_reaction_new",
@@ -1150,7 +1151,7 @@ mod tests {
 
         let result = block.execute(&summary_request(&["reaction_new"])).await.unwrap();
 
-        let md = std::fs::read_to_string(&result.audit_artifacts[0]).unwrap();
+        let md = foundry_sdk::files::read_to_string(&result.audit_artifacts[0]).unwrap();
         assert!(md.contains("Projects skipped: wrong branch"), "{md}");
         assert!(md.contains(
             "| reaction_new | wrong branch: chore/dependency-update-2026-09-24, expected main |"
@@ -1164,8 +1165,8 @@ mod tests {
 
     #[tokio::test]
     async fn includes_failed_projects_in_summary() {
-        let traces_dir = tempfile::tempdir().unwrap();
-        let audits_dir = tempfile::tempdir().unwrap();
+        let traces_dir = foundry_sdk::test_support::MemoryDir::new();
+        let audits_dir = foundry_sdk::test_support::MemoryDir::new();
         let tw = make_trace_writer(traces_dir.path());
 
         tw.write("evt_good", &successful_trace("good-project")).unwrap();
@@ -1231,9 +1232,13 @@ mod tests {
 
     async fn summarize(
         traces: &[(&str, ProcessResult)],
-    ) -> (TaskBlockResult, tempfile::TempDir, tempfile::TempDir) {
-        let traces_dir = tempfile::tempdir().unwrap();
-        let audits_dir = tempfile::tempdir().unwrap();
+    ) -> (
+        TaskBlockResult,
+        foundry_sdk::test_support::MemoryDir,
+        foundry_sdk::test_support::MemoryDir,
+    ) {
+        let traces_dir = foundry_sdk::test_support::MemoryDir::new();
+        let audits_dir = foundry_sdk::test_support::MemoryDir::new();
         let tw = make_trace_writer(traces_dir.path());
         let mut ids = serde_json::Map::new();
         for (project, trace) in traces {
@@ -1327,8 +1332,8 @@ mod tests {
 
     #[tokio::test]
     async fn includes_skipped_projects() {
-        let traces_dir = tempfile::tempdir().unwrap();
-        let audits_dir = tempfile::tempdir().unwrap();
+        let traces_dir = foundry_sdk::test_support::MemoryDir::new();
+        let audits_dir = foundry_sdk::test_support::MemoryDir::new();
         let tw = make_trace_writer(traces_dir.path());
 
         tw.write("evt_alpha", &successful_trace("alpha")).unwrap();
@@ -1355,8 +1360,8 @@ mod tests {
 
     #[tokio::test]
     async fn handles_missing_trace_gracefully() {
-        let traces_dir = tempfile::tempdir().unwrap();
-        let audits_dir = tempfile::tempdir().unwrap();
+        let traces_dir = foundry_sdk::test_support::MemoryDir::new();
+        let audits_dir = foundry_sdk::test_support::MemoryDir::new();
         let tw = make_trace_writer(traces_dir.path());
 
         // Don't write any trace — evt_missing won't be found.
@@ -1382,8 +1387,8 @@ mod tests {
 
     #[tokio::test]
     async fn extracts_release_audit_and_install_data() {
-        let traces_dir = tempfile::tempdir().unwrap();
-        let audits_dir = tempfile::tempdir().unwrap();
+        let traces_dir = foundry_sdk::test_support::MemoryDir::new();
+        let audits_dir = foundry_sdk::test_support::MemoryDir::new();
         let tw = make_trace_writer(traces_dir.path());
 
         tw.write("evt_proj", &trace_with_release_audit("my-project")).unwrap();
@@ -1413,8 +1418,8 @@ mod tests {
 
     #[tokio::test]
     async fn empty_payload_produces_empty_summary() {
-        let traces_dir = tempfile::tempdir().unwrap();
-        let audits_dir = tempfile::tempdir().unwrap();
+        let traces_dir = foundry_sdk::test_support::MemoryDir::new();
+        let audits_dir = foundry_sdk::test_support::MemoryDir::new();
         let tw = make_trace_writer(traces_dir.path());
 
         let block = summary_block(tw, audits_dir.path());
@@ -1795,8 +1800,8 @@ mod tests {
 
         #[tokio::test]
         async fn the_summary_reports_drift_up_top_and_details_per_project() {
-            let traces_dir = tempfile::tempdir().unwrap();
-            let audits_dir = tempfile::tempdir().unwrap();
+            let traces_dir = foundry_sdk::test_support::MemoryDir::new();
+            let audits_dir = foundry_sdk::test_support::MemoryDir::new();
             let tw = make_trace_writer(traces_dir.path());
             let before = classified(
                 ClassificationPhase::Before,
@@ -1884,7 +1889,7 @@ mod tests {
 
         #[test]
         fn a_review_plan_is_not_a_summary_trigger() {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = foundry_sdk::test_support::MemoryDir::new();
             let block = summary_block(make_trace_writer(dir.path()), dir.path());
             let review = Event::new(
                 EventType::MajorUpgradesPlanned,

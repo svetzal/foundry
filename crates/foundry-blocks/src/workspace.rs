@@ -409,7 +409,7 @@ pub(crate) async fn preserve(
     }
 
     let dir = foundry_sdk::paths::preserved_dir().join(project);
-    std::fs::create_dir_all(&dir)?;
+    foundry_sdk::files::create_dir_all(&dir)?;
     let bundle = dir.join(format!("{}.bundle", branch.replace('/', "-")));
     let bundle_text = bundle.to_string_lossy().to_string();
     // Record HEAD alongside the branch. A bundle carrying only

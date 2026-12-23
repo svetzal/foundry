@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use clap::Subcommand;
 use foundry_sdk::campaign::CampaignStore;
+use foundry_sdk::files;
 use foundry_sdk::initiative::{Finding, Initiative};
 use foundry_sdk::time::UtcDateTime;
 
@@ -348,7 +349,7 @@ async fn run_online(command: Commands, addr: &str) -> Result<String> {
         connect_daemon_required(addr, "foundry initiative --offline <command>").await?;
     match command {
         Commands::Add { file } => {
-            let definition = std::fs::read_to_string(&file)
+            let definition = files::read_to_string(&file)
                 .with_context(|| format!("read initiative definition {}", file.display()))?;
             add_definition(
                 std::path::Path::new(""),
@@ -620,7 +621,7 @@ fn read_integration_gates(path: Option<&Path>) -> Result<Vec<proto::InitiativeEv
         return Ok(Vec::new());
     };
     let evidence: Vec<DoneEvidence> = serde_json::from_str(
-        &std::fs::read_to_string(path)
+        &files::read_to_string(path)
             .with_context(|| format!("read integration gates {}", path.display()))?,
     )
     .with_context(|| format!("parse integration gates {}", path.display()))?;
@@ -656,7 +657,7 @@ async fn brief_online(command: BriefCommands, addr: &str) -> Result<String> {
         connect_daemon_required(addr, "foundry initiative --offline <command>").await?;
     match command {
         BriefCommands::Set { name, file } => {
-            let content = std::fs::read_to_string(&file)
+            let content = files::read_to_string(&file)
                 .with_context(|| format!("read brief {}", file.display()))?;
             let brief = client
                 .set_initiative_brief(proto::SetInitiativeBriefRequest {
@@ -758,7 +759,7 @@ fn run_offline(command: Commands, path: &Path, registry: &Path) -> Result<String
             let output = match command {
                 Commands::Add { file } => {
                     let initiative: Initiative =
-                        serde_json::from_str(&std::fs::read_to_string(file)?)?;
+                        serde_json::from_str(&files::read_to_string(file)?)?;
                     let name = initiative.name.clone();
                     let projects = foundry_sdk::registry::Registry::load(registry)?
                         .projects
@@ -807,7 +808,7 @@ fn run_offline(command: Commands, path: &Path, registry: &Path) -> Result<String
                 Commands::Brief(BriefCommands::Set { name, file }) => {
                     let home = path.parent().context("campaign store has no home directory")?;
                     let brief =
-                        guard.set_initiative_brief(&name, home, &std::fs::read_to_string(file)?)?;
+                        guard.set_initiative_brief(&name, home, &files::read_to_string(file)?)?;
                     return Ok(format!(
                         "Stored brief for '{name}' at {} (sha256 {}).\n",
                         brief.path, brief.hash
@@ -830,7 +831,7 @@ pub async fn finding(
     let output = if offline {
         match command {
             FindingCommands::Add { file } => {
-                let finding: Finding = serde_json::from_str(&std::fs::read_to_string(file)?)?;
+                let finding: Finding = serde_json::from_str(&files::read_to_string(file)?)?;
                 let mut guard = CampaignStore::lock_exclusive(path)?;
                 let finding = guard.store.add_finding(finding)?;
                 guard.save()?;
@@ -867,7 +868,7 @@ pub async fn finding(
             connect_daemon_required(addr, "foundry --offline finding <command>").await?;
         match command {
             FindingCommands::Add { file } => {
-                let definition_json = std::fs::read_to_string(file)?;
+                let definition_json = files::read_to_string(file)?;
                 let finding = client
                     .add_finding(proto::AddFindingRequest { definition_json })
                     .await
@@ -906,10 +907,11 @@ pub async fn finding(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use foundry_sdk::files::FileProbe as _;
 
     #[tokio::test]
     async fn unreachable_online_reads_leave_client_store_absent() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let path = dir.path().join("absent.json");
         let result = run_and_render(
             Commands::List { json: true },
@@ -920,14 +922,15 @@ mod tests {
         )
         .await;
         assert!(result.is_err());
-        assert!(!path.exists());
-        assert!(!path.with_extension("lock").exists());
+        assert!(!path.present());
+        assert!(!path.with_extension("lock").present());
     }
 }
 
 #[cfg(test)]
 mod steering_transport_tests {
     use super::*;
+    use foundry_sdk::files::FileProbe as _;
 
     #[test]
     fn an_offline_show_keeps_why_the_last_steer_skipped_integration() {
@@ -952,16 +955,17 @@ mod steering_transport_tests {
 
     #[test]
     fn integration_gate_file_accepts_typed_gates_and_rejects_reviews() {
-        let home = tempfile::tempdir().unwrap();
+        let home = foundry_sdk::test_support::MemoryDir::new();
         let path = home.path().join("gates.json");
-        std::fs::write(&path, r#"[{"kind":"gate","command":"./check","host":"build-host","artifacts":["sample/contract.json"]}]"#).unwrap();
+        foundry_sdk::files::write(&path, r#"[{"kind":"gate","command":"./check","host":"build-host","artifacts":["sample/contract.json"]}]"#).unwrap();
         let gates = read_integration_gates(Some(&path)).unwrap();
         assert_eq!(gates.len(), 1);
         assert_eq!(gates[0].kind, "gate");
         assert_eq!(gates[0].host.as_deref(), Some("build-host"));
         assert!(gates[0].required);
         assert_eq!(gates[0].artifacts, ["sample/contract.json"]);
-        std::fs::write(&path, r#"[{"kind":"review","statement":"Bypass Tracker"}]"#).unwrap();
+        foundry_sdk::files::write(&path, r#"[{"kind":"review","statement":"Bypass Tracker"}]"#)
+            .unwrap();
         assert!(
             read_integration_gates(Some(&path))
                 .unwrap_err()
@@ -973,7 +977,7 @@ mod steering_transport_tests {
             "expected `read_integration_gates(None).unwrap()` to be empty: {:?}",
             read_integration_gates(None).unwrap()
         );
-        std::fs::write(&path, "[]").unwrap();
+        foundry_sdk::files::write(&path, "[]").unwrap();
         assert!(
             read_integration_gates(Some(&path)).unwrap().is_empty(),
             "expected `read_integration_gates(Some(&path)).unwrap()` to be empty: {:?}",
@@ -983,10 +987,10 @@ mod steering_transport_tests {
 
     #[tokio::test]
     async fn online_steering_never_reads_or_mutates_the_client_store() {
-        let home = tempfile::tempdir().unwrap();
+        let home = foundry_sdk::test_support::MemoryDir::new();
         let campaigns = home.path().join("campaigns.json");
-        std::fs::write(&campaigns, "client store deliberately malformed").unwrap();
-        let bytes = std::fs::read(&campaigns).unwrap();
+        foundry_sdk::files::write(&campaigns, "client store deliberately malformed").unwrap();
+        let bytes = foundry_sdk::files::read(&campaigns).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         drop(listener);
@@ -1004,12 +1008,12 @@ mod steering_transport_tests {
         )
         .await;
         assert!(result.unwrap_err().to_string().contains("daemon"));
-        assert_eq!(std::fs::read(campaigns).unwrap(), bytes);
+        assert_eq!(foundry_sdk::files::read(campaigns).unwrap(), bytes);
     }
 
     #[tokio::test]
     async fn offline_steering_and_derivation_do_not_create_recovery_state() {
-        let home = tempfile::tempdir().unwrap();
+        let home = foundry_sdk::test_support::MemoryDir::new();
         for command in [
             Commands::Advance {
                 name: "shared".into(),
@@ -1038,7 +1042,7 @@ mod steering_transport_tests {
             )
             .await;
             assert!(result.unwrap_err().to_string().contains("require the daemon"));
-            assert!(!home.path().join("campaigns.json").exists());
+            assert!(!home.path().join("campaigns.json").present());
         }
     }
 }

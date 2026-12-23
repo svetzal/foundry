@@ -30,6 +30,10 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/in_process.rs"]
+mod in_process;
+
+use foundry_sdk::files::FileProbe as _;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
@@ -45,18 +49,12 @@ use foundry_sdk::registry::Registry;
 use foundry_sdk::sentinel::SentinelStore;
 use foundry_sdk::task_block::{BlockKind, TaskBlock, TaskBlockResult};
 use foundryd::{
-    proto::{
-        CancelCampaignRequest, EmitRequest, foundry_client::FoundryClient,
-        foundry_server::FoundryServer,
-    },
+    proto::{CancelCampaignRequest, EmitRequest},
     service::{FoundryService, RuntimeContext, StoreConfig},
     trace_store::TraceStore,
     workflow_tracker::WorkflowTracker,
 };
-use tempfile::TempDir;
 use tokio::sync::{Notify, broadcast};
-use tokio_stream::wrappers::TcpListenerStream;
-use tonic::transport::Server;
 
 const CAMPAIGN: &str = "long-runner";
 
@@ -146,7 +144,7 @@ impl TaskBlock for HoldStoreLock {
 struct Harness {
     service: FoundryService,
     /// Held so the temporary directory outlives the test.
-    _tmp: TempDir,
+    _tmp: tempfile::TempDir,
 }
 
 fn make_harness(block: Box<dyn TaskBlock>, store_path: &std::path::Path) -> Harness {
@@ -155,7 +153,7 @@ fn make_harness(block: Box<dyn TaskBlock>, store_path: &std::path::Path) -> Harn
     engine.register(block);
     let engine = Arc::new(engine);
 
-    let tmp = tempfile::tempdir().expect("tempdir");
+    let tmp = tempfile::tempdir().unwrap();
     let trace_writer =
         Arc::new(TraceWriter::new(tmp.path().to_str().expect("trace dir must be UTF-8")));
     let trace_store = Arc::new(TraceStore::with_trace_writer(
@@ -246,18 +244,8 @@ fn campaign_root() -> EmitRequest {
     }
 }
 
-async fn start_server(service: FoundryService) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let port = listener.local_addr().expect("local addr").port();
-    tokio::spawn(async move {
-        Server::builder()
-            .add_service(FoundryServer::new(service))
-            .serve_with_incoming(TcpListenerStream::new(listener))
-            .await
-            .expect("gRPC server error");
-    });
-    tokio::task::yield_now().await;
-    format!("http://127.0.0.1:{port}")
+fn start_server(service: FoundryService) -> String {
+    in_process::serve(service)
 }
 
 fn cancel_now(name: &str) -> CancelCampaignRequest {
@@ -297,7 +285,7 @@ async fn wait_for<F: Fn() -> bool>(label: &str, timeout: Duration, condition: F)
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_now_kills_the_running_agent_process() {
-    let tmp = tempfile::tempdir().expect("tempdir");
+    let tmp = tempfile::tempdir().unwrap();
     let store_path = tmp.path().join("campaigns.json");
     let pidfile = tmp.path().join("agent.pid");
     seed_active_campaign(&store_path);
@@ -308,15 +296,18 @@ async fn cancel_now_kills_the_running_agent_process() {
         }),
         &store_path,
     );
-    let addr = start_server(harness.service).await;
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let addr = start_server(harness.service);
+    let mut client = in_process::connect(addr);
     client.emit(campaign_root()).await.expect("emit the campaign root");
 
     assert!(
-        wait_for("the subprocess to start", Duration::from_secs(10), || pidfile.exists()).await,
+        wait_for("the subprocess to start", Duration::from_secs(10), || pidfile.present()).await,
         "the block never spawned its subprocess"
     );
-    let pid = std::fs::read_to_string(&pidfile).expect("read pidfile").trim().to_string();
+    let pid = foundry_sdk::files::read_to_string(&pidfile)
+        .expect("read pidfile")
+        .trim()
+        .to_string();
     assert!(is_alive(&pid), "precondition: the subprocess must be running, pid {pid}");
 
     client
@@ -345,7 +336,7 @@ async fn cancel_now_kills_the_running_agent_process() {
 /// timeout is the real assertion.
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_now_reclaims_the_store_lock_held_by_the_aborted_task() {
-    let tmp = tempfile::tempdir().expect("tempdir");
+    let tmp = tempfile::tempdir().unwrap();
     let store_path = tmp.path().join("campaigns.json");
     seed_active_campaign(&store_path);
 
@@ -357,8 +348,8 @@ async fn cancel_now_reclaims_the_store_lock_held_by_the_aborted_task() {
         }),
         &store_path,
     );
-    let addr = start_server(harness.service).await;
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let addr = start_server(harness.service);
+    let mut client = in_process::connect(addr);
 
     let waiter = holding.notified();
     client.emit(campaign_root()).await.expect("emit the campaign root");

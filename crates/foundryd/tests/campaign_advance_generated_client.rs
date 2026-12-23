@@ -21,6 +21,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/in_process.rs"]
+mod in_process;
+
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -33,26 +36,28 @@ use foundry_sdk::event::{Event, EventType};
 use foundry_sdk::registry::Registry;
 use foundry_sdk::sentinel::SentinelStore;
 use foundryd::{
-    proto::{AdvanceCampaignRequest, foundry_client::FoundryClient, foundry_server::FoundryServer},
+    proto::AdvanceCampaignRequest,
     service::{FoundryService, RuntimeContext, StoreConfig},
     trace_store::TraceStore,
     workflow_tracker::WorkflowTracker,
 };
-use tempfile::{NamedTempFile, TempDir};
 use tokio::sync::{Notify, broadcast};
-use tokio_stream::wrappers::TcpListenerStream;
 use tonic::Code;
-use tonic::transport::Server;
 
 // ── Test harness ─────────────────────────────────────────────────────────────
 
 /// Construct a `FoundryService` backed by temporary files and return a
 /// broadcast receiver so tests can observe emitted events.
-fn make_service() -> (FoundryService, NamedTempFile, broadcast::Receiver<Event>, TempDir) {
+fn make_service() -> (
+    FoundryService,
+    foundry_sdk::test_support::MemoryFile,
+    broadcast::Receiver<Event>,
+    foundry_sdk::test_support::MemoryDir,
+) {
     let (event_tx, rx) = broadcast::channel(64);
     let engine = Arc::new(Engine::new().with_event_broadcaster(event_tx.clone()));
 
-    let tmp_traces = tempfile::tempdir().expect("tempdir for traces");
+    let tmp_traces = foundry_sdk::test_support::MemoryDir::new();
     let trace_writer =
         Arc::new(TraceWriter::new(tmp_traces.path().to_str().expect("trace dir must be UTF-8")));
     let trace_store = Arc::new(TraceStore::with_trace_writer(
@@ -65,12 +70,12 @@ fn make_service() -> (FoundryService, NamedTempFile, broadcast::Receiver<Event>,
         projects: vec![],
     }));
 
-    let tmp_registry = NamedTempFile::new().expect("tempfile for registry");
+    let tmp_registry = foundry_sdk::test_support::MemoryFile::new();
     let registry_path = tmp_registry.path().to_path_buf();
-    let tmp_campaigns = NamedTempFile::new().expect("tempfile for campaigns");
+    let tmp_campaigns = foundry_sdk::test_support::MemoryFile::new();
     let campaigns_path = tmp_campaigns.path().to_path_buf();
     let sentinels = Arc::new(RwLock::new(SentinelStore::default_seed()));
-    let tmp_sentinels = NamedTempFile::new().expect("tempfile for sentinels");
+    let tmp_sentinels = foundry_sdk::test_support::MemoryFile::new();
     let sentinels_path = tmp_sentinels.path().to_path_buf();
     let scheduler_reload = Arc::new(Notify::new());
 
@@ -96,7 +101,7 @@ fn make_service() -> (FoundryService, NamedTempFile, broadcast::Receiver<Event>,
     (service, tmp_campaigns, rx, tmp_traces)
 }
 
-fn seed_campaign(tmp: &NamedTempFile, campaign: Campaign) {
+fn seed_campaign(tmp: &foundry_sdk::test_support::MemoryFile, campaign: Campaign) {
     CampaignStore {
         findings: vec![],
         initiatives: vec![],
@@ -166,21 +171,8 @@ fn completed_campaign(name: &str) -> Campaign {
     }
 }
 
-async fn start_server(service: FoundryService) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind ephemeral port");
-    let port = listener.local_addr().expect("local addr").port();
-    let incoming = TcpListenerStream::new(listener);
-
-    tokio::spawn(async move {
-        Server::builder()
-            .add_service(FoundryServer::new(service))
-            .serve_with_incoming(incoming)
-            .await
-            .expect("gRPC server error");
-    });
-    tokio::task::yield_now().await;
-
-    format!("http://127.0.0.1:{port}")
+fn start_server(service: FoundryService) -> String {
+    in_process::serve(service)
 }
 
 /// Drain all pending events from the receiver and assert that none of them are
@@ -210,13 +202,13 @@ fn assert_no_advance_event_dispatched(rx: &mut broadcast::Receiver<Event>) {
 ///
 /// An implementation that returns a blank or post-mutation detail, or that
 /// dispatches a different event type, will fail one of these assertions.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn generated_client_advance_active_returns_pre_advance_state_and_dispatches_event() {
     let (service, tmp_campaigns, mut rx, _tmp_traces) = make_service();
     seed_campaign(&tmp_campaigns, active_campaign("c"));
-    let addr = start_server(service).await;
+    let addr = start_server(service);
 
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let mut client = in_process::connect(addr);
     let response = client
         .advance_campaign(AdvanceCampaignRequest {
             name: "c".to_string(),
@@ -266,7 +258,7 @@ async fn generated_client_advance_active_returns_pre_advance_state_and_dispatche
 
 /// Exhausting cycle budget still permits formation to assess done evidence.
 /// Manual formation retains the initiative source and exact campaign member.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn initiative_member_at_cycle_limit_can_request_final_assessment_with_initiative_source() {
     let (service, tmp_campaigns, mut rx, _tmp_traces) = make_service();
     seed_campaign(&tmp_campaigns, active_campaign("member"));
@@ -289,8 +281,8 @@ async fn initiative_member_at_cycle_limit_can_request_final_assessment_with_init
         "another cycle must remain forbidden"
     );
     store.save(tmp_campaigns.path()).expect("save initiative");
-    let addr = start_server(service).await;
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let addr = start_server(service);
+    let mut client = in_process::connect(addr);
     let response = client
         .advance_campaign(AdvanceCampaignRequest {
             name: "member".into(),
@@ -331,13 +323,13 @@ async fn initiative_member_at_cycle_limit_can_request_final_assessment_with_init
 /// finalize — leaving the longest-running workflow in the system as the only
 /// one `foundry trace` cannot reconstruct. Observed in production: every
 /// campaign event carried `trace_id: null`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn generated_client_advance_dispatches_a_traceable_root_event() {
     let (service, tmp_campaigns, mut rx, _tmp_traces) = make_service();
     seed_campaign(&tmp_campaigns, active_campaign("c"));
-    let addr = start_server(service).await;
+    let addr = start_server(service);
 
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let mut client = in_process::connect(addr);
     client
         .advance_campaign(AdvanceCampaignRequest {
             name: "c".to_string(),
@@ -399,15 +391,15 @@ async fn generated_client_advance_dispatches_a_traceable_root_event() {
 ///
 /// An implementation that accepts an invalid transition or silently mutates
 /// the store before rejecting will fail one of these assertions.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn generated_client_advance_paused_returns_failed_precondition_store_unchanged_no_event() {
     let (service, tmp_campaigns, mut rx, _tmp_traces) = make_service();
     seed_campaign(&tmp_campaigns, paused_campaign("c"));
 
-    let store_before = std::fs::read(tmp_campaigns.path()).expect("read store before");
-    let addr = start_server(service).await;
+    let store_before = foundry_sdk::files::read(tmp_campaigns.path()).expect("read store before");
+    let addr = start_server(service);
 
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let mut client = in_process::connect(addr);
     let err = client
         .advance_campaign(AdvanceCampaignRequest {
             name: "c".to_string(),
@@ -419,7 +411,7 @@ async fn generated_client_advance_paused_returns_failed_precondition_store_uncha
     assert_eq!(err.code(), Code::FailedPrecondition);
 
     // Store must be byte-identical — no masked partial mutation.
-    let store_after = std::fs::read(tmp_campaigns.path()).expect("read store after");
+    let store_after = foundry_sdk::files::read(tmp_campaigns.path()).expect("read store after");
     assert_eq!(
         store_before, store_after,
         "campaign store must be byte-identical after a rejected advance of a Paused campaign"
@@ -434,15 +426,15 @@ async fn generated_client_advance_paused_returns_failed_precondition_store_uncha
 /// Advancing an Escalated campaign must return `FAILED_PRECONDITION`.
 /// The reloaded store must be byte-identical to before and no
 /// `CampaignAdvanceRequested` event must be broadcast.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn generated_client_advance_escalated_returns_failed_precondition_store_unchanged_no_event() {
     let (service, tmp_campaigns, mut rx, _tmp_traces) = make_service();
     seed_campaign(&tmp_campaigns, escalated_campaign("c"));
 
-    let store_before = std::fs::read(tmp_campaigns.path()).expect("read store before");
-    let addr = start_server(service).await;
+    let store_before = foundry_sdk::files::read(tmp_campaigns.path()).expect("read store before");
+    let addr = start_server(service);
 
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let mut client = in_process::connect(addr);
     let err = client
         .advance_campaign(AdvanceCampaignRequest {
             name: "c".to_string(),
@@ -453,7 +445,7 @@ async fn generated_client_advance_escalated_returns_failed_precondition_store_un
 
     assert_eq!(err.code(), Code::FailedPrecondition);
 
-    let store_after = std::fs::read(tmp_campaigns.path()).expect("read store after");
+    let store_after = foundry_sdk::files::read(tmp_campaigns.path()).expect("read store after");
     assert_eq!(
         store_before, store_after,
         "campaign store must be byte-identical after a rejected advance of an Escalated campaign"
@@ -467,15 +459,15 @@ async fn generated_client_advance_escalated_returns_failed_precondition_store_un
 /// Advancing a Completed campaign must return `FAILED_PRECONDITION`.
 /// The reloaded store must be byte-identical to before and no
 /// `CampaignAdvanceRequested` event must be broadcast.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn generated_client_advance_completed_returns_failed_precondition_store_unchanged_no_event() {
     let (service, tmp_campaigns, mut rx, _tmp_traces) = make_service();
     seed_campaign(&tmp_campaigns, completed_campaign("c"));
 
-    let store_before = std::fs::read(tmp_campaigns.path()).expect("read store before");
-    let addr = start_server(service).await;
+    let store_before = foundry_sdk::files::read(tmp_campaigns.path()).expect("read store before");
+    let addr = start_server(service);
 
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let mut client = in_process::connect(addr);
     let err = client
         .advance_campaign(AdvanceCampaignRequest {
             name: "c".to_string(),
@@ -486,7 +478,7 @@ async fn generated_client_advance_completed_returns_failed_precondition_store_un
 
     assert_eq!(err.code(), Code::FailedPrecondition);
 
-    let store_after = std::fs::read(tmp_campaigns.path()).expect("read store after");
+    let store_after = foundry_sdk::files::read(tmp_campaigns.path()).expect("read store after");
     assert_eq!(
         store_before, store_after,
         "campaign store must be byte-identical after a rejected advance of a Completed campaign"
@@ -503,16 +495,16 @@ async fn generated_client_advance_completed_returns_failed_precondition_store_un
 ///
 /// Using a non-empty store (seeded with a different campaign) distinguishes a
 /// genuine `NOT_FOUND` from a misconfigured empty-store error path.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn generated_client_advance_missing_name_returns_not_found_store_unchanged_no_event() {
     let (service, tmp_campaigns, mut rx, _tmp_traces) = make_service();
     // Seed a different campaign so the store is non-empty but "absent" is genuinely missing.
     seed_campaign(&tmp_campaigns, active_campaign("present"));
 
-    let store_before = std::fs::read(tmp_campaigns.path()).expect("read store before");
-    let addr = start_server(service).await;
+    let store_before = foundry_sdk::files::read(tmp_campaigns.path()).expect("read store before");
+    let addr = start_server(service);
 
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let mut client = in_process::connect(addr);
     let err = client
         .advance_campaign(AdvanceCampaignRequest {
             name: "absent".to_string(),
@@ -523,7 +515,7 @@ async fn generated_client_advance_missing_name_returns_not_found_store_unchanged
 
     assert_eq!(err.code(), Code::NotFound);
 
-    let store_after = std::fs::read(tmp_campaigns.path()).expect("read store after");
+    let store_after = foundry_sdk::files::read(tmp_campaigns.path()).expect("read store after");
     assert_eq!(
         store_before, store_after,
         "campaign store must be byte-identical after a NOT_FOUND advance"
@@ -539,16 +531,16 @@ async fn generated_client_advance_missing_name_returns_not_found_store_unchanged
 ///
 /// Verified for both the `NOT_FOUND` path (missing campaign in a non-empty
 /// store) and the `FAILED_PRECONDITION` path (wrong status transition).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn generated_client_advance_error_messages_do_not_contain_store_path() {
     // ── FAILED_PRECONDITION: advancing a Paused campaign ────────────────────
     {
         let (service, tmp_campaigns, _rx, _tmp_traces) = make_service();
         seed_campaign(&tmp_campaigns, paused_campaign("c"));
         let path_str = tmp_campaigns.path().display().to_string();
-        let addr = start_server(service).await;
+        let addr = start_server(service);
 
-        let mut client = FoundryClient::connect(addr).await.expect("connect");
+        let mut client = in_process::connect(addr);
         let err = client
             .advance_campaign(AdvanceCampaignRequest {
                 name: "c".to_string(),
@@ -569,9 +561,9 @@ async fn generated_client_advance_error_messages_do_not_contain_store_path() {
         let (service, tmp_campaigns, _rx, _tmp_traces) = make_service();
         seed_campaign(&tmp_campaigns, active_campaign("present"));
         let path_str = tmp_campaigns.path().display().to_string();
-        let addr = start_server(service).await;
+        let addr = start_server(service);
 
-        let mut client = FoundryClient::connect(addr).await.expect("connect");
+        let mut client = in_process::connect(addr);
         let err = client
             .advance_campaign(AdvanceCampaignRequest {
                 name: "absent".to_string(),

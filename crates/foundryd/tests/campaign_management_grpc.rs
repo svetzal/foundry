@@ -11,7 +11,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt as _;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -33,7 +32,6 @@ use foundryd::{
     trace_store::TraceStore,
     workflow_tracker::WorkflowTracker,
 };
-use tempfile::{NamedTempFile, TempDir};
 use tokio::sync::{Notify, broadcast};
 use tonic::{Code, Request};
 
@@ -41,11 +39,16 @@ use tonic::{Code, Request};
 
 /// Construct a `FoundryService` backed by temporary files and return a
 /// broadcast receiver so tests can observe emitted events.
-fn make_service() -> (FoundryService, NamedTempFile, broadcast::Receiver<Event>, TempDir) {
+fn make_service() -> (
+    FoundryService,
+    foundry_sdk::test_support::MemoryFile,
+    broadcast::Receiver<Event>,
+    foundry_sdk::test_support::MemoryDir,
+) {
     let (event_tx, rx) = broadcast::channel(64);
     let engine = Arc::new(Engine::new().with_event_broadcaster(event_tx.clone()));
 
-    let tmp_traces = tempfile::tempdir().expect("tempdir for traces");
+    let tmp_traces = foundry_sdk::test_support::MemoryDir::new();
     let trace_writer =
         Arc::new(TraceWriter::new(tmp_traces.path().to_str().expect("trace dir must be UTF-8")));
     let trace_store = Arc::new(TraceStore::with_trace_writer(
@@ -58,12 +61,12 @@ fn make_service() -> (FoundryService, NamedTempFile, broadcast::Receiver<Event>,
         projects: vec![],
     }));
 
-    let tmp_registry = NamedTempFile::new().expect("tempfile for registry");
+    let tmp_registry = foundry_sdk::test_support::MemoryFile::new();
     let registry_path = tmp_registry.path().to_path_buf();
-    let tmp_campaigns = NamedTempFile::new().expect("tempfile for campaigns");
+    let tmp_campaigns = foundry_sdk::test_support::MemoryFile::new();
     let campaigns_path = tmp_campaigns.path().to_path_buf();
     let sentinels = Arc::new(RwLock::new(SentinelStore::default_seed()));
-    let tmp_sentinels = NamedTempFile::new().expect("tempfile for sentinels");
+    let tmp_sentinels = foundry_sdk::test_support::MemoryFile::new();
     let sentinels_path = tmp_sentinels.path().to_path_buf();
     let scheduler_reload = Arc::new(Notify::new());
 
@@ -91,11 +94,11 @@ fn make_service() -> (FoundryService, NamedTempFile, broadcast::Receiver<Event>,
 
 fn make_service_with_campaigns_path(
     campaigns_path: std::path::PathBuf,
-) -> (FoundryService, broadcast::Receiver<Event>, TempDir) {
+) -> (FoundryService, broadcast::Receiver<Event>, foundry_sdk::test_support::MemoryDir) {
     let (event_tx, rx) = broadcast::channel(64);
     let engine = Arc::new(Engine::new().with_event_broadcaster(event_tx.clone()));
 
-    let tmp_traces = tempfile::tempdir().expect("tempdir for traces");
+    let tmp_traces = foundry_sdk::test_support::MemoryDir::new();
     let trace_writer =
         Arc::new(TraceWriter::new(tmp_traces.path().to_str().expect("trace dir must be UTF-8")));
     let trace_store = Arc::new(TraceStore::with_trace_writer(
@@ -108,10 +111,10 @@ fn make_service_with_campaigns_path(
         projects: vec![],
     }));
 
-    let tmp_registry = NamedTempFile::new().expect("tempfile for registry");
+    let tmp_registry = foundry_sdk::test_support::MemoryFile::new();
     let registry_path = tmp_registry.path().to_path_buf();
     let sentinels = Arc::new(RwLock::new(SentinelStore::default_seed()));
-    let tmp_sentinels = NamedTempFile::new().expect("tempfile for sentinels");
+    let tmp_sentinels = foundry_sdk::test_support::MemoryFile::new();
     let sentinels_path = tmp_sentinels.path().to_path_buf();
     let scheduler_reload = Arc::new(Notify::new());
 
@@ -208,7 +211,7 @@ fn cancelled_campaign(name: &str) -> Campaign {
     }
 }
 
-fn write_campaigns(file: &NamedTempFile, campaigns: Vec<Campaign>) {
+fn write_campaigns(file: &foundry_sdk::test_support::MemoryFile, campaigns: Vec<Campaign>) {
     let store = CampaignStore {
         findings: vec![],
         initiatives: vec![],
@@ -218,13 +221,13 @@ fn write_campaigns(file: &NamedTempFile, campaigns: Vec<Campaign>) {
     store.save(file.path()).expect("campaign store should save");
 }
 
-fn write_single(file: &NamedTempFile, campaign: Campaign) {
+fn write_single(file: &foundry_sdk::test_support::MemoryFile, campaign: Campaign) {
     write_campaigns(file, vec![campaign]);
 }
 
 // ── CompleteCampaign ──────────────────────────────────────────────────────────
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn complete_paused_campaign_persists_audit_record_and_emits_terminal_event() {
     let (service, tmp_campaigns, mut rx, _tmp_traces) = make_service();
     let mut campaign = paused_campaign("c", 10);
@@ -280,7 +283,7 @@ async fn complete_paused_campaign_persists_audit_record_and_emits_terminal_event
     assert!(saw_completed, "CampaignCompleted must be broadcast via the engine path");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn complete_requires_non_empty_reason_and_authorized_owner() {
     let (service, tmp_campaigns, _rx, _tmp_traces) = make_service();
     write_single(&tmp_campaigns, paused_campaign("c", 10));
@@ -311,7 +314,7 @@ async fn complete_requires_non_empty_reason_and_authorized_owner() {
 /// completed would write a false evidence claim into the store. This pins the
 /// canonical wording and status code that the CLI's `--offline` path must
 /// reproduce byte-for-byte once its own guard is centralized in the SDK.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn complete_refuses_a_cancelled_campaign() {
     let (service, tmp_campaigns, _rx, _tmp_traces) = make_service();
     write_single(&tmp_campaigns, cancelled_campaign("c"));
@@ -340,9 +343,9 @@ async fn complete_refuses_a_cancelled_campaign() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn complete_persist_failure_returns_internal_keeps_store_bytes_and_emits_no_event() {
-    let campaigns_dir = tempfile::tempdir().expect("campaigns tempdir");
+    let campaigns_dir = foundry_sdk::test_support::MemoryDir::new();
     let campaigns_path = campaigns_dir.path().join("campaigns.json");
     CampaignStore {
         findings: vec![],
@@ -356,13 +359,9 @@ async fn complete_persist_failure_returns_internal_keeps_store_bytes_and_emits_n
         CampaignStore::lock_exclusive(&campaigns_path)
             .expect("create lock file before making directory readonly"),
     );
-    let before = std::fs::read(&campaigns_path).expect("read campaigns before failure");
+    let before = foundry_sdk::files::read(&campaigns_path).expect("read campaigns before failure");
 
-    let mut permissions = std::fs::metadata(campaigns_dir.path())
-        .expect("stat campaigns dir")
-        .permissions();
-    permissions.set_mode(0o555);
-    std::fs::set_permissions(campaigns_dir.path(), permissions).expect("set readonly dir");
+    campaigns_dir.refuse_writes(campaigns_dir.path());
 
     let (service, mut rx, _tmp_traces) = make_service_with_campaigns_path(campaigns_path.clone());
     let err = service
@@ -373,16 +372,15 @@ async fn complete_persist_failure_returns_internal_keeps_store_bytes_and_emits_n
         .await
         .expect_err("persist failure must fail");
 
-    let mut restore = std::fs::metadata(campaigns_dir.path())
-        .expect("stat campaigns dir for restore")
-        .permissions();
-    restore.set_mode(0o755);
-    std::fs::set_permissions(campaigns_dir.path(), restore).expect("restore dir perms");
+    campaigns_dir.accept_writes(campaigns_dir.path());
 
     assert_eq!(err.code(), Code::Internal);
     assert!(err.message().contains("campaign store save failed"));
     assert!(!err.message().contains(&campaigns_path.display().to_string()));
-    assert_eq!(std::fs::read(&campaigns_path).expect("read campaigns after failure"), before);
+    assert_eq!(
+        foundry_sdk::files::read(&campaigns_path).expect("read campaigns after failure"),
+        before
+    );
 
     let stored = CampaignStore::load(&campaigns_path).expect("load store after failure");
     let campaign = stored.find("c").expect("campaign remains present");
@@ -407,7 +405,7 @@ async fn complete_persist_failure_returns_internal_keeps_store_bytes_and_emits_n
 /// Pausing an active campaign must return status=paused in the response AND
 /// persist Paused to the store file. An implementation that only updates
 /// in-memory state without saving will fail the store assertion.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pause_active_campaign_returns_paused_and_persists_to_store() {
     let (service, tmp_campaigns, _rx, _tmp_traces) = make_service();
     write_single(&tmp_campaigns, active_campaign("c"));
@@ -433,7 +431,7 @@ async fn pause_active_campaign_returns_paused_and_persists_to_store() {
 }
 
 /// `PauseCampaign` on a missing campaign must return `NOT_FOUND`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pause_missing_campaign_returns_not_found() {
     let (service, _tmp_campaigns, _rx, _tmp_traces) = make_service();
 
@@ -448,10 +446,11 @@ async fn pause_missing_campaign_returns_not_found() {
 
 /// A malformed campaign store must return `FAILED_PRECONDITION` and the error
 /// message must NOT expose the store file path.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pause_malformed_store_returns_failed_precondition_without_store_path() {
     let (service, tmp_campaigns, _rx, _tmp_traces) = make_service();
-    std::fs::write(tmp_campaigns.path(), b"{ not valid json }").expect("write malformed store");
+    foundry_sdk::files::write(tmp_campaigns.path(), b"{ not valid json }")
+        .expect("write malformed store");
 
     let err = service
         .pause_campaign(Request::new(PauseCampaignRequest {
@@ -470,13 +469,13 @@ async fn pause_malformed_store_returns_failed_precondition_without_store_path() 
 
 /// An unreadable campaign store (directory at the store path) must return
 /// INTERNAL and the error message must NOT expose the store file path.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pause_unreadable_store_returns_internal_without_store_path() {
     let (service, tmp_campaigns, _rx, _tmp_traces) = make_service();
     let store_path = tmp_campaigns.path().to_path_buf();
     // Replace the file with a directory to simulate an unreadable store.
-    std::fs::remove_file(&store_path).expect("remove campaign file");
-    std::fs::create_dir(&store_path).expect("create dir at campaign path");
+    foundry_sdk::files::remove_file(&store_path).expect("remove campaign file");
+    foundry_sdk::files::create_dir(&store_path).expect("create dir at campaign path");
 
     let err = service
         .pause_campaign(Request::new(PauseCampaignRequest {
@@ -493,7 +492,7 @@ async fn pause_unreadable_store_returns_internal_without_store_path() {
     );
 
     // Cleanup.
-    std::fs::remove_dir(&store_path).ok();
+    foundry_sdk::files::remove_dir(&store_path).ok();
 }
 
 // ── pause-while-running preserves pending_run_result ─────────────────────────
@@ -501,7 +500,7 @@ async fn pause_unreadable_store_returns_internal_without_store_path() {
 /// Pausing a campaign that has a `pending_run_result` must not clear or overwrite
 /// it. After a subsequent resume the pending result must still be present and
 /// unconsumed so the `AdvanceCampaign` block can replay it.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pause_preserves_pending_run_result_through_resume() {
     let (service, tmp_campaigns, _rx, _tmp_traces) = make_service();
 
@@ -572,7 +571,7 @@ async fn pause_preserves_pending_run_result_through_resume() {
 // ── ResumeCampaign ─────────────────────────────────────────────────────────────
 
 /// Resuming with `add_cycles=0` must succeed and not change `max_cycles`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn resume_with_add_cycles_zero_sets_active_without_changing_budget() {
     let (service, tmp_campaigns, _rx, _tmp_traces) = make_service();
     let original_max = 10u64;
@@ -597,7 +596,7 @@ async fn resume_with_add_cycles_zero_sets_active_without_changing_budget() {
 /// Resuming with `add_cycles=N` must increase `max_cycles` by exactly N, not 0
 /// and not 2N. An implementation that ignores `add_cycles` or applies it twice will
 /// fail the exact-value assertion.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn resume_with_add_cycles_extends_budget_by_exactly_n() {
     let (service, tmp_campaigns, _rx, _tmp_traces) = make_service();
     let original_max = 10u64;
@@ -632,7 +631,7 @@ async fn resume_with_add_cycles_extends_budget_by_exactly_n() {
 /// A second resume must NOT double-apply `add_cycles`. After the first resume
 /// the campaign is Active, so a second resume returns `FAILED_PRECONDITION`
 /// (invalid transition), and `max_cycles` remains exactly original + `first_add`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn second_resume_does_not_double_apply_add_cycles() {
     let (service, tmp_campaigns, _rx, _tmp_traces) = make_service();
     write_single(&tmp_campaigns, paused_campaign("c", 10));
@@ -666,7 +665,7 @@ async fn second_resume_does_not_double_apply_add_cycles() {
 }
 
 /// Resuming without an `authorized_by` owner must return `FAILED_PRECONDITION`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn resume_without_authorized_by_returns_failed_precondition() {
     let (service, tmp_campaigns, _rx, _tmp_traces) = make_service();
     let mut campaign = paused_campaign("c", 10);
@@ -684,7 +683,7 @@ async fn resume_without_authorized_by_returns_failed_precondition() {
 }
 
 /// `add_cycles` that would overflow `u64` must return `FAILED_PRECONDITION`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn resume_with_overflowing_add_cycles_returns_failed_precondition() {
     let (service, tmp_campaigns, _rx, _tmp_traces) = make_service();
     // Set max_cycles to u64::MAX so any add > 0 overflows.
@@ -701,7 +700,7 @@ async fn resume_with_overflowing_add_cycles_returns_failed_precondition() {
 }
 
 /// `ResumeCampaign` on a missing campaign must return `NOT_FOUND`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn resume_missing_campaign_returns_not_found() {
     let (service, _tmp_campaigns, _rx, _tmp_traces) = make_service();
 
@@ -717,10 +716,10 @@ async fn resume_missing_campaign_returns_not_found() {
 
 /// A malformed store on `ResumeCampaign` must return `FAILED_PRECONDITION` without
 /// exposing the store path.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn resume_malformed_store_returns_failed_precondition_without_store_path() {
     let (service, tmp_campaigns, _rx, _tmp_traces) = make_service();
-    std::fs::write(tmp_campaigns.path(), b"{ bad json }").expect("write");
+    foundry_sdk::files::write(tmp_campaigns.path(), b"{ bad json }").expect("write");
 
     let err = service
         .resume_campaign(Request::new(ResumeCampaignRequest {
@@ -740,12 +739,12 @@ async fn resume_malformed_store_returns_failed_precondition_without_store_path()
 
 /// An unreadable store on `ResumeCampaign` must return `INTERNAL` without exposing
 /// the store path.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn resume_unreadable_store_returns_internal_without_store_path() {
     let (service, tmp_campaigns, _rx, _tmp_traces) = make_service();
     let store_path = tmp_campaigns.path().to_path_buf();
-    std::fs::remove_file(&store_path).expect("remove");
-    std::fs::create_dir(&store_path).expect("create dir");
+    foundry_sdk::files::remove_file(&store_path).expect("remove");
+    foundry_sdk::files::create_dir(&store_path).expect("create dir");
 
     let err = service
         .resume_campaign(Request::new(ResumeCampaignRequest {
@@ -762,7 +761,7 @@ async fn resume_unreadable_store_returns_internal_without_store_path() {
         err.message()
     );
 
-    std::fs::remove_dir(&store_path).ok();
+    foundry_sdk::files::remove_dir(&store_path).ok();
 }
 
 // ── AdvanceCampaign ───────────────────────────────────────────────────────────
@@ -770,7 +769,7 @@ async fn resume_unreadable_store_returns_internal_without_store_path() {
 /// Advancing an active campaign must dispatch a `CampaignAdvanceRequested` event
 /// and return the current campaign state.  The advance itself is asynchronous;
 /// we verify the event was broadcast, not the outcome.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn advance_active_campaign_dispatches_event_and_returns_current_state() {
     let (service, tmp_campaigns, mut rx, _tmp_traces) = make_service();
     write_single(&tmp_campaigns, active_campaign("c"));
@@ -806,7 +805,7 @@ async fn advance_active_campaign_dispatches_event_and_returns_current_state() {
 
 /// Advancing a paused campaign must return `FAILED_PRECONDITION` (invalid
 /// transition).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn advance_paused_campaign_returns_failed_precondition() {
     let (service, tmp_campaigns, _rx, _tmp_traces) = make_service();
     write_single(&tmp_campaigns, paused_campaign("c", 10));
@@ -822,7 +821,7 @@ async fn advance_paused_campaign_returns_failed_precondition() {
 }
 
 /// Advancing an escalated campaign must return `FAILED_PRECONDITION`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn advance_escalated_campaign_returns_failed_precondition() {
     let (service, tmp_campaigns, _rx, _tmp_traces) = make_service();
     let mut campaign = active_campaign("c");
@@ -840,7 +839,7 @@ async fn advance_escalated_campaign_returns_failed_precondition() {
 }
 
 /// Advancing a completed campaign must return `FAILED_PRECONDITION`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn advance_completed_campaign_returns_failed_precondition() {
     let (service, tmp_campaigns, _rx, _tmp_traces) = make_service();
     let mut campaign = active_campaign("c");
@@ -858,7 +857,7 @@ async fn advance_completed_campaign_returns_failed_precondition() {
 }
 
 /// `AdvanceCampaign` on a missing campaign must return `NOT_FOUND`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn advance_missing_campaign_returns_not_found() {
     let (service, _tmp_campaigns, _rx, _tmp_traces) = make_service();
 
@@ -878,7 +877,7 @@ async fn advance_missing_campaign_returns_not_found() {
 /// persist without a lost update.  The exclusive file lock ensures each
 /// read-modify-write sees the latest state; without it, the second save would
 /// clobber the first (reverting the earlier campaign to Active).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn concurrent_lifecycle_ops_on_different_campaigns_no_lost_update() {
     let (service, tmp_campaigns, _rx, _tmp_traces) = make_service();
     write_campaigns(

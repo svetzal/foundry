@@ -85,6 +85,7 @@ fn render_full_document(date: &str, composed: &CommitSummaryCompletedPayload) ->
 #[cfg(test)]
 mod tests {
     use foundry_sdk::event::EventType;
+    use foundry_sdk::files::FileProbe as _;
 
     use super::*;
 
@@ -130,7 +131,7 @@ mod tests {
 
     #[tokio::test]
     async fn full_throttle_writes_dated_file_and_emits_path() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let block = WriteCommitDigest::new(dir.path());
         let payload = composed(2, 1, "## Alpha\n- one (aaa)\n- two (bbb)\n");
         let result = block.execute(&trigger(&payload, Throttle::Full)).await.unwrap();
@@ -138,7 +139,7 @@ mod tests {
         assert!(out.success);
         let expected = today_path(dir.path());
         assert_eq!(out.digest_path.as_deref(), Some(expected.to_string_lossy().as_ref()));
-        let contents = std::fs::read_to_string(&expected).unwrap();
+        let contents = foundry_sdk::files::read_to_string(&expected).unwrap();
         assert!(contents.starts_with("# Commit Digest — "));
         assert!(contents.contains("## Alpha"));
         assert!(contents.contains("2 commits across 1 project"));
@@ -146,23 +147,23 @@ mod tests {
 
     #[tokio::test]
     async fn dry_run_skips_file_write_but_emits_completion() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let block = WriteCommitDigest::new(dir.path());
         let payload = composed(2, 1, "body");
         let result = block.execute(&trigger(&payload, Throttle::DryRun)).await.unwrap();
         let out: CommitDigestCompletedPayload = result.events[0].parse_payload().unwrap();
         assert!(out.success, "dry-run is still a clean chain completion");
         assert!(out.digest_path.is_none());
-        assert!(!today_path(dir.path()).exists(), "dry-run must not write the file");
+        assert!(!today_path(dir.path()).present(), "dry-run must not write the file");
     }
 
     #[tokio::test]
     async fn unwritable_directory_emits_failure_completion() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         // Place the digests dir at a path whose parent exists but is a file
-        // (cannot become a directory) — std::fs::create_dir_all will fail.
+        // (cannot become a directory) — foundry_sdk::files::create_dir_all will fail.
         let parent = dir.path().join("blocker");
-        std::fs::write(&parent, b"i am a file").unwrap();
+        foundry_sdk::files::write(&parent, b"i am a file").unwrap();
         let unwritable = parent.join("nested-dir");
         let block = WriteCommitDigest::new(&unwritable);
         let payload = composed(1, 1, "body");

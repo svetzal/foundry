@@ -675,7 +675,7 @@ mod tests {
     }
 
     struct Harness {
-        dir: tempfile::TempDir,
+        dir: foundry_sdk::test_support::MemoryDir,
         watcher: TrunkCiWatcher,
         gateway: Arc<FakeTrunkCiGateway>,
         advanced: Arc<Mutex<Vec<String>>>,
@@ -685,7 +685,7 @@ mod tests {
 
     impl Harness {
         fn new(items: Vec<WorkItem>) -> Self {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = foundry_sdk::test_support::MemoryDir::new();
             let ledger = dir.path().join("work-items.json");
             WorkItemStore { version: 1, items }.save(&ledger).expect("seed ledger");
             let (event_tx, events) = broadcast::channel(256);
@@ -750,7 +750,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_red_run_records_every_failed_runs_jobs_and_the_first_runs_log_tail() {
         let mut h = Harness::new(vec![landed("wi_a", "alpha", "aaaaaaa1")]);
         h.gateway.set_runs(
@@ -787,7 +787,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_watch_that_concluded_is_not_asked_about_again() {
         let h = Harness::new(vec![landed("wi_a", "alpha", "aaaaaaa1")]);
         h.gateway
@@ -819,7 +819,7 @@ mod tests {
         (h, follow_up)
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_branch_someone_else_turned_green_settles_its_red_follow_up() {
         let (mut h, follow_up) = red_main().await;
         h.gateway.set_branch_runs(
@@ -845,7 +845,7 @@ mod tests {
         assert_eq!(h.gateway.calls().len(), asked, "nothing red, nothing to ask");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_red_branch_is_asked_about_once_per_interval_and_again_after_a_fault() {
         let (h, follow_up) = red_main().await;
         h.gateway.fail_branch_runs("main", "gh: rate limited");
@@ -873,7 +873,7 @@ mod tests {
         assert_eq!(asked(&h), 2);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_red_run_older_than_the_listing_is_read_from_its_own_commit() {
         let (h, follow_up) = red_main().await;
         h.gateway.set_branch_runs("main", vec![on_main(200, "bbbbbbb2", "success")]);
@@ -881,7 +881,7 @@ mod tests {
         assert_eq!(h.watcher.tick().await.settled[0].id, follow_up);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_follow_up_the_owner_closed_is_neither_asked_about_nor_settled() {
         let (h, follow_up) = red_main().await;
         let ledger = h.dir.path().join("work-items.json");
@@ -902,7 +902,7 @@ mod tests {
         assert!(!h.gateway.calls().contains(&"branch o/r main".to_string()));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_pending_watch_reports_its_next_grace_or_limit_deadline() {
         let h = Harness::new(vec![landed("wi_a", "alpha", "aaaaaaa1")]);
 
@@ -913,7 +913,7 @@ mod tests {
         assert_eq!(h.watcher.tick().await.next_deadline, Some(at(120)));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_stood_down_campaign_is_asked_to_advance_once_when_nothing_is_pending() {
         let awaiting = awaiting_reason("aaaaaaa1", "wi_a");
         let h = Harness::new(vec![

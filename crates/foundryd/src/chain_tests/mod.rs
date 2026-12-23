@@ -17,3 +17,13 @@ mod prompt_chain_test;
 mod release_chain_test;
 mod strategic_chain_test;
 mod work_ledger_test;
+
+/// The generated client over the real service, without a socket: requests are
+/// encoded, routed and decoded as they are over TCP.
+type InProcessClient = crate::proto::foundry_client::FoundryClient<
+    crate::proto::foundry_server::FoundryServer<crate::service::FoundryService>,
+>;
+
+fn in_process_client(service: crate::service::FoundryService) -> InProcessClient {
+    InProcessClient::new(crate::proto::foundry_server::FoundryServer::new(service))
+}

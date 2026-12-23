@@ -474,9 +474,9 @@ async fn triage_below_threshold_rejection_stops_chain_as_success() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn gate_verification_retry_loop() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("CHARTER.md"), "a".repeat(100)).unwrap();
-    std::fs::write(
+    let dir = foundry_sdk::test_support::MemoryDir::new();
+    foundry_sdk::files::write(dir.path().join("CHARTER.md"), "a".repeat(100)).unwrap();
+    foundry_sdk::files::write(
         dir.path().join(".hone-gates.json"),
         r#"{"gates":[{"name":"test","command":"cargo test","required":true}]}"#,
     )

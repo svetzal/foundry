@@ -17,6 +17,7 @@
 //! the advisory resurfaces as a live finding so the decision is re-evaluated
 //! rather than silently surviving forever.
 
+use crate::files::FileProbe as _;
 use std::path::Path;
 
 use jiff::civil::Date;
@@ -153,10 +154,10 @@ impl SupplyChainAllowlist {
 /// error — it returns an empty allowlist.
 pub fn read_allowlist(project_dir: &Path) -> Result<SupplyChainAllowlist, StoreError> {
     let path = project_dir.join(SUPPLY_CHAIN_ALLOW_FILE);
-    if !path.exists() {
+    if !path.present() {
         return Ok(SupplyChainAllowlist::default());
     }
-    let contents = std::fs::read_to_string(&path).map_err(|source| StoreError::Io {
+    let contents = crate::files::read_to_string(&path).map_err(|source| StoreError::Io {
         path: path.clone(),
         source,
     })?;
@@ -298,7 +299,7 @@ mod tests {
 
     #[test]
     fn read_allowlist_missing_returns_empty() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::MemoryDir::new();
         let list = read_allowlist(dir.path()).unwrap();
         assert!(list.allowed.is_empty());
         assert_eq!(list.version, 1);
@@ -306,8 +307,8 @@ mod tests {
 
     #[test]
     fn read_allowlist_valid_file() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
+        let dir = crate::test_support::MemoryDir::new();
+        crate::files::write(
             dir.path().join(SUPPLY_CHAIN_ALLOW_FILE),
             r#"{"version":1,"allowed":[{"cve":"CVE-2026-1234","reason":"dev only","expires":"2026-09-01"}]}"#,
         )
@@ -320,8 +321,8 @@ mod tests {
 
     #[test]
     fn read_allowlist_malformed_returns_error() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(SUPPLY_CHAIN_ALLOW_FILE), "not json").unwrap();
+        let dir = crate::test_support::MemoryDir::new();
+        crate::files::write(dir.path().join(SUPPLY_CHAIN_ALLOW_FILE), "not json").unwrap();
         let err = read_allowlist(dir.path()).unwrap_err();
         assert!(format!("{err:#}").contains("malformed JSON"));
     }

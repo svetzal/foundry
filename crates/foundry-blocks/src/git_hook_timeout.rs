@@ -307,12 +307,12 @@ mod tests {
     }
 
     fn write_gates(dir: &Path, gates: &serde_json::Value) {
-        std::fs::write(dir.join(".hone-gates.json"), gates.to_string()).unwrap();
+        foundry_sdk::files::write(dir.join(".hone-gates.json"), gates.to_string()).unwrap();
     }
 
     #[test]
     fn a_tree_counts_only_its_required_gates() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         write_gates(
             dir.path(),
             &serde_json::json!({"gates": [
@@ -330,7 +330,7 @@ mod tests {
 
     #[test]
     fn a_tree_without_a_gate_file_gets_the_floor() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
 
         let timeout = GitHookTimeout::for_tree(dir.path());
 
@@ -340,8 +340,8 @@ mod tests {
 
     #[test]
     fn a_tree_with_an_unreadable_gate_file_gets_the_floor_and_says_why() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(".hone-gates.json"), "not json").unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(dir.path().join(".hone-gates.json"), "not json").unwrap();
 
         let timeout = GitHookTimeout::for_tree(dir.path());
 

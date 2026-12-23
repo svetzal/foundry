@@ -1,3 +1,4 @@
+use foundry_sdk::files::FileProbe as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -41,7 +42,7 @@ fn proof_evidence(scratch: Option<&Path>) -> Option<String> {
     let scratch = scratch?;
     scratch
         .join(PROOF_FILE)
-        .is_file()
+        .is_present_file()
         .then(|| scratch.to_string_lossy().into_owned())
 }
 
@@ -941,6 +942,7 @@ impl TaskBlock for FinalizeTask {
 
 #[cfg(test)]
 mod tests {
+    use foundry_sdk::files::FileProbe as _;
     use std::path::Path;
     use std::pin::Pin;
     use std::process::Command;
@@ -1108,7 +1110,7 @@ mod tests {
         git(dir, &["init", "-b", "main", checkout.to_str().unwrap()]);
         git(&checkout, &["config", "user.email", "foundry-test@example.com"]);
         git(&checkout, &["config", "user.name", "Foundry Test"]);
-        std::fs::write(checkout.join("README.md"), "base\n").unwrap();
+        foundry_sdk::files::write(checkout.join("README.md"), "base\n").unwrap();
         git(&checkout, &["add", "README.md"]);
         git(&checkout, &["commit", "-m", "initial"]);
         git(&checkout, &["remote", "add", "origin", &remote_url]);
@@ -1130,7 +1132,7 @@ mod tests {
                 "main",
             ],
         );
-        std::fs::write(worktree.join("README.md"), "base\nconverging slice\n").unwrap();
+        foundry_sdk::files::write(worktree.join("README.md"), "base\nconverging slice\n").unwrap();
         git(&worktree, &["add", "README.md"]);
         git(&worktree, &["commit", "-m", "converging slice"]);
         let head = git(&worktree, &["rev-parse", "HEAD"]);
@@ -1172,14 +1174,14 @@ mod tests {
         assert_eq!(result.events[0].payload["preservation_ref"], branch_head);
         assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), branch_head);
         assert!(
-            std::fs::read_to_string(checkout.join("README.md"))
+            foundry_sdk::files::read_to_string(checkout.join("README.md"))
                 .unwrap()
                 .contains("converging slice"),
             "converging work did not reach trunk"
         );
         // The gaps must survive into the campaign's next formation prompt.
         assert_eq!(result.events[0].payload["gaps"][0], "queue-explain projection");
-        assert!(!worktree.exists(), "merged worktree should be removed");
+        assert!(!worktree.present(), "merged worktree should be removed");
         assert!(
             git(&checkout, &["ls-remote", "--heads", "origin", branch]).is_empty(),
             "landing pushes trunk, never the task branch"
@@ -1217,7 +1219,7 @@ mod tests {
             "a red required gate must not move trunk"
         );
         assert!(
-            !std::fs::read_to_string(checkout.join("README.md"))
+            !foundry_sdk::files::read_to_string(checkout.join("README.md"))
                 .unwrap()
                 .contains("converging slice"),
             "unverified work leaked onto trunk"
@@ -1290,7 +1292,7 @@ mod tests {
         git(dir.path(), &["init", "-b", "main", checkout.to_str().unwrap()]);
         git(&checkout, &["config", "user.email", "foundry-test@example.com"]);
         git(&checkout, &["config", "user.name", "Foundry Test"]);
-        std::fs::write(checkout.join("README.md"), "base\n").unwrap();
+        foundry_sdk::files::write(checkout.join("README.md"), "base\n").unwrap();
         git(&checkout, &["add", "README.md"]);
         git(&checkout, &["commit", "-m", "initial"]);
         git(&checkout, &["remote", "add", "origin", &remote_url]);
@@ -1312,7 +1314,7 @@ mod tests {
                 "main",
             ],
         );
-        std::fs::write(worktree.join("remainder.txt"), "valuable work\n").unwrap();
+        foundry_sdk::files::write(worktree.join("remainder.txt"), "valuable work\n").unwrap();
 
         let registry = super::super::test_helpers::registry_with_entry(test_entry(&checkout));
         let block =
@@ -1331,7 +1333,7 @@ mod tests {
         assert_eq!(result.events[0].event_type, EventType::TaskRunCompleted);
         assert_eq!(result.events[0].payload["preservation_ref"], "foundry-task/preserve-test");
         assert_eq!(result.events[0].payload["landed"], false);
-        assert!(!worktree.exists(), "disposable worktree should be removed after durable push");
+        assert!(!worktree.present(), "disposable worktree should be removed after durable push");
         let refs = git(
             &checkout,
             &[
@@ -1342,7 +1344,7 @@ mod tests {
             ],
         );
         assert!(!refs.is_empty(), "preservation branch was not pushed");
-        assert!(!checkout.join("remainder.txt").exists(), "non-complete work leaked onto main");
+        assert!(!checkout.join("remainder.txt").present(), "non-complete work leaked onto main");
     }
 
     #[tokio::test]
@@ -1356,7 +1358,7 @@ mod tests {
         git(dir.path(), &["init", "-b", "main", checkout.to_str().unwrap()]);
         git(&checkout, &["config", "user.email", "foundry-test@example.com"]);
         git(&checkout, &["config", "user.name", "Foundry Test"]);
-        std::fs::write(checkout.join("README.md"), "base\n").unwrap();
+        foundry_sdk::files::write(checkout.join("README.md"), "base\n").unwrap();
         git(&checkout, &["add", "README.md"]);
         git(&checkout, &["commit", "-m", "initial"]);
         git(&checkout, &["remote", "add", "origin", &remote_url]);
@@ -1378,7 +1380,7 @@ mod tests {
                 "main",
             ],
         );
-        std::fs::write(worktree.join("README.md"), "base\nbranch change\n").unwrap();
+        foundry_sdk::files::write(worktree.join("README.md"), "base\nbranch change\n").unwrap();
         git(&worktree, &["add", "README.md"]);
         git(&worktree, &["commit", "-m", "branch commit"]);
         let branch_head = git(&worktree, &["rev-parse", "HEAD"]);
@@ -1394,16 +1396,16 @@ mod tests {
         assert_eq!(result.events[0].payload["landed"], true);
         assert_eq!(result.events[0].payload["summary"], "task completed, reviewed, and landed");
         assert_eq!(result.events[0].payload["preservation_ref"], branch_head);
-        assert!(!worktree.exists(), "landed worktree should be removed");
+        assert!(!worktree.present(), "landed worktree should be removed");
         assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), branch_head);
         assert!(
             git(&checkout, &["ls-remote", "--heads", "origin", "foundry-task/landed-test"])
                 .is_empty(),
             "landing pushes trunk, never the task branch"
         );
-        assert!(checkout.join("README.md").exists());
+        assert!(checkout.join("README.md").present());
         assert!(
-            std::fs::read_to_string(checkout.join("README.md"))
+            foundry_sdk::files::read_to_string(checkout.join("README.md"))
                 .unwrap()
                 .contains("branch change")
         );
@@ -1420,7 +1422,7 @@ mod tests {
         git(dir.path(), &["init", "-b", "main", checkout.to_str().unwrap()]);
         git(&checkout, &["config", "user.email", "foundry-test@example.com"]);
         git(&checkout, &["config", "user.name", "Foundry Test"]);
-        std::fs::write(checkout.join("README.md"), "base\n").unwrap();
+        foundry_sdk::files::write(checkout.join("README.md"), "base\n").unwrap();
         git(&checkout, &["add", "README.md"]);
         git(&checkout, &["commit", "-m", "initial"]);
         git(&checkout, &["remote", "add", "origin", &remote_url]);
@@ -1458,7 +1460,7 @@ mod tests {
             "task completed, reviewed, and required no landing"
         );
         assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), head_before);
-        assert!(!worktree.exists(), "no-op worktree should still be removed");
+        assert!(!worktree.present(), "no-op worktree should still be removed");
     }
 
     #[tokio::test]
@@ -1472,7 +1474,7 @@ mod tests {
         git(dir.path(), &["init", "-b", "main", checkout.to_str().unwrap()]);
         git(&checkout, &["config", "user.email", "foundry-test@example.com"]);
         git(&checkout, &["config", "user.name", "Foundry Test"]);
-        std::fs::write(checkout.join("README.md"), "base\n").unwrap();
+        foundry_sdk::files::write(checkout.join("README.md"), "base\n").unwrap();
         git(&checkout, &["add", "README.md"]);
         git(&checkout, &["commit", "-m", "initial"]);
         git(&checkout, &["remote", "add", "origin", &remote_url]);
@@ -1494,10 +1496,10 @@ mod tests {
                 "main",
             ],
         );
-        std::fs::write(worktree.join("README.md"), "base\nbranch change\n").unwrap();
+        foundry_sdk::files::write(worktree.join("README.md"), "base\nbranch change\n").unwrap();
         git(&worktree, &["add", "README.md"]);
         git(&worktree, &["commit", "-m", "branch commit"]);
-        std::fs::write(checkout.join("unrelated.txt"), "dirty\n").unwrap();
+        foundry_sdk::files::write(checkout.join("unrelated.txt"), "dirty\n").unwrap();
 
         let registry = super::super::test_helpers::registry_with_entry(test_entry(&checkout));
         let block =
@@ -1520,7 +1522,10 @@ mod tests {
         );
         assert_eq!(payload["land_blocked"], "checkout_not_ready");
         assert_eq!(result.events[0].payload["preservation_ref"], "foundry-task/fail-land-test");
-        assert!(!worktree.exists(), "failed landing should still remove the disposable worktree");
+        assert!(
+            !worktree.present(),
+            "failed landing should still remove the disposable worktree"
+        );
         assert!(
             git(
                 &checkout,
@@ -1559,11 +1564,11 @@ mod tests {
         git(dir, &["init", "-b", "main", checkout.to_str().unwrap()]);
         git(&checkout, &["config", "user.email", "foundry-test@example.com"]);
         git(&checkout, &["config", "user.name", "Foundry Test"]);
-        std::fs::write(checkout.join("README.md"), "base\n").unwrap();
+        foundry_sdk::files::write(checkout.join("README.md"), "base\n").unwrap();
         let gates = serde_json::json!({
             "gates": [{"name": "rebased", "command": required_gate, "required": true}]
         });
-        std::fs::write(checkout.join(".hone-gates.json"), gates.to_string()).unwrap();
+        foundry_sdk::files::write(checkout.join(".hone-gates.json"), gates.to_string()).unwrap();
         git(&checkout, &["add", "README.md", ".hone-gates.json"]);
         git(&checkout, &["commit", "-m", "initial"]);
         git(&checkout, &["remote", "add", "origin", &remote_url]);
@@ -1590,7 +1595,7 @@ mod tests {
             ],
         );
         let started_on = git(&worktree, &["rev-parse", "HEAD"]);
-        std::fs::write(worktree.join("README.md"), "base\ntask change\n").unwrap();
+        foundry_sdk::files::write(worktree.join("README.md"), "base\ntask change\n").unwrap();
         git(&worktree, &["add", "README.md"]);
         git(&worktree, &["commit", "-m", "task change"]);
         SharedTrunk {
@@ -1606,7 +1611,7 @@ mod tests {
 
     /// Another session pushes a commit to trunk.
     fn advance_trunk(other: &Path, file: &str, contents: &str, message: &str) -> String {
-        std::fs::write(other.join(file), contents).unwrap();
+        foundry_sdk::files::write(other.join(file), contents).unwrap();
         git(other, &["add", file]);
         git(other, &["commit", "-m", message]);
         git(other, &["push", "origin", "main"]);
@@ -1668,7 +1673,7 @@ mod tests {
         assert_eq!(payload["preservation_ref"], task_head);
         assert!(payload.get("land_blocked").is_none());
         assert!(payload.get("trunk_arrivals").is_none());
-        assert!(!log.exists(), "gates must not be re-run when trunk did not move");
+        assert!(!log.present(), "gates must not be re-run when trunk did not move");
         assert_eq!(origin_main(&shared.checkout), task_head);
     }
 
@@ -1685,7 +1690,7 @@ mod tests {
         let branch = "foundry-task/noisy-pre-push";
         let shared = shared_trunk(dir.path(), branch, "true");
         let hook = shared.checkout.join(".git/hooks/pre-push");
-        std::fs::write(
+        foundry_sdk::files::write(
             &hook,
             "#!/bin/sh\n\
              yes 'validate: test output line that a hook prints for every case it runs' \
@@ -1738,19 +1743,23 @@ mod tests {
         assert_eq!(payload["trunk_arrivals"][0]["commit"], first);
         assert_eq!(payload["trunk_arrivals"][0]["subject"], "docs: add notes");
         assert_eq!(payload["trunk_arrivals"][1]["commit"], second);
-        assert_eq!(std::fs::read_to_string(&log).unwrap(), "ran\n", "required gate re-ran once");
+        assert_eq!(
+            foundry_sdk::files::read_to_string(&log).unwrap(),
+            "ran\n",
+            "required gate re-ran once"
+        );
 
         let trunk = git(&shared.checkout, &["rev-parse", "HEAD"]);
         assert_eq!(payload["preservation_ref"], trunk);
         assert_eq!(origin_main(&shared.checkout), trunk);
         assert_eq!(git(&shared.checkout, &["log", "-1", "--format=%s"]), "task change");
-        assert!(shared.checkout.join("NOTES.md").exists());
+        assert!(shared.checkout.join("NOTES.md").present());
         assert!(
-            std::fs::read_to_string(shared.checkout.join("README.md"))
+            foundry_sdk::files::read_to_string(shared.checkout.join("README.md"))
                 .unwrap()
                 .contains("task change")
         );
-        assert!(!shared.worktree.exists());
+        assert!(!shared.worktree.present());
         assert!(
             git(&shared.checkout, &["ls-remote", "--heads", "origin", branch]).is_empty(),
             "landing pushes trunk, never the task branch"
@@ -1785,7 +1794,7 @@ mod tests {
         );
         assert_eq!(payload["trunk_arrivals"][0]["commit"], arrived);
         assert_eq!(payload["preservation_ref"], branch);
-        assert!(!log.exists(), "no gate runs on a rebase that conflicted");
+        assert!(!log.present(), "no gate runs on a rebase that conflicted");
         assert_eq!(origin_main(&shared.checkout), arrived, "trunk must not move");
         assert_eq!(
             git(&shared.checkout, &["rev-parse", branch]),
@@ -1925,7 +1934,7 @@ mod tests {
         assert_eq!(payload["landed"], true, "{payload}");
         assert_eq!(payload["trunk_arrivals"].as_array().unwrap().len(), 2);
         assert_eq!(payload["trunk_arrivals"][1]["subject"], "again");
-        assert!(shared.checkout.join("AGAIN.md").exists());
+        assert!(shared.checkout.join("AGAIN.md").present());
         assert_eq!(git(&shared.checkout, &["log", "-1", "--format=%s"]), "task change");
     }
 
@@ -1957,8 +1966,8 @@ mod tests {
     /// A project change outside `.foundry`, which must land in the task commit
     /// whatever happens under `.foundry`.
     fn write_project_change(worktree: &Path) {
-        std::fs::create_dir_all(worktree.join("docs")).unwrap();
-        std::fs::write(worktree.join("docs/notes.md"), "kept\n").unwrap();
+        foundry_sdk::files::create_dir_all(worktree.join("docs")).unwrap();
+        foundry_sdk::files::write(worktree.join("docs/notes.md"), "kept\n").unwrap();
     }
 
     /// The paths the commit at `rev` changed, with their git status letter.
@@ -1991,8 +2000,8 @@ mod tests {
     fn track_on_task_branch(worktree: &Path, files: &[(&str, &str)]) {
         for (path, content) in files {
             let path = worktree.join(path);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, content).unwrap();
+            foundry_sdk::files::create_dir_all(path.parent().unwrap()).unwrap();
+            foundry_sdk::files::write(path, content).unwrap();
         }
         git(worktree, &["add", "--force", ".foundry"]);
         git(worktree, &["commit", "-m", "legacy .foundry content"]);
@@ -2008,14 +2017,14 @@ mod tests {
         let branch = "foundry-task/proof-artifacts";
         let (checkout, worktree, _) = repo_with_task_branch(dir.path(), branch);
         let scratch = crate::scratch::allocate(&dir.path().join("evidence"), "trace").unwrap();
-        std::fs::write(scratch.join("logs/red.log"), "rejection").unwrap();
-        std::fs::write(scratch.join("logs/green.log"), "correction").unwrap();
+        foundry_sdk::files::write(scratch.join("logs/red.log"), "rejection").unwrap();
+        foundry_sdk::files::write(scratch.join("logs/green.log"), "correction").unwrap();
         let proof = serde_json::json!({"kind":"behavioral","source_change":"README.md",
             "rejecting":{"command":"probe","exit_code":1,"log":scratch.join("logs/red.log")},
             "corrected":{"command":"probe","exit_code":0,"log":scratch.join("logs/green.log")}});
-        std::fs::write(scratch.join("proof.json"), proof.to_string()).unwrap();
+        foundry_sdk::files::write(scratch.join("proof.json"), proof.to_string()).unwrap();
         track_on_task_branch(&worktree, &[(".foundry/project.json", "original")]);
-        std::fs::write(worktree.join(".foundry/project.json"), "updated").unwrap();
+        foundry_sdk::files::write(worktree.join(".foundry/project.json"), "updated").unwrap();
         write_project_change(&worktree);
         // Even accidentally staged .foundry files must not enter the commit.
         git(&worktree, &["add", ".foundry"]);
@@ -2028,14 +2037,17 @@ mod tests {
         assert_eq!(commit_changes(&checkout, "HEAD"), "A\tdocs/notes.md");
         assert_eq!(tracked_under_foundry(&checkout, "HEAD"), ".foundry/project.json");
         assert_eq!(git(&checkout, &["show", "HEAD:.foundry/project.json"]), "original");
-        assert!(!worktree.exists(), "a restored .foundry file must not prevent cleanup");
+        assert!(!worktree.present(), "a restored .foundry file must not prevent cleanup");
         assert_eq!(payload["proof_evidence"], scratch.to_string_lossy().as_ref());
         assert_eq!(
-            std::fs::read_to_string(scratch.join("proof.json")).unwrap(),
+            foundry_sdk::files::read_to_string(scratch.join("proof.json")).unwrap(),
             proof.to_string(),
             "the proof is kept exactly as the executor wrote it"
         );
-        assert_eq!(std::fs::read_to_string(scratch.join("logs/red.log")).unwrap(), "rejection");
+        assert_eq!(
+            foundry_sdk::files::read_to_string(scratch.join("logs/red.log")).unwrap(),
+            "rejection"
+        );
         assert!(payload.get("uncommitted_artifacts").is_none(), "{payload}");
     }
 
@@ -2067,29 +2079,31 @@ mod tests {
         let branch = "foundry-task/build-output-trimmed";
         let (checkout, worktree, _) = repo_with_task_branch(dir.path(), branch);
         let scratch = crate::scratch::allocate(&dir.path().join("evidence"), "trace").unwrap();
-        std::fs::write(scratch.join("logs/1.stdout.log"), "cargo test").unwrap();
+        foundry_sdk::files::write(scratch.join("logs/1.stdout.log"), "cargo test").unwrap();
         let coverage = scratch.join("coverage-target/debug/deps");
-        std::fs::create_dir_all(&coverage).unwrap();
-        std::fs::write(coverage.join("foundryd-1a2b"), vec![0_u8; 4096]).unwrap();
+        foundry_sdk::files::create_dir_all(&coverage).unwrap();
+        foundry_sdk::files::write(coverage.join("foundryd-1a2b"), vec![0_u8; 4096]).unwrap();
         let build = scratch.join("integration/app/deps/jason/_build");
-        std::fs::create_dir_all(&build).unwrap();
-        std::fs::write(build.join("a.beam"), "beam").unwrap();
-        std::fs::write(scratch.join("integration/report.md"), "report").unwrap();
+        foundry_sdk::files::create_dir_all(&build).unwrap();
+        foundry_sdk::files::write(build.join("a.beam"), "beam").unwrap();
+        foundry_sdk::files::write(scratch.join("integration/report.md"), "report").unwrap();
         write_project_change(&worktree);
 
         let trigger = with_scratch(complete_trigger(&worktree, branch), &scratch);
         let result = finalize_block(&checkout).execute(&trigger).await.unwrap();
 
         assert_eq!(result.events[0].payload["landed"], true);
-        assert!(!scratch.join("coverage-target").exists());
-        assert!(!scratch.join("integration/app/deps").exists());
+        assert!(!scratch.join("coverage-target").present());
+        assert!(!scratch.join("integration/app/deps").present());
         assert_eq!(
-            std::fs::read_to_string(scratch.join("integration/report.md")).unwrap(),
+            foundry_sdk::files::read_to_string(scratch.join("integration/report.md")).unwrap(),
             "report"
         );
-        assert!(scratch.join("logs/1.stdout.log").is_file());
-        let trimmed: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(scratch.join("trimmed.json")).unwrap()).unwrap();
+        assert!(scratch.join("logs/1.stdout.log").is_present_file());
+        let trimmed: serde_json::Value = serde_json::from_slice(
+            &foundry_sdk::files::read(scratch.join("trimmed.json")).unwrap(),
+        )
+        .unwrap();
         assert_eq!(trimmed["files"], 2, "{trimmed}");
         assert_eq!(trimmed["bytes"], 4100, "{trimmed}");
         assert_eq!(
@@ -2109,8 +2123,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let branch = "foundry-task/stray-dot-foundry";
         let (checkout, worktree, _) = repo_with_task_branch(dir.path(), branch);
-        std::fs::create_dir_all(worktree.join(".foundry/logs")).unwrap();
-        std::fs::write(worktree.join(".foundry/logs/1.stdout.log"), "output").unwrap();
+        foundry_sdk::files::create_dir_all(worktree.join(".foundry/logs")).unwrap();
+        foundry_sdk::files::write(worktree.join(".foundry/logs/1.stdout.log"), "output").unwrap();
         write_project_change(&worktree);
 
         let result = finalize_block(&checkout)
@@ -2122,7 +2136,7 @@ mod tests {
         assert_eq!(payload["landed"], true, "{payload}");
         assert_eq!(commit_changes(&checkout, "HEAD"), "A\tdocs/notes.md");
         assert!(tracked_under_foundry(&checkout, "HEAD").is_empty(), ".foundry landed on trunk");
-        assert!(!worktree.exists());
+        assert!(!worktree.present());
     }
 
     #[tokio::test]
@@ -2130,8 +2144,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let branch = "foundry-task/stray-dot-foundry-preserved";
         let (checkout, worktree, _) = repo_with_task_branch(dir.path(), branch);
-        std::fs::create_dir_all(worktree.join(".foundry/armature")).unwrap();
-        std::fs::write(worktree.join(".foundry/armature/result.json"), "{}").unwrap();
+        foundry_sdk::files::create_dir_all(worktree.join(".foundry/armature")).unwrap();
+        foundry_sdk::files::write(worktree.join(".foundry/armature/result.json"), "{}").unwrap();
         write_project_change(&worktree);
 
         let trigger = task_trigger(
@@ -2155,7 +2169,7 @@ mod tests {
             tracked_under_foundry(&checkout, "main").is_empty(),
             "defect work leaked to trunk"
         );
-        assert!(!worktree.exists());
+        assert!(!worktree.present());
     }
 
     /// An agent's edit to a tracked `.foundry` file does not land: trunk keeps
@@ -2166,7 +2180,7 @@ mod tests {
         let branch = "foundry-task/tracked-edit";
         let (checkout, worktree, _) = repo_with_task_branch(dir.path(), branch);
         track_on_task_branch(&worktree, &[(".foundry/x.json", "head")]);
-        std::fs::write(worktree.join(".foundry/x.json"), "agent").unwrap();
+        foundry_sdk::files::write(worktree.join(".foundry/x.json"), "agent").unwrap();
         write_project_change(&worktree);
 
         let result = finalize_block(&checkout)
@@ -2178,7 +2192,7 @@ mod tests {
         assert_eq!(payload["landed"], true, "{payload}");
         assert_eq!(commit_changes(&checkout, "HEAD"), "A\tdocs/notes.md");
         assert_eq!(git(&checkout, &["show", "HEAD:.foundry/x.json"]), "head");
-        assert!(!worktree.exists(), "the restored file must not block worktree removal");
+        assert!(!worktree.present(), "the restored file must not block worktree removal");
     }
 
     /// Deleting tracked `.foundry` content is how a task cleans legacy files
@@ -2209,7 +2223,7 @@ mod tests {
         assert_eq!(payload["landed"], true, "{payload}");
         assert_eq!(commit_changes(&checkout, "HEAD"), "D\t.foundry/old.json\nA\tdocs/notes.md");
         assert_eq!(tracked_under_foundry(&checkout, "HEAD"), ".foundry/kept.json");
-        assert!(!worktree.exists());
+        assert!(!worktree.present());
     }
 
     /// A repository that tracks legacy proof scratch gets the same treatment
@@ -2227,9 +2241,10 @@ mod tests {
                 (".foundry/logs/old.log", "old"),
             ],
         );
-        std::fs::write(worktree.join(".foundry/proof.json"), "{\"kind\":\"direct\"}").unwrap();
-        std::fs::remove_file(worktree.join(".foundry/logs/old.log")).unwrap();
-        std::fs::write(worktree.join(".foundry/logs/new.log"), "new").unwrap();
+        foundry_sdk::files::write(worktree.join(".foundry/proof.json"), "{\"kind\":\"direct\"}")
+            .unwrap();
+        foundry_sdk::files::remove_file(worktree.join(".foundry/logs/old.log")).unwrap();
+        foundry_sdk::files::write(worktree.join(".foundry/logs/new.log"), "new").unwrap();
         write_project_change(&worktree);
 
         let result = finalize_block(&checkout)
@@ -2242,7 +2257,7 @@ mod tests {
         assert_eq!(commit_changes(&checkout, "HEAD"), "D\t.foundry/logs/old.log\nA\tdocs/notes.md");
         assert_eq!(tracked_under_foundry(&checkout, "HEAD"), ".foundry/proof.json");
         assert_eq!(git(&checkout, &["show", "HEAD:.foundry/proof.json"]), "{}");
-        assert!(!worktree.exists());
+        assert!(!worktree.present());
     }
 
     /// A gitignored `.foundry` file cannot land and does not block cleanup.
@@ -2251,10 +2266,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let branch = "foundry-task/ignored-evidence";
         let (checkout, worktree, _) = repo_with_task_branch(dir.path(), branch);
-        std::fs::write(worktree.join(".gitignore"), ".foundry/runtime/\n").unwrap();
-        std::fs::create_dir_all(worktree.join(".foundry/runtime/nested")).unwrap();
-        std::fs::write(worktree.join(".foundry/runtime/nested/session.log"), "runtime state")
-            .unwrap();
+        foundry_sdk::files::write(worktree.join(".gitignore"), ".foundry/runtime/\n").unwrap();
+        foundry_sdk::files::create_dir_all(worktree.join(".foundry/runtime/nested")).unwrap();
+        foundry_sdk::files::write(
+            worktree.join(".foundry/runtime/nested/session.log"),
+            "runtime state",
+        )
+        .unwrap();
 
         let result = finalize_block(&checkout)
             .execute(&complete_trigger(&worktree, branch))
@@ -2265,13 +2283,13 @@ mod tests {
         assert_eq!(payload["landed"], true, "{payload}");
         assert_eq!(commit_changes(&checkout, "HEAD"), "A\t.gitignore");
         assert!(tracked_under_foundry(&checkout, "HEAD").is_empty(), "ignored file landed");
-        assert!(!worktree.exists());
+        assert!(!worktree.present());
     }
 
     /// Commit a `.gitignore` that ignores the whole of `.foundry/` on the task
     /// branch, as a project that keeps Foundry scratch out of git does.
     fn ignore_dot_foundry_on_task_branch(worktree: &Path) {
-        std::fs::write(worktree.join(".gitignore"), ".foundry/\n").unwrap();
+        foundry_sdk::files::write(worktree.join(".gitignore"), ".foundry/\n").unwrap();
         git(worktree, &["add", ".gitignore"]);
         git(worktree, &["commit", "-m", "ignore .foundry"]);
     }
@@ -2286,8 +2304,8 @@ mod tests {
         let branch = "foundry-task/ignored-dot-foundry";
         let (checkout, worktree, _) = repo_with_task_branch(dir.path(), branch);
         ignore_dot_foundry_on_task_branch(&worktree);
-        std::fs::create_dir_all(worktree.join(".foundry/armature")).unwrap();
-        std::fs::write(worktree.join(".foundry/armature/result.json"), "{}").unwrap();
+        foundry_sdk::files::create_dir_all(worktree.join(".foundry/armature")).unwrap();
+        foundry_sdk::files::write(worktree.join(".foundry/armature/result.json"), "{}").unwrap();
         write_project_change(&worktree);
 
         let result = finalize_block(&checkout)
@@ -2299,7 +2317,7 @@ mod tests {
         assert_eq!(payload["landed"], true, "{payload}");
         assert_eq!(commit_changes(&checkout, "HEAD"), "A\tdocs/notes.md");
         assert!(tracked_under_foundry(&checkout, "HEAD").is_empty(), ".foundry landed on trunk");
-        assert!(!worktree.exists());
+        assert!(!worktree.present());
     }
 
     /// An ignored `.foundry` that HEAD still partly tracks: the deletion of a
@@ -2318,9 +2336,9 @@ mod tests {
             ],
         );
         ignore_dot_foundry_on_task_branch(&worktree);
-        std::fs::remove_file(worktree.join(".foundry/old.json")).unwrap();
-        std::fs::write(worktree.join(".foundry/kept.json"), "agent").unwrap();
-        std::fs::write(worktree.join(".foundry/forced.json"), "forced").unwrap();
+        foundry_sdk::files::remove_file(worktree.join(".foundry/old.json")).unwrap();
+        foundry_sdk::files::write(worktree.join(".foundry/kept.json"), "agent").unwrap();
+        foundry_sdk::files::write(worktree.join(".foundry/forced.json"), "forced").unwrap();
         git(&worktree, &["add", "--force", ".foundry/forced.json"]);
         write_project_change(&worktree);
 
@@ -2334,7 +2352,7 @@ mod tests {
         assert_eq!(commit_changes(&checkout, "HEAD"), "D\t.foundry/old.json\nA\tdocs/notes.md");
         assert_eq!(tracked_under_foundry(&checkout, "HEAD"), ".foundry/kept.json");
         assert_eq!(git(&checkout, &["show", "HEAD:.foundry/kept.json"]), "kept");
-        assert!(!worktree.exists());
+        assert!(!worktree.present());
     }
 
     /// A tracked `.foundry` file the agent replaced with a directory: the
@@ -2345,9 +2363,9 @@ mod tests {
         let branch = "foundry-task/file-to-directory";
         let (checkout, worktree, _) = repo_with_task_branch(dir.path(), branch);
         track_on_task_branch(&worktree, &[(".foundry/state", "file")]);
-        std::fs::remove_file(worktree.join(".foundry/state")).unwrap();
-        std::fs::create_dir(worktree.join(".foundry/state")).unwrap();
-        std::fs::write(worktree.join(".foundry/state/inner.json"), "inner").unwrap();
+        foundry_sdk::files::remove_file(worktree.join(".foundry/state")).unwrap();
+        foundry_sdk::files::create_dir(worktree.join(".foundry/state")).unwrap();
+        foundry_sdk::files::write(worktree.join(".foundry/state/inner.json"), "inner").unwrap();
         write_project_change(&worktree);
 
         let result = finalize_block(&checkout)
@@ -2359,7 +2377,7 @@ mod tests {
         assert_eq!(payload["landed"], true, "{payload}");
         assert_eq!(commit_changes(&checkout, "HEAD"), "D\t.foundry/state\nA\tdocs/notes.md");
         assert!(tracked_under_foundry(&checkout, "HEAD").is_empty(), ".foundry landed on trunk");
-        assert!(!worktree.exists());
+        assert!(!worktree.present());
     }
 
     // --- git hooks inside push: the derived limit --------------------------
@@ -2435,7 +2453,7 @@ mod tests {
             {"name": "test", "command": "true", "required": true, "timeout": 1200},
             {"name": "e2e", "command": "true", "required": false, "timeout": 90000}
         ]});
-        std::fs::write(worktree.join(".hone-gates.json"), gates.to_string()).unwrap();
+        foundry_sdk::files::write(worktree.join(".hone-gates.json"), gates.to_string()).unwrap();
         git(worktree, &["add", ".hone-gates.json"]);
         git(worktree, &["commit", "-m", "gate timeouts"]);
     }
@@ -2617,7 +2635,7 @@ mod tests {
     fn install_hook(hook: &Path, script: &str) {
         use std::os::unix::fs::PermissionsExt;
 
-        std::fs::write(hook, script).unwrap();
+        foundry_sdk::files::write(hook, script).unwrap();
         std::fs::set_permissions(hook, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
@@ -2700,7 +2718,7 @@ mod tests {
         assert_eq!(origin_main(&shared.checkout), trunk_before, "trunk did not move");
         assert_eq!(git(&shared.checkout, &["rev-parse", "main"]), task_head);
         assert!(
-            std::fs::read_to_string(shared.checkout.join("README.md"))
+            foundry_sdk::files::read_to_string(shared.checkout.join("README.md"))
                 .unwrap()
                 .contains("hook scribble"),
             "the hook's edit was not discarded"
@@ -2740,6 +2758,6 @@ mod tests {
         );
         assert!(git(&shared.checkout, &["bundle", "list-heads", bundle]).contains(branch));
         // Test fixture owns this preservation bundle.
-        std::fs::remove_file(bundle).unwrap();
+        foundry_sdk::files::remove_file(bundle).unwrap();
     }
 }

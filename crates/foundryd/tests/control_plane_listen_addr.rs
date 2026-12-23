@@ -7,7 +7,6 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use foundryd::proto::{StatusRequest, foundry_client::FoundryClient};
-use tempfile::TempDir;
 
 struct ChildGuard {
     child: Child,
@@ -33,7 +32,7 @@ fn reserve_non_default_port() -> u16 {
     }
 }
 
-fn spawn_foundryd(home: &TempDir, listen_addr: &str) -> Result<ChildGuard, io::Error> {
+fn spawn_foundryd(home: &tempfile::TempDir, listen_addr: &str) -> Result<ChildGuard, io::Error> {
     let child = Command::new(env!("CARGO_BIN_EXE_foundryd"))
         .env("HOME", home.path())
         .env_remove("FOUNDRY_HOME")

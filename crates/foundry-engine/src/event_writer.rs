@@ -1,11 +1,10 @@
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
 use anyhow::Result;
 use foundry_sdk::event::Event;
+use foundry_sdk::files;
 
 /// Writes events as JSONL lines to monthly files.
 ///
@@ -20,6 +19,18 @@ pub struct EventWriter {
     output_dir: PathBuf,
     /// Serializes writes and makes repeated delivery of one event idempotent.
     written_ids: Mutex<HashSet<String>>,
+}
+
+/// The monthly file `event` belongs to, by when it occurred.
+fn log_file_name(event: &Event) -> String {
+    format!("{}.jsonl", event.occurred_at.format("%Y-%m"))
+}
+
+/// `event` as one line of the log, newline included.
+fn log_line(event: &Event) -> Result<String, serde_json::Error> {
+    let mut line = serde_json::to_string(event)?;
+    line.push('\n');
+    Ok(line)
 }
 
 impl EventWriter {
@@ -41,11 +52,8 @@ impl EventWriter {
     /// Each call flushes and closes the file, so no data is lost on crash.
     pub fn write(&self, event: &Event) -> Result<()> {
         // Serialize before acquiring the lock — serde work is pure and cheap.
-        let mut line = serde_json::to_string(event)?;
-        line.push('\n');
-
-        let month_key = event.occurred_at.format("%Y-%m");
-        let file_path = self.output_dir.join(format!("{month_key}.jsonl"));
+        let line = log_line(event)?;
+        let file_path = self.output_dir.join(log_file_name(event));
 
         // Hold the lock while checking and writing so concurrent delivery of
         // one event id cannot append duplicate audit facts.
@@ -58,12 +66,8 @@ impl EventWriter {
             return Ok(());
         }
 
-        fs::create_dir_all(&self.output_dir)?;
-
-        let mut file = OpenOptions::new().create(true).append(true).open(&file_path)?;
-
-        file.write_all(line.as_bytes())?;
-        file.flush()?;
+        files::create_dir_all(&self.output_dir)?;
+        files::append(&file_path, &line)?;
         written_ids.insert(event.id.clone());
 
         Ok(())
@@ -72,13 +76,11 @@ impl EventWriter {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
     use foundry_sdk::event::{Event, EventType};
+    use foundry_sdk::files::FileProbe as _;
     use foundry_sdk::throttle::Throttle;
     use foundry_sdk::time::UtcDateTime;
     use serde_json::Value;
-    use tempfile::TempDir;
 
     use super::*;
 
@@ -103,14 +105,14 @@ mod tests {
 
     #[test]
     fn creates_output_directory_when_absent() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = foundry_sdk::test_support::MemoryDir::new();
         let output_dir = tmp.path().join("nested/events");
         let writer = EventWriter::new(&output_dir);
 
         let event = make_event_at(2026, 3, 15);
         writer.write(&event).expect("write failed");
 
-        assert!(output_dir.exists(), "output directory should be created");
+        assert!(output_dir.present(), "output directory should be created");
     }
 
     // -------------------------------------------------------------------------
@@ -119,28 +121,28 @@ mod tests {
 
     #[test]
     fn writes_to_yyyy_mm_jsonl_file() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = foundry_sdk::test_support::MemoryDir::new();
         let writer = EventWriter::new(tmp.path());
 
         let event = make_event_at(2026, 3, 15);
         writer.write(&event).expect("write failed");
 
         let expected = tmp.path().join("2026-03.jsonl");
-        assert!(expected.exists(), "2026-03.jsonl should exist");
+        assert!(expected.present(), "2026-03.jsonl should exist");
     }
 
     #[test]
     fn routes_to_correct_month_file() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = foundry_sdk::test_support::MemoryDir::new();
         let writer = EventWriter::new(tmp.path());
 
         writer.write(&make_event_at(2026, 1, 10)).unwrap();
         writer.write(&make_event_at(2026, 2, 20)).unwrap();
         writer.write(&make_event_at(2026, 3, 15)).unwrap();
 
-        assert!(tmp.path().join("2026-01.jsonl").exists());
-        assert!(tmp.path().join("2026-02.jsonl").exists());
-        assert!(tmp.path().join("2026-03.jsonl").exists());
+        assert!(tmp.path().join("2026-01.jsonl").present());
+        assert!(tmp.path().join("2026-02.jsonl").present());
+        assert!(tmp.path().join("2026-03.jsonl").present());
     }
 
     // -------------------------------------------------------------------------
@@ -149,40 +151,40 @@ mod tests {
 
     #[test]
     fn each_event_is_a_single_json_line() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = foundry_sdk::test_support::MemoryDir::new();
         let writer = EventWriter::new(tmp.path());
 
         writer.write(&make_event_at(2026, 3, 1)).unwrap();
         writer.write(&make_event_at(2026, 3, 2)).unwrap();
         writer.write(&make_event_at(2026, 3, 3)).unwrap();
 
-        let contents = fs::read_to_string(tmp.path().join("2026-03.jsonl")).unwrap();
+        let contents = files::read_to_string(tmp.path().join("2026-03.jsonl")).unwrap();
         let lines: Vec<&str> = contents.lines().collect();
         assert_eq!(lines.len(), 3, "should have exactly 3 lines");
     }
 
     #[test]
     fn repeated_event_id_is_written_once() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = foundry_sdk::test_support::MemoryDir::new();
         let writer = EventWriter::new(tmp.path());
         let event = make_event_at(2026, 3, 1);
 
         writer.write(&event).unwrap();
         writer.write(&event).unwrap();
 
-        let contents = fs::read_to_string(tmp.path().join("2026-03.jsonl")).unwrap();
+        let contents = files::read_to_string(tmp.path().join("2026-03.jsonl")).unwrap();
         assert_eq!(contents.lines().count(), 1);
     }
 
     #[test]
     fn each_line_is_valid_json() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = foundry_sdk::test_support::MemoryDir::new();
         let writer = EventWriter::new(tmp.path());
 
         writer.write(&make_event_at(2026, 3, 1)).unwrap();
         writer.write(&make_event_at(2026, 3, 5)).unwrap();
 
-        let contents = fs::read_to_string(tmp.path().join("2026-03.jsonl")).unwrap();
+        let contents = files::read_to_string(tmp.path().join("2026-03.jsonl")).unwrap();
         for line in contents.lines() {
             let v: Result<Value, _> = serde_json::from_str(line);
             assert!(v.is_ok(), "line should be valid JSON: {line}");
@@ -191,14 +193,14 @@ mod tests {
 
     #[test]
     fn written_json_contains_expected_fields() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = foundry_sdk::test_support::MemoryDir::new();
         let writer = EventWriter::new(tmp.path());
 
         let event = make_event_at(2026, 3, 15);
         let event_id = event.id.clone();
         writer.write(&event).unwrap();
 
-        let contents = fs::read_to_string(tmp.path().join("2026-03.jsonl")).unwrap();
+        let contents = files::read_to_string(tmp.path().join("2026-03.jsonl")).unwrap();
         let line = contents.lines().next().unwrap();
         let v: Value = serde_json::from_str(line).unwrap();
 
@@ -213,7 +215,7 @@ mod tests {
 
     #[test]
     fn event_with_special_characters_in_payload() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = foundry_sdk::test_support::MemoryDir::new();
         let writer = EventWriter::new(tmp.path());
 
         let mut event = Event::new(
@@ -228,7 +230,7 @@ mod tests {
 
         writer.write(&event).unwrap();
 
-        let contents = fs::read_to_string(tmp.path().join("2026-03.jsonl")).unwrap();
+        let contents = files::read_to_string(tmp.path().join("2026-03.jsonl")).unwrap();
         let lines: Vec<&str> = contents.lines().collect();
         assert_eq!(lines.len(), 1, "special chars should produce exactly one line");
 
@@ -242,15 +244,15 @@ mod tests {
 
     #[test]
     fn file_rotation_when_month_changes() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = foundry_sdk::test_support::MemoryDir::new();
         let writer = EventWriter::new(tmp.path());
 
         // Write into December then January (year boundary)
         writer.write(&make_event_at(2025, 12, 31)).unwrap();
         writer.write(&make_event_at(2026, 1, 1)).unwrap();
 
-        let dec = fs::read_to_string(tmp.path().join("2025-12.jsonl")).unwrap();
-        let jan = fs::read_to_string(tmp.path().join("2026-01.jsonl")).unwrap();
+        let dec = files::read_to_string(tmp.path().join("2025-12.jsonl")).unwrap();
+        let jan = files::read_to_string(tmp.path().join("2026-01.jsonl")).unwrap();
 
         assert_eq!(dec.lines().count(), 1);
         assert_eq!(jan.lines().count(), 1);
@@ -265,7 +267,7 @@ mod tests {
         use std::sync::Arc;
         use std::thread;
 
-        let tmp = TempDir::new().unwrap();
+        let tmp = foundry_sdk::test_support::MemoryDir::new();
         let writer = Arc::new(EventWriter::new(tmp.path()));
 
         let handles: Vec<_> = (0..20)
@@ -283,7 +285,7 @@ mod tests {
             h.join().expect("thread panicked");
         }
 
-        let contents = fs::read_to_string(tmp.path().join("2026-03.jsonl")).unwrap();
+        let contents = files::read_to_string(tmp.path().join("2026-03.jsonl")).unwrap();
         let lines: Vec<&str> = contents.lines().collect();
         assert_eq!(lines.len(), 20, "all 20 concurrent writes should be present");
 
@@ -299,7 +301,7 @@ mod tests {
 
     #[test]
     fn written_events_can_be_read_back() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = foundry_sdk::test_support::MemoryDir::new();
         let writer = EventWriter::new(tmp.path());
 
         let events: Vec<Event> = (1..=5).map(|day| make_event_at(2026, 3, day)).collect();
@@ -307,7 +309,7 @@ mod tests {
             writer.write(e).unwrap();
         }
 
-        let contents = fs::read_to_string(tmp.path().join("2026-03.jsonl")).unwrap();
+        let contents = files::read_to_string(tmp.path().join("2026-03.jsonl")).unwrap();
         let read_back: Vec<Event> = contents
             .lines()
             .map(|l| serde_json::from_str(l).expect("valid Event JSON"))

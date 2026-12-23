@@ -6,6 +6,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use foundry_sdk::files::FileProbe as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -28,7 +29,6 @@ use foundryd::proto::{GetWorkItemRequest, ListWorkItemEventsRequest, WorkItemEve
 use foundryd::service::{FoundryService, RuntimeContext, StoreConfig};
 use foundryd::trace_store::TraceStore;
 use foundryd::workflow_tracker::WorkflowTracker;
-use tempfile::TempDir;
 use tokio::sync::{Notify, broadcast};
 use tonic::Request;
 
@@ -81,12 +81,12 @@ fn at(year: i32, month: u32, day: u32, second: u32) -> UtcDateTime {
 
 struct Fixture {
     service: FoundryService,
-    _root: TempDir,
+    _root: foundry_sdk::test_support::MemoryDir,
     events_dir: PathBuf,
 }
 
 fn fixture(items: Vec<WorkItem>) -> Fixture {
-    let root = tempfile::tempdir().expect("tempdir");
+    let root = foundry_sdk::test_support::MemoryDir::new();
     let ledger = root.path().join("work-items.json");
     WorkItemStore { version: 1, items }.save(&ledger).expect("seed ledger");
     let events_dir = root.path().join("events");
@@ -304,7 +304,10 @@ async fn an_items_events_are_found_in_a_monthly_file_far_older_than_the_prior_mo
         at(2024, 1, 15, 2),
     );
     write_all(&fx.events_dir, &[&submitted, &settled]);
-    assert!(fx.events_dir.join("2024-01.jsonl").is_file(), "the writer routes by month");
+    assert!(
+        fx.events_dir.join("2024-01.jsonl").is_present_file(),
+        "the writer routes by month"
+    );
 
     assert_eq!(
         ids_types_states(&events_of(&fx.service, "wi_old").await),
@@ -350,10 +353,7 @@ async fn malformed_and_glued_lines_do_not_hide_well_formed_events_on_other_lines
     write_all(&fx.events_dir, &[&submitted]);
     let log = fx.events_dir.join("2026-09.jsonl");
     {
-        let mut file = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&log)
-            .expect("open the writer's log");
+        let mut file = Vec::new();
         writeln!(file, "this is not json but names wi_task").expect("append junk");
         writeln!(
             file,
@@ -362,6 +362,7 @@ async fn malformed_and_glued_lines_do_not_hide_well_formed_events_on_other_lines
             serde_json::to_string(&glued_b).expect("serialize")
         )
         .expect("append glued line");
+        foundry_sdk::files::append(&log, file).expect("append to the writer's log");
     }
     write_all(&fx.events_dir, &[&settled]);
 
@@ -387,7 +388,7 @@ async fn an_unknown_item_id_is_not_found() {
 #[tokio::test]
 async fn a_missing_events_directory_yields_the_record_and_an_empty_event_list() {
     let fx = fixture(vec![item("wi_task", WorkItemKind::Task, WorkLane::Interactive)]);
-    assert!(!fx.events_dir.exists(), "precondition: no events directory");
+    assert!(!fx.events_dir.present(), "precondition: no events directory");
 
     let record = fx
         .service
@@ -405,14 +406,14 @@ async fn a_missing_events_directory_yields_the_record_and_an_empty_event_list() 
         unexpected.is_empty(),
         "expected `events_of(&fx.service, \"wi_task\").await` to be empty: {unexpected:?}"
     );
-    assert!(!fx.events_dir.exists(), "a read must not create the events directory");
+    assert!(!fx.events_dir.present(), "a read must not create the events directory");
 }
 
 #[tokio::test]
 async fn an_unreadable_events_directory_is_internal_not_an_empty_list() {
     let fx = fixture(vec![item("wi_task", WorkItemKind::Task, WorkLane::Interactive)]);
     // A file where the directory should be cannot be listed.
-    std::fs::write(&fx.events_dir, b"not a directory").expect("write");
+    foundry_sdk::files::write(&fx.events_dir, b"not a directory").expect("write");
 
     let err = fx
         .service

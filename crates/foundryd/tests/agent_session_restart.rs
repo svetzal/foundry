@@ -11,7 +11,6 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::io::Write as _;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -90,7 +89,7 @@ fn ended_events(rx: &mut broadcast::Receiver<Event>) -> Vec<Event> {
 
 #[tokio::test]
 async fn a_started_session_with_no_end_gets_exactly_one_interrupted_end() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
     let events_dir = dir.path().join("events");
     let started = lifecycle(
         EventType::AgentSessionStarted,
@@ -118,16 +117,16 @@ async fn a_started_session_with_no_end_gets_exactly_one_interrupted_end() {
         "ended at the daemon start"
     );
 
-    let logged: String = std::fs::read_dir(&events_dir)
+    let logged: String = foundry_sdk::files::read_dir(&events_dir)
         .unwrap()
-        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+        .map(|entry| foundry_sdk::files::read_to_string(entry.unwrap().path()).unwrap())
         .collect();
     assert!(logged.contains("\"interrupted\""), "the end is persisted to the event log");
 }
 
 #[tokio::test]
 async fn a_properly_ended_session_records_nothing() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
     let events_dir = dir.path().join("events");
     log(
         &events_dir,
@@ -157,7 +156,7 @@ async fn a_properly_ended_session_records_nothing() {
 
 #[tokio::test]
 async fn a_second_start_records_nothing() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
     let events_dir = dir.path().join("events");
     let traces_dir = dir.path().join("traces");
     log(
@@ -180,7 +179,7 @@ async fn a_second_start_records_nothing() {
 
 #[tokio::test]
 async fn an_unparseable_log_line_is_skipped() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
     let events_dir = dir.path().join("events");
     let started = lifecycle(
         EventType::AgentSessionStarted,
@@ -189,9 +188,7 @@ async fn an_unparseable_log_line_is_skipped() {
     );
     log(&events_dir, std::slice::from_ref(&started));
     let month_file = events_dir.join(format!("{}.jsonl", started.occurred_at.format("%Y-%m")));
-    let mut file = std::fs::OpenOptions::new().append(true).open(month_file).unwrap();
-    writeln!(file, "{{\"id\": \"half a line").unwrap();
-    drop(file);
+    foundry_sdk::files::append(month_file, "{\"id\": \"half a line\n").unwrap();
 
     let (ctx, mut rx) = runtime_context(&events_dir, &dir.path().join("traces"));
     end_interrupted_agent_sessions_on_start(&ctx, &events_dir).await;
@@ -203,7 +200,7 @@ async fn an_unparseable_log_line_is_skipped() {
 
 #[tokio::test]
 async fn a_session_older_than_the_lookback_is_left_alone() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
     let events_dir = dir.path().join("events");
     log(
         &events_dir,
@@ -226,7 +223,7 @@ async fn a_session_older_than_the_lookback_is_left_alone() {
 
 #[tokio::test]
 async fn a_missing_events_directory_is_not_a_start_failure() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
     let events_dir = dir.path().join("events");
 
     let (ctx, mut rx) = runtime_context(&events_dir, &dir.path().join("traces"));

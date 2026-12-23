@@ -74,7 +74,7 @@ fn running_item(project: &str) -> WorkItem {
 
 #[tokio::test]
 async fn a_restart_settles_a_running_item_failed_and_records_the_event() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
     let store_path = dir.path().join("work-items.json");
     let events_dir = dir.path().join("events");
     let traces_dir = dir.path().join("traces");
@@ -107,9 +107,9 @@ async fn a_restart_settles_a_running_item_failed_and_records_the_event() {
     assert_eq!(settled[0].payload["reason"], "daemon restarted");
     assert_eq!(settled[0].project, "alpha");
 
-    let logged: String = std::fs::read_dir(&events_dir)
+    let logged: String = foundry_sdk::files::read_dir(&events_dir)
         .unwrap()
-        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+        .map(|entry| foundry_sdk::files::read_to_string(entry.unwrap().path()).unwrap())
         .collect();
     assert!(logged.contains("work_item_settled"));
     assert!(logged.contains(&item_id));
@@ -117,7 +117,7 @@ async fn a_restart_settles_a_running_item_failed_and_records_the_event() {
 
 #[tokio::test]
 async fn a_restart_with_nothing_running_records_nothing() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
     let store_path = dir.path().join("work-items.json");
     let events_dir = dir.path().join("events");
     let traces_dir = dir.path().join("traces");
@@ -127,18 +127,22 @@ async fn a_restart_with_nothing_running_records_nothing() {
     landed.state = WorkItemState::Landed;
     store.upsert(landed);
     store.save(&store_path).unwrap();
-    let before = std::fs::read(&store_path).unwrap();
+    let before = foundry_sdk::files::read(&store_path).unwrap();
 
     let (ctx, mut rx) = runtime_context(&events_dir, &traces_dir);
     settle_running_work_items_on_start(&ctx, &store_path).await;
 
-    assert_eq!(std::fs::read(&store_path).unwrap(), before, "the ledger was not rewritten");
+    assert_eq!(
+        foundry_sdk::files::read(&store_path).unwrap(),
+        before,
+        "the ledger was not rewritten"
+    );
     assert!(rx.try_recv().is_err(), "no event for a ledger with nothing running");
 }
 
 #[tokio::test]
 async fn a_missing_ledger_is_not_a_start_failure() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
     let (ctx, mut rx) = runtime_context(&dir.path().join("events"), &dir.path().join("traces"));
     settle_running_work_items_on_start(&ctx, &dir.path().join("absent.json")).await;
     assert!(rx.try_recv().is_err());
@@ -146,13 +150,13 @@ async fn a_missing_ledger_is_not_a_start_failure() {
 
 #[tokio::test]
 async fn a_malformed_ledger_is_not_a_start_failure_and_is_left_untouched() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
     let store_path = dir.path().join("work-items.json");
-    std::fs::write(&store_path, "{ not json").unwrap();
+    foundry_sdk::files::write(&store_path, "{ not json").unwrap();
 
     let (ctx, mut rx) = runtime_context(&dir.path().join("events"), &dir.path().join("traces"));
     settle_running_work_items_on_start(&ctx, &store_path).await;
 
-    assert_eq!(std::fs::read_to_string(&store_path).unwrap(), "{ not json");
+    assert_eq!(foundry_sdk::files::read_to_string(&store_path).unwrap(), "{ not json");
     assert!(rx.try_recv().is_err());
 }

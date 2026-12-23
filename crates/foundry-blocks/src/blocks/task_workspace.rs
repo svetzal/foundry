@@ -1,3 +1,4 @@
+use foundry_sdk::files::FileProbe as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -201,10 +202,10 @@ async fn prepare_task_workspace_unchecked(
     let repo = Path::new(&entry.path);
     let (path, branch) = task_workspace_paths(&entry.name, workspace_id);
 
-    if path.exists() {
+    if path.present() {
         bail!("task worktree already exists: {}", path.display());
     }
-    std::fs::create_dir_all(path.parent().context("worktree path has no parent")?)
+    foundry_sdk::files::create_dir_all(path.parent().context("worktree path has no parent")?)
         .with_context(|| format!("create task worktree parent for {}", path.display()))?;
 
     let (source, trunk) = if let Some(reference) = base_ref {
@@ -222,10 +223,10 @@ async fn prepare_task_workspace_unchecked(
 
     let actual = checked(shell, &path, &["rev-parse", "--show-toplevel"]).await?;
     let expected = path
-        .canonicalize()
+        .resolved()
         .with_context(|| format!("canonicalize task worktree {}", path.display()))?;
     let actual = PathBuf::from(actual)
-        .canonicalize()
+        .resolved()
         .context("canonicalize git-reported task worktree")?;
     if actual != expected {
         bail!(
@@ -312,6 +313,7 @@ async fn discard_refused_workspace(
 
 #[cfg(test)]
 mod tests {
+    use foundry_sdk::files::FileProbe as _;
     use std::path::Path;
     use std::pin::Pin;
     use std::process::Command;
@@ -435,7 +437,7 @@ mod tests {
         git(dir.path(), &["init", "-b", "main", checkout.to_str().unwrap()]);
         git(&checkout, &["config", "user.email", "foundry-test@example.com"]);
         git(&checkout, &["config", "user.name", "Foundry Test"]);
-        std::fs::write(checkout.join("README.md"), "base\n").unwrap();
+        foundry_sdk::files::write(checkout.join("README.md"), "base\n").unwrap();
         git(&checkout, &["add", "README.md"]);
         git(&checkout, &["commit", "-m", "initial"]);
         git(&checkout, &["remote", "add", "origin", &remote_url]);
@@ -457,7 +459,7 @@ mod tests {
                 "main",
             ],
         );
-        std::fs::write(worktree.join("README.md"), "base\nlanded change\n").unwrap();
+        foundry_sdk::files::write(worktree.join("README.md"), "base\nlanded change\n").unwrap();
         git(&worktree, &["add", "README.md"]);
         git(&worktree, &["commit", "-m", "branch commit"]);
         let expected_commit = git(&worktree, &["rev-parse", "HEAD"]);
@@ -537,7 +539,7 @@ mod tests {
                 success: true,
             },
         ]);
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let entry = test_entry("foundry", dir.path());
         let _ = prepare_task_workspace(
             &*shell,
@@ -567,7 +569,7 @@ mod tests {
         git(dir, &["init", "-b", "main", checkout.to_str().unwrap()]);
         git(&checkout, &["config", "user.email", "foundry-test@example.com"]);
         git(&checkout, &["config", "user.name", "Foundry Test"]);
-        std::fs::write(checkout.join("README.md"), "base\n").unwrap();
+        foundry_sdk::files::write(checkout.join("README.md"), "base\n").unwrap();
         git(&checkout, &["add", "README.md"]);
         git(&checkout, &["commit", "-m", "initial"]);
         git(&checkout, &["remote", "add", "origin", &absent_remote]);
@@ -582,7 +584,7 @@ mod tests {
                 "main",
             ],
         );
-        std::fs::write(worktree.join("README.md"), "base\npreserved slice\n").unwrap();
+        foundry_sdk::files::write(worktree.join("README.md"), "base\npreserved slice\n").unwrap();
         git(&worktree, &["add", "README.md"]);
         git(&worktree, &["commit", "-m", "preserved slice"]);
         let head = git(&worktree, &["rev-parse", "HEAD"]);
@@ -621,7 +623,7 @@ mod tests {
             finalized.events[0].payload["preservation_ref"].as_str().unwrap().to_string();
         let bundle =
             preservation_ref.strip_prefix("bundle:").expect("push failed, expected bundle");
-        assert!(Path::new(bundle).exists(), "preservation bundle was not written");
+        assert!(Path::new(bundle).present(), "preservation bundle was not written");
         assert!(
             git(&checkout, &["bundle", "list-heads", bundle]).contains(" HEAD"),
             "bundle must advertise HEAD so it can also be cloned or fetched by hand"
@@ -638,7 +640,7 @@ mod tests {
 
         assert_eq!(git(&next.path, &["rev-parse", "HEAD"]), preserved_commit);
         assert!(
-            std::fs::read_to_string(next.path.join("README.md"))
+            foundry_sdk::files::read_to_string(next.path.join("README.md"))
                 .unwrap()
                 .contains("preserved slice"),
             "preserved work did not reach the next cycle's worktree"
@@ -648,8 +650,9 @@ mod tests {
         git(&checkout, &["worktree", "remove", next.path.to_str().unwrap()]);
         git(&checkout, &["branch", "-D", &next.branch]);
         // Test fixture owns these preservation artifacts; this is not a worktree removal.
-        let _ = std::fs::remove_dir_all(foundry_sdk::paths::preserved_dir().join(project));
-        let _ = std::fs::remove_dir(next.path.parent().unwrap());
+        let _ =
+            foundry_sdk::files::remove_dir_all(foundry_sdk::paths::preserved_dir().join(project));
+        let _ = foundry_sdk::files::remove_dir(next.path.parent().unwrap());
     }
 
     /// Bundles already sitting in `~/.foundry/preserved` hold real client work
@@ -682,7 +685,7 @@ mod tests {
         // Test fixture owns the worktree it created.
         git(&checkout, &["worktree", "remove", next.path.to_str().unwrap()]);
         git(&checkout, &["branch", "-D", &next.branch]);
-        let _ = std::fs::remove_dir(next.path.parent().unwrap());
+        let _ = foundry_sdk::files::remove_dir(next.path.parent().unwrap());
     }
 
     use crate::blocks::test_helpers::git_repo;
@@ -730,7 +733,7 @@ mod tests {
             ],
         );
         git_repo::git(checkout, &["branch", "-D", &workspace.branch]);
-        let _ = std::fs::remove_dir(workspace.path.parent().unwrap());
+        let _ = foundry_sdk::files::remove_dir(workspace.path.parent().unwrap());
     }
 
     /// The mojentic-sw cycle 15 case, resolved at the start: trunk moved after
@@ -757,8 +760,8 @@ mod tests {
         let head = git(&workspace.path, &["rev-parse", "HEAD"]);
         assert_eq!(git(&workspace.path, &["rev-parse", "HEAD^"]), fixture.trunk);
         assert_eq!(git(&workspace.path, &["log", "-1", "--format=%s"]), "preserved slice");
-        assert!(workspace.path.join("feature.txt").exists(), "preserved work carried");
-        assert!(workspace.path.join("trunk.txt").exists(), "trunk work present");
+        assert!(workspace.path.join("feature.txt").present(), "preserved work carried");
+        assert!(workspace.path.join("trunk.txt").present(), "trunk work present");
         assert_eq!(
             git(checkout, &["rev-parse", &fixture.preserved_branch]),
             fixture.preserved,
@@ -840,7 +843,7 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("before any agent session"), "{message}");
         assert!(message.contains("README.md"), "{message}");
-        assert!(!path.exists(), "the refused worktree must be removed");
+        assert!(!path.present(), "the refused worktree must be removed");
         assert!(
             git(checkout, &["branch", "--list", &branch]).is_empty(),
             "the refused workspace branch must be deleted"
@@ -851,13 +854,13 @@ mod tests {
             "the preservation ref must be untouched"
         );
         assert_eq!(git(checkout, &["status", "--porcelain"]), "");
-        let _ = std::fs::remove_dir(path.parent().unwrap());
+        let _ = foundry_sdk::files::remove_dir(path.parent().unwrap());
     }
 
     #[test]
     fn a_low_disk_refuses_the_worktree_before_anything_is_written() {
         use foundry_sdk::disk::DiskThreshold;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let entry = crate::blocks::test_helpers::project_entry("p", dir.path().to_str().unwrap());
         let worktree = dir.path().join("worktrees/p/abc");
         let off = DiskThreshold {
@@ -871,6 +874,6 @@ mod tests {
         };
         let err = super::ensure_disk_room(&entry, &worktree, impossible).unwrap_err();
         assert!(err.to_string().starts_with("insufficient disk: "), "{err}");
-        assert!(!worktree.exists());
+        assert!(!worktree.present());
     }
 }

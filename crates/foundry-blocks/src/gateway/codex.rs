@@ -198,7 +198,7 @@ impl CliAgentAdapter for CodexAdapter {
 
             // Best-effort cleanup of the transient last-message file.
             if let Some(ref p) = inv.last_message_path
-                && let Err(e) = tokio::fs::remove_file(p).await
+                && let Err(e) = foundry_sdk::files::nonblocking::remove_file(p).await
             {
                 tracing::debug!(error = %e, path = %p.display(), "failed to remove transient last-message file");
             }
@@ -273,7 +273,7 @@ fn build_prompt(agent_file: Option<&std::path::Path>, prompt: &str, project: &st
     let Some(agent_file) = agent_file else {
         return prompt.to_string();
     };
-    match std::fs::read_to_string(agent_file) {
+    match foundry_sdk::files::read_to_string(agent_file) {
         Ok(body) => {
             let persona = super::strip_frontmatter(&body);
             if persona.is_empty() {
@@ -297,7 +297,7 @@ fn build_prompt(agent_file: Option<&std::path::Path>, prompt: &str, project: &st
 /// Read the `-o` last-message file. Returns `None` if it is missing, unreadable,
 /// or empty after trimming.
 async fn read_last_message(path: &std::path::Path) -> Option<String> {
-    match tokio::fs::read_to_string(path).await {
+    match foundry_sdk::files::nonblocking::read_to_string(path).await {
         Ok(s) => {
             let trimmed = s.trim().to_string();
             if trimmed.is_empty() {
@@ -437,7 +437,6 @@ mod tests {
     use crate::gateway::{ModelTier, ReasoningEffort};
     use foundry_sdk::event::EventType;
     use std::path::Path;
-    use uuid::Uuid;
 
     fn line(s: &str) -> StreamedLine {
         StreamedLine { raw: s.to_string() }
@@ -537,10 +536,10 @@ mod tests {
 
     #[test]
     fn build_prompt_prepends_persona_when_agent_file_present() {
-        let dir = std::env::temp_dir().join(format!("codex-bp-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new().keep();
+        foundry_sdk::files::create_dir_all(&dir).unwrap();
         let f = dir.join("rust.md");
-        std::fs::write(&f, "---\nname: rust\n---\nYou are a Rust expert.\n").unwrap();
+        foundry_sdk::files::write(&f, "---\nname: rust\n---\nYou are a Rust expert.\n").unwrap();
         let out = build_prompt(Some(&f), "Fix the bug.", "demo");
         assert_eq!(out, "You are a Rust expert.\n\n---\n\nFix the bug.");
     }

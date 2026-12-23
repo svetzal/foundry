@@ -87,7 +87,7 @@ fn assert_cancellation_announced(events: &[Event], item: &WorkItem) {
 
 /// Every event in the durable log under `events_dir`, oldest file first.
 pub(super) fn logged_events(events_dir: &Path) -> Vec<Event> {
-    let mut files: Vec<_> = std::fs::read_dir(events_dir)
+    let mut files: Vec<_> = foundry_sdk::files::read_dir(events_dir)
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
@@ -96,7 +96,7 @@ pub(super) fn logged_events(events_dir: &Path) -> Vec<Event> {
     files
         .iter()
         .flat_map(|file| {
-            std::fs::read_to_string(file)
+            foundry_sdk::files::read_to_string(file)
                 .unwrap()
                 .lines()
                 .map(|line| serde_json::from_str::<Event>(line).unwrap())
@@ -228,7 +228,7 @@ fn terminal_payload(reason: &str) -> CampaignTerminalPayload {
 
 #[tokio::test]
 async fn a_gracefully_cancelled_campaigns_in_flight_cycle_settles_when_it_finishes() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
     let store_path = dir.path().join("work-items.json");
     let campaigns = dir.path().join("campaigns.json");
     let earlier = cycle(2, WorkItemState::Preserved);

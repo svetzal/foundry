@@ -111,7 +111,8 @@ async fn summarize(
     }
 
     let markdown =
-        compose_digest(&observed, agent.as_ref(), &project, trace_id, std::env::temp_dir()).await;
+        compose_digest(&observed, agent.as_ref(), &project, trace_id, crate::run_home::temporary())
+            .await;
 
     let payload = OpsSummaryCompletedPayload {
         markdown,
@@ -139,9 +140,9 @@ async fn compose_digest(
     // The prompt contains all evidence. A service cwd such as '/' must never
     // become the selected repository for this read-only summary invocation.
     let working_dir = match tokio::task::spawn_blocking(move || {
-        tempfile::Builder::new()
-            .prefix("foundry-ops-summary-")
-            .tempdir_in(scratch_parent)
+        crate::gateway::RunFiles::create(
+            scratch_parent.join(format!("foundry-ops-summary-{}", uuid::Uuid::new_v4())),
+        )
     })
     .await
     {
@@ -164,7 +165,7 @@ async fn compose_digest(
         project,
         ReadOnlyAgentSpec {
             prompt,
-            working_dir: working_dir.path().to_path_buf(),
+            working_dir: working_dir.directory.clone(),
             agent_file: None,
             // Proactive ops-digest formation — not part of a request chain, so
             // there is no per-request override to honour. Uses the daemon default.
@@ -186,12 +187,11 @@ async fn compose_digest(
         |ns| fallback_digest(observed, Some(&ns.error)),
     );
 
-    // Explicit cleanup also stays off the async runtime. A cleanup failure
-    // cannot discard the composed digest.
-    match tokio::task::spawn_blocking(move || working_dir.close()).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => tracing::warn!(%error, "ops summary scratch cleanup failed"),
-        Err(error) => tracing::warn!(%error, "ops summary scratch cleanup failed"),
+    // Explicit cleanup also stays off the async runtime. Dropping the files
+    // removes them and logs a failure, which cannot discard the digest.
+    if let Err(error) = tokio::task::spawn_blocking(move || drop(working_dir)).await {
+        // Best-effort: as above.
+        tracing::warn!(%error, "ops summary scratch cleanup failed");
     }
     markdown
 }
@@ -314,6 +314,7 @@ fn fallback_digest(observed: &OpsObservedPayload, agent_error: Option<&str>) -> 
 
 #[cfg(test)]
 mod tests {
+    use foundry_sdk::files::FileProbe as _;
     use std::sync::Arc;
 
     use foundry_sdk::event::EventType;
@@ -446,11 +447,11 @@ mod tests {
             Box::pin(async move {
                 assert_eq!(request.access, crate::gateway::AgentAccess::ReadOnly);
                 assert_ne!(request.working_dir, std::env::current_dir().unwrap());
-                assert_eq!(std::fs::read_dir(&request.working_dir).unwrap().count(), 0);
+                assert_eq!(foundry_sdk::files::read_dir(&request.working_dir).unwrap().count(), 0);
                 *self.directory.lock().unwrap() = Some(request.working_dir.clone());
                 tokio::task::yield_now().await;
                 assert!(
-                    request.working_dir.is_dir(),
+                    request.working_dir.is_present_dir(),
                     "owned scratch directory must survive the invocation await"
                 );
                 Ok(crate::gateway::AgentResponse::success(
@@ -472,7 +473,7 @@ mod tests {
         let summary: OpsSummaryCompletedPayload = result.events[0].parse_payload().unwrap();
         assert!(summary.markdown.contains("needs an owner answer"));
         let path = agent.directory.lock().unwrap().clone().unwrap();
-        assert!(!path.exists(), "scratch directory must be cleaned after summary completes");
+        assert!(!path.present(), "scratch directory must be cleaned after summary completes");
     }
 
     #[test]
@@ -491,9 +492,9 @@ mod tests {
     }
     #[tokio::test]
     async fn scratch_setup_failure_preserves_anomaly_digest_without_invoking_agent() {
-        let home = tempfile::tempdir().unwrap();
+        let home = foundry_sdk::test_support::MemoryDir::new();
         let blocked = home.path().join("not-a-directory");
-        std::fs::write(&blocked, "unavailable scratch parent").unwrap();
+        foundry_sdk::files::write(&blocked, "unavailable scratch parent").unwrap();
         let agent = FakeAgentGateway::success();
         let mut observed =
             observed_with_events(true, vec![sample_event("low-disk", "host_disk_low")]);

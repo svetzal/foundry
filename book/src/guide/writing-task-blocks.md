@@ -218,6 +218,24 @@ async fn detached_head_recovery_succeeds() {
 }
 ```
 
+### Files in memory
+
+Production code reads and writes files through `foundry_sdk::files`, never
+through `std::fs` directly. A test can then use a directory that exists only in
+memory:
+
+```rust
+let dir = foundry_sdk::test_support::MemoryDir::new();
+foundry_sdk::files::write(dir.path().join("CHARTER.md"), "Our charter").unwrap();
+```
+
+A child process cannot see a `MemoryDir`. A test that runs real Git or a real
+shell needs `tempfile::tempdir()`, and must not use
+`#[tokio::test(start_paused = true)]`: paused time jumps ahead while the
+runtime waits for the child, so every timeout expires at once. For the same
+reason, never spin on `yield_now()` under paused time. The runtime is never
+idle, so the clock never moves and a surrounding timeout never fires.
+
 ### Stand-in scripts on disk
 
 Some tests need a real program on disk, for example a fake `mix` on `PATH` or

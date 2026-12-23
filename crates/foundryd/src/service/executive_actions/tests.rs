@@ -7,6 +7,7 @@ use crate::{
 };
 use foundry_blocks::trace_writer::TraceWriter;
 use foundry_engine::{engine::Engine, event_writer::EventWriter};
+use foundry_sdk::files::FileProbe as _;
 use foundry_sdk::{pacing::PacingPaths, registry::Registry};
 use std::{
     sync::{Arc, RwLock},
@@ -63,7 +64,7 @@ fn request(kind: &str) -> Delegation {
 
 #[tokio::test]
 async fn cancelled_operator_task_remains_cancelled_after_restart_and_submission_replay() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = foundry_sdk::test_support::MemoryDir::new();
     let path = tmp.path().join("campaigns.json");
     let ledger = tmp.path().join("work-items.json");
     let req = request("task");
@@ -96,7 +97,7 @@ async fn cancelled_operator_task_remains_cancelled_after_restart_and_submission_
 #[tokio::test]
 async fn campaign_and_initiative_replays_keep_one_bounded_source_and_one_admission() {
     for kind in ["campaign", "initiative"] {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = foundry_sdk::test_support::MemoryDir::new();
         let path = tmp.path().join("campaigns.json");
         let ledger = tmp.path().join("work-items.json");
         let req = request(kind);
@@ -125,7 +126,7 @@ async fn campaign_and_initiative_replays_keep_one_bounded_source_and_one_admissi
 
 #[test]
 fn missing_project_or_read_only_authority_creates_no_source_or_work() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = foundry_sdk::test_support::MemoryDir::new();
     let path = tmp.path().join("campaigns.json");
     let ledger = tmp.path().join("work-items.json");
     let ctx = context(tmp.path());
@@ -140,8 +141,8 @@ fn missing_project_or_read_only_authority_creates_no_source_or_work() {
         req.admit(&path, &ledger, &ctx).unwrap_err().code(),
         tonic::Code::FailedPrecondition
     );
-    assert!(!path.exists());
-    assert!(!ledger.exists());
+    assert!(!path.present());
+    assert!(!ledger.present());
 }
 
 #[test]
@@ -152,7 +153,7 @@ fn unreviewed_cycle_failure_reaches_its_campaign_and_initiative_until_work_resum
         work_item::{WorkItem, WorkItemSpec, WorkLane},
         work_source::WorkSource,
     };
-    let home = tempfile::tempdir().unwrap();
+    let home = foundry_sdk::test_support::MemoryDir::new();
     let path = home.path().join("campaigns.json");
     let ledger = home.path().join("work-items.json");
     let req = request("initiative");
@@ -227,7 +228,7 @@ fn campaign_and_initiative_wait_for_the_exact_stand_down_watch() {
         trunk_ci::{TrunkCiState, TrunkCiWatch, awaiting_reason},
         work_item::{WorkItem, WorkItemSpec, WorkLane},
     };
-    let home = tempfile::tempdir().unwrap();
+    let home = foundry_sdk::test_support::MemoryDir::new();
     let path = home.path().join("campaigns.json");
     let ledger = home.path().join("work-items.json");
     let req = request("initiative");

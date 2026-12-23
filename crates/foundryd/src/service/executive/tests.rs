@@ -1,5 +1,6 @@
 use super::*;
 use crate::service::tests::{ledger_item, test_service_with_work_items_path, write_ledger};
+use foundry_sdk::files::FileProbe as _;
 use foundry_sdk::gateway::{AgentResponse, fakes::FakeAgentGateway};
 use foundry_sdk::work_item::{WorkItemKind, WorkItemState};
 use serde_json::json;
@@ -25,9 +26,9 @@ fn assessment(action: &str, target: &str, detail: &str) -> AgentResponse {
     AgentResponse::success(json!({"action":action,"target":target,"detail":detail}).to_string())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn anomaly_deliveries_share_one_probe_and_a_verified_maintenance_outcome() {
-    let home = tempfile::tempdir().unwrap();
+    let home = foundry_sdk::test_support::MemoryDir::new();
     let service = scoped_service(home.path());
     let fact = json!({"proceed":true,"anomaly_present":true,"anomaly_ids":["failure-1"],
         "events":[{"id":"failure-1","domain":"infrastructure","event_type":"maintenance_fleet_failure","occurred_at":"2026-10-01T12:00:00Z","summary":"sample maintenance failed"}]});
@@ -64,9 +65,9 @@ async fn anomaly_deliveries_share_one_probe_and_a_verified_maintenance_outcome()
     assert_eq!(views[0].work_item_id, "wi_next");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn read_only_instruction_cannot_dispatch_even_when_the_assessor_requests_it() {
-    let home = tempfile::tempdir().unwrap();
+    let home = foundry_sdk::test_support::MemoryDir::new();
     let service = scoped_service(home.path());
     service.submit_instruction(request("investigate")).await.unwrap();
     service
@@ -78,12 +79,12 @@ async fn read_only_instruction_cannot_dispatch_even_when_the_assessor_requests_i
     let view = service.executive.list().await.unwrap().remove(0);
     assert_eq!(view.state, "failed");
     assert_eq!(view.target_id, "");
-    assert!(!service.work_items_path.exists());
+    assert!(!service.work_items_path.present());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn watched_task_failure_gets_diagnosed_without_creating_a_replacement() {
-    let home = tempfile::tempdir().unwrap();
+    let home = foundry_sdk::test_support::MemoryDir::new();
     let service = scoped_service(home.path());
     write_ledger(
         &service.work_items_path,
@@ -131,12 +132,13 @@ async fn watched_task_failure_gets_diagnosed_without_creating_a_replacement() {
     let view = restored.executive.list().await.unwrap().remove(0);
     assert_eq!(view.state, "completed");
     assert_eq!(view.work_item_id, "wi_watched");
-    assert!(!service.campaigns_path.exists());
+    let campaigns = foundry_sdk::files::read_to_string(&service.campaigns_path).unwrap();
+    assert_eq!(campaigns, "", "no replacement campaign was written");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn transient_provider_failure_retains_work_for_retry_without_a_second_owner_request() {
-    let home = tempfile::tempdir().unwrap();
+    let home = foundry_sdk::test_support::MemoryDir::new();
     let service = scoped_service(home.path());
     service.submit_instruction(request("investigate")).await.unwrap();
     let agent = FakeAgentGateway::unavailable("provider unavailable");
@@ -148,9 +150,9 @@ async fn transient_provider_failure_retains_work_for_retry_without_a_second_owne
     assert_eq!(before, service.executive.list().await.unwrap());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_missed_observation_is_recovered_once_from_the_event_journal() {
-    let home = tempfile::tempdir().unwrap();
+    let home = foundry_sdk::test_support::MemoryDir::new();
     let mut service = scoped_service(home.path());
     service.events_dir = home.path().join("events");
     service.replay_observations().await.unwrap();
@@ -191,7 +193,11 @@ async fn exercise_recheck_policy(
             .contains("recommendation-only")
     );
     let policy_path = home.join("executive-policy.json");
-    std::fs::write(&policy_path, r#"{"campaign_settlement_recheck_projects":["other"]}"#).unwrap();
+    foundry_sdk::files::write(
+        &policy_path,
+        r#"{"campaign_settlement_recheck_projects":["other"]}"#,
+    )
+    .unwrap();
     service.executive_pass(agent).await.unwrap();
     assert!(
         CampaignStore::load(&service.campaigns_path)
@@ -203,7 +209,11 @@ async fn exercise_recheck_policy(
             .unwrap()
             .is_pending()
     );
-    std::fs::write(policy_path, r#"{"campaign_settlement_recheck_projects":["sample"]}"#).unwrap();
+    foundry_sdk::files::write(
+        policy_path,
+        r#"{"campaign_settlement_recheck_projects":["sample"]}"#,
+    )
+    .unwrap();
     let mut events = service.ctx.event_tx.subscribe();
     service.executive_pass(agent).await.unwrap();
     // The accepted recheck spawns the campaign's advance in the background, and
@@ -223,9 +233,9 @@ async fn exercise_recheck_policy(
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn recovery_request_survives_a_report_only_assessment_and_gets_a_linked_task() {
-    let home = tempfile::tempdir().unwrap();
+    let home = foundry_sdk::test_support::MemoryDir::new();
     let service = campaign_service(home.path());
     let mut instruction = request("task");
     instruction.instruction = "Recover the preserved work if possible.".into();
@@ -241,9 +251,9 @@ async fn recovery_request_survives_a_report_only_assessment_and_gets_a_linked_ta
     assert_eq!(view.target_id, view.work_item_id);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn repeated_advice_cannot_complete_a_task_request() {
-    let home = tempfile::tempdir().unwrap();
+    let home = foundry_sdk::test_support::MemoryDir::new();
     let service = scoped_service(home.path());
     service.submit_instruction(request("task")).await.unwrap();
     service
@@ -258,7 +268,7 @@ async fn repeated_advice_cannot_complete_a_task_request() {
     assert!(view.updates.last().unwrap().detail.contains("No work was started"));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn campaign_recovery_uses_settled_evidence_only_once_across_restarts() {
     use foundry_sdk::{
         campaign::{CampaignCycle, CampaignStatus, CampaignStore},
@@ -266,7 +276,7 @@ async fn campaign_recovery_uses_settled_evidence_only_once_across_restarts() {
         time::UtcDateTime,
         work_source::WorkSource,
     };
-    let home = tempfile::tempdir().unwrap();
+    let home = foundry_sdk::test_support::MemoryDir::new();
     let open = || campaign_service(home.path());
     let service = open();
     service.submit_instruction(request("campaign")).await.unwrap();
@@ -361,9 +371,9 @@ async fn campaign_recovery_uses_settled_evidence_only_once_across_restarts() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pending_decision_reaches_the_assessor_after_newer_work_lands() {
-    let home = tempfile::tempdir().unwrap();
+    let home = foundry_sdk::test_support::MemoryDir::new();
     let service = scoped_service(home.path());
     let mut items: Vec<_> = ["sample", "other"]
         .into_iter()
@@ -400,12 +410,12 @@ async fn pending_decision_reaches_the_assessor_after_newer_work_lands() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn recorded_reconciliations_assess_two_findings_and_count_nineteen_repeats() {
     let fixture: serde_json::Value =
         serde_json::from_str(include_str!("../../../tests/fixtures/executive-reconciliation.json"))
             .unwrap();
-    let home = tempfile::tempdir().unwrap();
+    let home = foundry_sdk::test_support::MemoryDir::new();
     let agent = FakeAgentGateway::always(assessment("report", "", "Evidence assessed."));
     for snapshot in fixture["reports"].as_array().unwrap() {
         let findings: Vec<_> = snapshot["items"]
@@ -458,9 +468,9 @@ fn reconciliation(findings: &[&serde_json::Value], success: bool) -> Event {
     )
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn changed_evidence_reassesses_and_verified_resolution_allows_recurrence() {
-    let home = tempfile::tempdir().unwrap();
+    let home = foundry_sdk::test_support::MemoryDir::new();
     let service = scoped_service(home.path());
     let agent = FakeAgentGateway::always(assessment("report", "", "Evidence assessed."));
     let mut finding = json!({"project":"sample","category":"unresolved","identity":"wi_sample","detail":"original"});
@@ -561,10 +571,10 @@ async fn investigation(service: &FoundryService, event: &Event) -> ExecutiveInve
     views.into_iter().find(|view| view.id == id).unwrap()
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_escalation_answered_or_replaced_closes_its_investigation() {
     use foundry_sdk::campaign::escalation::REESCALATION_REASON;
-    let home = tempfile::tempdir().unwrap();
+    let home = foundry_sdk::test_support::MemoryDir::new();
     let replaced = escalated("held", "which port?", 100);
     let current = escalated("held", "budget exhausted (6)", 200);
     let restated = escalated("held", REESCALATION_REASON, 300);
@@ -608,7 +618,7 @@ async fn an_escalation_answered_or_replaced_closes_its_investigation() {
 
     // The campaign resumes: its remaining questions close from the store
     // alone, without reading the event log again.
-    std::fs::remove_dir_all(&service.events_dir).unwrap();
+    foundry_sdk::files::remove_dir_all(&service.events_dir).unwrap();
     save_campaigns(&service, &[("held", "active"), ("resumed", "active")]);
     service.executive_pass(agent.as_ref()).await.unwrap();
     for event in [&current, &restated] {
@@ -617,9 +627,9 @@ async fn an_escalation_answered_or_replaced_closes_its_investigation() {
     assert_ne!(investigation(&service, &unknown).await.state, "completed");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_answered_escalation_stays_open_under_a_reply_or_linked_work() {
-    let home = tempfile::tempdir().unwrap();
+    let home = foundry_sdk::test_support::MemoryDir::new();
     let replied = escalated("done", "which port?", 100);
     let linked = escalated("done", "which name?", 200);
     let awaiting = escalated("done", "which colour?", 300);
@@ -650,9 +660,9 @@ async fn an_answered_escalation_stays_open_under_a_reply_or_linked_work() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_operators_instruction_and_other_observations_are_never_closed() {
-    let home = tempfile::tempdir().unwrap();
+    let home = foundry_sdk::test_support::MemoryDir::new();
     let other = {
         let mut event = escalated("done", "which port?", 100);
         event.event_type = EventType::CampaignCompleted;

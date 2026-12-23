@@ -3,7 +3,6 @@ use super::FoundryService;
 use foundry_sdk::event::{Event, EventType};
 use std::{
     collections::BTreeMap,
-    fs::File,
     io::{BufRead, BufReader, ErrorKind, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
@@ -16,7 +15,7 @@ fn internal(e: impl std::fmt::Display) -> Status {
 }
 
 fn read_batch(dir: &Path, offsets: &mut Offsets, first_start: bool) -> Result<Vec<Event>, Status> {
-    let files = match std::fs::read_dir(dir) {
+    let files = match foundry_sdk::files::read_dir(dir) {
         Ok(files) => files,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(vec![]),
         Err(e) => return Err(internal(e)),
@@ -35,8 +34,8 @@ fn read_batch(dir: &Path, offsets: &mut Offsets, first_start: bool) -> Result<Ve
         else {
             continue;
         };
-        let file = File::open(&path).map_err(internal)?;
-        let size = file.metadata().map_err(internal)?.len();
+        let file = foundry_sdk::files::open(&path).map_err(internal)?;
+        let size = foundry_sdk::files::metadata(&path).map_err(internal)?.len();
         let offset = offsets.entry(name.to_owned()).or_default();
         if first_start {
             *offset = size;
@@ -81,7 +80,7 @@ fn read_batch(dir: &Path, offsets: &mut Offsets, first_start: bool) -> Result<Ve
 impl FoundryService {
     pub(super) async fn replay_observations(&self) -> Result<(), Status> {
         let path = self.work_items_path.with_file_name("executive-observations.json");
-        let old = match tokio::fs::read(&path).await {
+        let old = match foundry_sdk::files::nonblocking::read(&path).await {
             Ok(bytes) => Some(serde_json::from_slice::<Offsets>(&bytes).map_err(internal)?),
             Err(e) if e.kind() == ErrorKind::NotFound => None,
             Err(e) => return Err(internal(e)),
@@ -103,11 +102,16 @@ impl FoundryService {
         }
         let tmp = path.with_extension("json.tmp");
         if let Some(parent) = path.parent() {
-            tokio::fs::create_dir_all(parent).await.map_err(internal)?;
+            foundry_sdk::files::nonblocking::create_dir_all(parent)
+                .await
+                .map_err(internal)?;
         }
-        tokio::fs::write(&tmp, serde_json::to_vec(&offsets).map_err(internal)?)
-            .await
-            .map_err(internal)?;
-        tokio::fs::rename(tmp, path).await.map_err(internal)
+        foundry_sdk::files::nonblocking::write(
+            &tmp,
+            serde_json::to_vec(&offsets).map_err(internal)?,
+        )
+        .await
+        .map_err(internal)?;
+        foundry_sdk::files::nonblocking::rename(tmp, path).await.map_err(internal)
     }
 }

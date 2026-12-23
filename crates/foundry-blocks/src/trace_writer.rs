@@ -1,3 +1,4 @@
+use foundry_sdk::files::FileProbe as _;
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -32,7 +33,7 @@ impl TraceWriter {
         static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let date = UtcDateTime::now().format("%Y-%m-%d");
         let dir = self.base_dir.join(&date);
-        std::fs::create_dir_all(&dir)?;
+        foundry_sdk::files::create_dir_all(&dir)?;
         let path = dir.join(format!("{event_id}.json"));
         let json = serde_json::to_string_pretty(result)?;
         // Not `.json`, so a listing never reads a file still being written.
@@ -41,9 +42,9 @@ impl TraceWriter {
             std::process::id(),
             WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-        std::fs::write(&staging, json)?;
-        if let Err(error) = std::fs::rename(&staging, &path) {
-            if let Err(cleanup) = std::fs::remove_file(&staging) {
+        foundry_sdk::files::write(&staging, json)?;
+        if let Err(error) = foundry_sdk::files::rename(&staging, &path) {
+            if let Err(cleanup) = foundry_sdk::files::remove_file(&staging) {
                 // Best-effort: the rename error below is the fault that
                 // matters; a stray staging file is skipped by every reader.
                 tracing::warn!(path = %staging.display(), error = %cleanup, "could not remove trace staging file");
@@ -60,17 +61,17 @@ impl TraceWriter {
         let filename = format!("{event_id}.json");
         // Best-effort: the base trace directory may not exist yet (no traces
         // written so far); treat that as "not found" rather than an error.
-        let Ok(entries) = std::fs::read_dir(&self.base_dir) else {
+        let Ok(entries) = foundry_sdk::files::read_dir(&self.base_dir) else {
             tracing::debug!(base_dir = %self.base_dir.display(), "trace base dir unreadable while looking up trace by event id");
             return None;
         };
         for entry in entries.flatten() {
-            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            if entry.file_type().is_ok_and(foundry_sdk::files::FileKind::is_dir) {
                 let candidate = entry.path().join(&filename);
-                if candidate.exists() {
+                if candidate.present() {
                     // Best-effort: a trace file that fails to read or parse is
                     // treated as absent rather than failing the whole lookup.
-                    match std::fs::read_to_string(&candidate) {
+                    match foundry_sdk::files::read_to_string(&candidate) {
                         Ok(content) => match serde_json::from_str(&content) {
                             Ok(result) => return Some(result),
                             Err(err) => {
@@ -119,7 +120,7 @@ impl TraceWriter {
     fn read_index_from_dir(dir: &std::path::Path, project_filter: Option<&str>) -> Vec<TraceIndex> {
         // Best-effort: a missing date directory just means no traces for that
         // day; callers treat an empty listing the same as "not found".
-        let Ok(entries) = std::fs::read_dir(dir) else {
+        let Ok(entries) = foundry_sdk::files::read_dir(dir) else {
             return vec![];
         };
         let mut indices_with_time = Vec::new();
@@ -131,7 +132,7 @@ impl TraceWriter {
             // Best-effort: a trace file that can't be read or parsed is
             // skipped so one corrupt/unreadable file doesn't fail the whole
             // listing; the remaining valid traces are still returned.
-            let content = match std::fs::read_to_string(&path) {
+            let content = match foundry_sdk::files::read_to_string(&path) {
                 Ok(content) => content,
                 Err(err) => {
                     tracing::warn!(path = %path.display(), error = %err, "failed to read trace file, skipping");
@@ -198,7 +199,7 @@ mod tests {
     /// failure terminal for a workflow that succeeded.
     #[test]
     fn a_reader_never_sees_a_half_written_result() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let writer = std::sync::Arc::new(TraceWriter::new(dir.path().to_str().unwrap()));
         let mut result = sample_result(EventType::CampaignAdvanceRequested, "p");
         for _ in 0..200 {
@@ -232,7 +233,7 @@ mod tests {
         }
         assert_eq!(misses, 0, "reads that found no complete result");
         let leftovers: Vec<_> =
-            std::fs::read_dir(dir.path().join(UtcDateTime::now().format("%Y-%m-%d")))
+            foundry_sdk::files::read_dir(dir.path().join(UtcDateTime::now().format("%Y-%m-%d")))
                 .unwrap()
                 .flatten()
                 .map(|entry| entry.file_name())
@@ -267,7 +268,7 @@ mod tests {
 
     #[test]
     fn write_and_read_round_trip() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let writer = TraceWriter::new(dir.path().to_str().unwrap());
         let result = sample_result(EventType::GreetingRequested, "test-project");
 
@@ -282,14 +283,14 @@ mod tests {
 
     #[test]
     fn read_returns_none_for_unknown_event_id() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let writer = TraceWriter::new(dir.path().to_str().unwrap());
         assert!(writer.read("nonexistent").is_none());
     }
 
     #[test]
     fn list_date_returns_index_for_written_traces() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let writer = TraceWriter::new(dir.path().to_str().unwrap());
         let result = sample_result(EventType::GreetingRequested, "proj-a");
 
@@ -307,14 +308,15 @@ mod tests {
 
     #[test]
     fn list_date_skips_corrupt_file_and_returns_remaining_valid_traces() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let writer = TraceWriter::new(dir.path().to_str().unwrap());
         let result = sample_result(EventType::GreetingRequested, "proj-a");
         writer.write("evt_good", &result).expect("write");
 
         let today = UtcDateTime::now().format("%Y-%m-%d");
         let date_dir = dir.path().join(&today);
-        std::fs::write(date_dir.join("evt_bad.json"), "not valid json").expect("write corrupt");
+        foundry_sdk::files::write(date_dir.join("evt_bad.json"), "not valid json")
+            .expect("write corrupt");
 
         let indices = writer.list_date(&today, None);
 
@@ -324,7 +326,7 @@ mod tests {
 
     #[test]
     fn list_date_returns_empty_for_missing_directory() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let writer = TraceWriter::new(dir.path().to_str().unwrap());
         let indices = writer.list_date("1999-01-01", None);
         assert!(indices.is_empty());
@@ -332,7 +334,7 @@ mod tests {
 
     #[test]
     fn list_recent_returns_days_with_traces() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let writer = TraceWriter::new(dir.path().to_str().unwrap());
         let result = sample_result(EventType::GreetingRequested, "proj-b");
 

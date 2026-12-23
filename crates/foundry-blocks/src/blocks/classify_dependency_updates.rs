@@ -149,7 +149,7 @@ pub(crate) fn latest_advisories(events_dir: &Path, project: &str) -> Advisories 
     let mut latest: Option<(foundry_sdk::time::UtcDateTime, SupplyChainScannedPayload)> = None;
     for month in months.iter().collect::<std::collections::BTreeSet<_>>() {
         let path = events_dir.join(format!("{month}.jsonl"));
-        let text = match std::fs::read_to_string(&path) {
+        let text = match foundry_sdk::files::read_to_string(&path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
@@ -341,12 +341,12 @@ mod tests {
 
     fn repo() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
+        foundry_sdk::files::write(
             dir.path().join("Cargo.toml"),
             "[package]\nname='app'\n[dependencies]\nserde='1.0.100'\nrand='0.8'\n",
         )
         .unwrap();
-        std::fs::write(
+        foundry_sdk::files::write(
             dir.path().join("Cargo.lock"),
             "version=4\n[[package]]\nname='serde'\nversion='1.0.100'\nsource='registry+https://github.com/rust-lang/crates.io-index'\n[[package]]\nname='rand'\nversion='0.8.5'\nsource='registry+https://github.com/rust-lang/crates.io-index'\n",
         )
@@ -394,7 +394,7 @@ mod tests {
 
     #[test]
     fn accepts_returns_false_when_gate_resolution_is_not_for_maintain() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let b = block(dir.path(), None, dir.path());
         assert!(!b.accepts(&gates_trigger("iterate")));
         assert!(b.accepts(&gates_trigger("maintain")));
@@ -402,7 +402,7 @@ mod tests {
 
     #[test]
     fn accepts_returns_true_when_maintenance_completes_or_a_review_is_requested() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let b = block(dir.path(), None, dir.path());
         let done =
             test_event!(EventType::ProjectMaintenanceCompleted, "my-project", {"success": true});
@@ -414,7 +414,7 @@ mod tests {
     #[tokio::test]
     async fn before_maintain_it_emits_the_brief_and_carries_the_gates_forward() {
         let dir = repo();
-        let events = tempfile::tempdir().unwrap();
+        let events = foundry_sdk::test_support::MemoryDir::new();
         let b = block(dir.path(), Some(UpdatePolicy::Patch), events.path());
 
         let result = b.execute(&gates_trigger("maintain")).await.unwrap();
@@ -450,7 +450,7 @@ mod tests {
     #[tokio::test]
     async fn after_maintain_it_records_the_outcome_and_phase() {
         let dir = repo();
-        let events = tempfile::tempdir().unwrap();
+        let events = foundry_sdk::test_support::MemoryDir::new();
         let b = block(dir.path(), None, events.path());
         let done = test_event!(EventType::ProjectMaintenanceCompleted, "my-project", {
             "project": "my-project", "success": false, "summary": "gates failed", "workflow": "maintain",
@@ -466,7 +466,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_project_missing_from_the_registry_is_a_block_failure() {
-        let events = tempfile::tempdir().unwrap();
+        let events = foundry_sdk::test_support::MemoryDir::new();
         let b = ClassifyDependencyUpdates::with_source(
             Arc::new(FakeVersionSource::with(&[])),
             test_helpers::empty_registry(),
@@ -484,8 +484,8 @@ mod tests {
     #[tokio::test]
     async fn malformed_holds_are_reported_and_classification_continues() {
         let dir = repo();
-        std::fs::write(dir.path().join(".dependency-holds.json"), "{ nope").unwrap();
-        let events = tempfile::tempdir().unwrap();
+        foundry_sdk::files::write(dir.path().join(".dependency-holds.json"), "{ nope").unwrap();
+        let events = foundry_sdk::test_support::MemoryDir::new();
         let b = block(dir.path(), None, events.path());
         let review = test_event!(EventType::DependencyReviewRequested, "my-project", {});
 
@@ -527,15 +527,15 @@ mod tests {
         );
         event.occurred_at = occurred;
         let path = dir.join(format!("{}.jsonl", occurred.format("%Y-%m")));
-        let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+        let mut text = foundry_sdk::files::read_to_string(&path).unwrap_or_default();
         text.push_str(&serde_json::to_string(&event).unwrap());
         text.push('\n');
-        std::fs::write(path, text).unwrap();
+        foundry_sdk::files::write(path, text).unwrap();
     }
 
     #[test]
     fn the_newest_recent_scan_supplies_advisories() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let now = foundry_sdk::time::UtcDateTime::now();
         write_scan(
             dir.path(),
@@ -557,7 +557,7 @@ mod tests {
 
     #[test]
     fn stale_or_missing_scans_say_so() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let a = latest_advisories(dir.path(), "my-project");
         assert!(a.findings.is_empty(), "expected `a.findings` to be empty: {:?}", a.findings);
         assert!(a.source.unwrap().contains("no supply-chain scan"));
@@ -576,7 +576,7 @@ mod tests {
     #[tokio::test]
     async fn a_recent_advisory_reaches_the_brief_as_a_security_fix() {
         let dir = repo();
-        let events = tempfile::tempdir().unwrap();
+        let events = foundry_sdk::test_support::MemoryDir::new();
         write_scan(
             events.path(),
             "my-project",
@@ -596,7 +596,7 @@ mod tests {
     #[tokio::test]
     async fn a_review_can_preview_another_policy_without_touching_the_registry() {
         let dir = repo();
-        let events = tempfile::tempdir().unwrap();
+        let events = foundry_sdk::test_support::MemoryDir::new();
         let b = block(dir.path(), Some(UpdatePolicy::Patch), events.path());
         let review =
             test_event!(EventType::DependencyReviewRequested, "my-project", {"policy": "major"});
@@ -612,7 +612,7 @@ mod tests {
     #[tokio::test]
     async fn only_a_review_may_override_the_policy() {
         let dir = repo();
-        let events = tempfile::tempdir().unwrap();
+        let events = foundry_sdk::test_support::MemoryDir::new();
         let b = block(dir.path(), Some(UpdatePolicy::Patch), events.path());
         let mut trigger = gates_trigger("maintain");
         trigger.payload["policy"] = serde_json::json!("major");
@@ -639,7 +639,7 @@ mod tests {
         git(other.path(), &["clone", "-q", remote.path().to_str().unwrap(), "."]);
         git(other.path(), &["config", "user.email", "t@example.com"]);
         git(other.path(), &["config", "user.name", "T"]);
-        std::fs::write(other.path().join("x"), "x").unwrap();
+        foundry_sdk::files::write(other.path().join("x"), "x").unwrap();
         git(other.path(), &["add", "-A"]);
         git(other.path(), &["commit", "-q", "-m", "two"]);
         git(other.path(), &["push", "-q", "origin", "main"]);

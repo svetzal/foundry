@@ -351,7 +351,7 @@ mod tests {
 
     #[tokio::test]
     async fn scouts_drift_successfully() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent_response = crate::gateway::AgentResponse {
             stdout: r#"{"candidates": [
                 {
@@ -431,7 +431,7 @@ mod tests {
 
     #[tokio::test]
     async fn handles_empty_candidates() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::sequence(vec![crate::gateway::AgentResponse {
             stdout: r#"{"candidates": []}"#.to_string(),
             stderr: String::new(),
@@ -456,7 +456,7 @@ mod tests {
 
     #[tokio::test]
     async fn handles_invalid_json_from_agent() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::sequence(vec![crate::gateway::AgentResponse {
             stdout: "This is not JSON at all".to_string(),
             stderr: String::new(),
@@ -481,7 +481,7 @@ mod tests {
 
     #[tokio::test]
     async fn agent_non_success_emits_empty_assessment() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::failure("something went wrong");
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());

@@ -23,6 +23,7 @@ pub mod gate_file;
 pub mod gate_runner;
 pub mod gateway;
 pub(crate) mod git_hook_timeout;
+pub(crate) mod run_home;
 pub mod scanner;
 pub(crate) mod scratch;
 pub mod shell;

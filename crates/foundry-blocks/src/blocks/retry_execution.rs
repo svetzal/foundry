@@ -186,7 +186,7 @@ mod tests {
 
     #[tokio::test]
     async fn emits_execution_completed_on_success() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success_with("Fixed formatting");
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());
@@ -205,7 +205,7 @@ mod tests {
 
     #[tokio::test]
     async fn includes_failure_context_in_prompt() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success();
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());
@@ -226,7 +226,7 @@ mod tests {
 
     #[tokio::test]
     async fn emits_execution_completed_on_failure() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::failure("still broken");
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());
@@ -263,7 +263,7 @@ mod tests {
 
     #[tokio::test]
     async fn includes_prior_execution_output_in_prompt() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success();
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());
@@ -297,7 +297,7 @@ mod tests {
 
     #[tokio::test]
     async fn emitted_event_includes_execution_output() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success_with("Fixed the issue");
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());
@@ -323,7 +323,7 @@ mod tests {
         use crate::gateway::fakes::FakeShellGateway;
         use crate::shell::CommandResult;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success_with("Fixed formatting");
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());
@@ -356,7 +356,7 @@ mod tests {
     async fn reports_no_changes_when_tree_clean() {
         use crate::gateway::fakes::FakeShellGateway;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success();
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());
@@ -370,7 +370,7 @@ mod tests {
     async fn tolerates_git_status_failure() {
         use crate::gateway::fakes::FakeShellGateway;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success_with("Fixed issue");
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());
@@ -385,7 +385,7 @@ mod tests {
     async fn iterate_retry_clean_tree_overrides_to_failure() {
         use crate::gateway::fakes::FakeShellGateway;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success();
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());
@@ -407,7 +407,7 @@ mod tests {
     async fn maintain_retry_clean_tree_remains_success() {
         use crate::gateway::fakes::FakeShellGateway;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success();
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());
@@ -423,7 +423,7 @@ mod tests {
 
     #[tokio::test]
     async fn forwards_actions_from_payload() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success();
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());
@@ -445,7 +445,7 @@ mod tests {
 
     #[tokio::test]
     async fn retries_tell_the_agent_not_to_push() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success();
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());
@@ -470,7 +470,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_maintain_retry_forbids_further_dependency_moves() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success();
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());

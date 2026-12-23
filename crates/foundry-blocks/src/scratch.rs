@@ -22,6 +22,7 @@
 //! and every file larger than [`KEPT_FILE_CAP_BYTES`], and records what it
 //! removed in [`TRIMMED_RECORD_FILE`].
 
+use foundry_sdk::files::FileProbe as _;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -47,7 +48,7 @@ const PAYLOAD_KEY: &str = "scratch_dir";
 /// under `evidence_root`, with its [`LOGS_DIR`].
 pub(crate) fn allocate(evidence_root: &Path, trace_id: &str) -> std::io::Result<PathBuf> {
     let directory = evidence_root.join(trace_id).join(uuid::Uuid::new_v4().to_string());
-    std::fs::create_dir_all(directory.join(LOGS_DIR))?;
+    foundry_sdk::files::create_dir_all(directory.join(LOGS_DIR))?;
     Ok(directory)
 }
 
@@ -61,7 +62,7 @@ fn trace_dir_name(trace_id: Option<&str>) -> String {
 /// A new scratch directory in Foundry's evidence store for a session of
 /// `trace_id`.
 pub(crate) fn allocate_in_evidence_store(trace_id: Option<&str>) -> std::io::Result<PathBuf> {
-    allocate(&foundry_sdk::paths::evidence_dir(), &trace_dir_name(trace_id))
+    allocate(&crate::run_home::evidence_dir(), &trace_dir_name(trace_id))
 }
 
 /// Give the run in `payload` a new scratch directory and record it there,
@@ -87,7 +88,7 @@ pub(crate) fn ensure_in(
 ) -> std::io::Result<PathBuf> {
     if let Some(recorded) = payload.get(PAYLOAD_KEY).and_then(serde_json::Value::as_str) {
         let directory = PathBuf::from(recorded);
-        std::fs::create_dir_all(directory.join(LOGS_DIR))?;
+        foundry_sdk::files::create_dir_all(directory.join(LOGS_DIR))?;
         return Ok(directory);
     }
     allocate_into(payload, evidence_root, trace_id)
@@ -233,9 +234,9 @@ fn list_files(root: &Path) -> std::io::Result<Vec<ScratchFile>> {
     let mut files = Vec::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(directory) = pending.pop() {
-        for entry in std::fs::read_dir(&directory)? {
+        for entry in foundry_sdk::files::read_dir(&directory)? {
             let entry = entry?;
-            let metadata = std::fs::symlink_metadata(entry.path())?;
+            let metadata = foundry_sdk::files::symlink_metadata(entry.path())?;
             if metadata.is_dir() {
                 pending.push(entry.path());
                 continue;
@@ -258,7 +259,7 @@ fn list_files(root: &Path) -> std::io::Result<Vec<ScratchFile>> {
 /// record what was removed in [`TRIMMED_RECORD_FILE`]. A missing directory
 /// has nothing to trim. Returns the record.
 pub(crate) fn trim(scratch: &Path, file_cap_bytes: u64) -> std::io::Result<TrimmedRecord> {
-    if !scratch.is_dir() {
+    if !scratch.is_present_dir() {
         return Ok(TrimmedRecord::default());
     }
     let record = plan_trim(&list_files(scratch)?, file_cap_bytes);
@@ -266,12 +267,15 @@ pub(crate) fn trim(scratch: &Path, file_cap_bytes: u64) -> std::io::Result<Trimm
         return Ok(record);
     }
     for directory in &record.directories {
-        std::fs::remove_dir_all(scratch.join(&directory.path))?;
+        foundry_sdk::files::remove_dir_all(scratch.join(&directory.path))?;
     }
     for file in &record.oversized {
-        std::fs::remove_file(scratch.join(&file.path))?;
+        foundry_sdk::files::remove_file(scratch.join(&file.path))?;
     }
-    std::fs::write(scratch.join(TRIMMED_RECORD_FILE), serde_json::to_vec_pretty(&record)?)?;
+    foundry_sdk::files::write(
+        scratch.join(TRIMMED_RECORD_FILE),
+        serde_json::to_vec_pretty(&record)?,
+    )?;
     tracing::info!(
         files = record.files,
         bytes = record.bytes,
@@ -364,45 +368,46 @@ mod tests {
 
     #[test]
     fn trim_removes_build_output_from_disk_and_keeps_evidence() {
-        let root = tempfile::tempdir().unwrap();
+        let root = foundry_sdk::test_support::MemoryDir::new();
         let scratch = allocate(root.path(), "trace").unwrap();
-        std::fs::write(scratch.join(PROOF_FILE), "{}").unwrap();
-        std::fs::write(scratch.join(LOGS_DIR).join("1.stdout.log"), "ok").unwrap();
-        std::fs::create_dir_all(scratch.join("coverage-target/debug")).unwrap();
-        std::fs::write(scratch.join("coverage-target/debug/bin"), "0123456789").unwrap();
-        std::fs::write(scratch.join("dump.sqlite"), "0123456789").unwrap();
+        foundry_sdk::files::write(scratch.join(PROOF_FILE), "{}").unwrap();
+        foundry_sdk::files::write(scratch.join(LOGS_DIR).join("1.stdout.log"), "ok").unwrap();
+        foundry_sdk::files::create_dir_all(scratch.join("coverage-target/debug")).unwrap();
+        foundry_sdk::files::write(scratch.join("coverage-target/debug/bin"), "0123456789").unwrap();
+        foundry_sdk::files::write(scratch.join("dump.sqlite"), "0123456789").unwrap();
 
         let record = trim(&scratch, 5).unwrap();
 
         assert_eq!((record.files, record.bytes), (2, 20));
-        assert!(!scratch.join("coverage-target").exists());
-        assert!(!scratch.join("dump.sqlite").exists());
-        assert!(scratch.join(PROOF_FILE).is_file());
-        assert!(scratch.join(LOGS_DIR).join("1.stdout.log").is_file());
-        let written: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(scratch.join(TRIMMED_RECORD_FILE)).unwrap())
-                .unwrap();
+        assert!(!scratch.join("coverage-target").present());
+        assert!(!scratch.join("dump.sqlite").present());
+        assert!(scratch.join(PROOF_FILE).is_present_file());
+        assert!(scratch.join(LOGS_DIR).join("1.stdout.log").is_present_file());
+        let written: serde_json::Value = serde_json::from_slice(
+            &foundry_sdk::files::read(scratch.join(TRIMMED_RECORD_FILE)).unwrap(),
+        )
+        .unwrap();
         assert_eq!(written["directories"][0]["path"], "coverage-target");
         assert_eq!(written["oversized"][0]["path"], "dump.sqlite");
     }
 
     #[test]
     fn a_trim_with_nothing_to_remove_writes_no_record() {
-        let root = tempfile::tempdir().unwrap();
+        let root = foundry_sdk::test_support::MemoryDir::new();
         let scratch = allocate(root.path(), "trace").unwrap();
-        std::fs::write(scratch.join(PROOF_FILE), "{}").unwrap();
+        foundry_sdk::files::write(scratch.join(PROOF_FILE), "{}").unwrap();
         assert!(trim(&scratch, KEPT_FILE_CAP_BYTES).unwrap().is_empty());
-        assert!(!scratch.join(TRIMMED_RECORD_FILE).exists());
+        assert!(!scratch.join(TRIMMED_RECORD_FILE).present());
         assert!(trim(&root.path().join("absent"), 1).unwrap().is_empty());
     }
 
     #[test]
     fn a_retry_keeps_its_scratch_and_a_new_task_run_gets_a_fresh_one() {
-        let root = tempfile::tempdir().unwrap();
+        let root = foundry_sdk::test_support::MemoryDir::new();
         let mut payload = serde_json::json!({});
         let first = ensure_in(&mut payload, root.path(), Some("trace")).unwrap();
         assert!(first.starts_with(root.path().join("trace")));
-        assert!(first.join(LOGS_DIR).is_dir());
+        assert!(first.join(LOGS_DIR).is_present_dir());
         assert_eq!(payload["scratch_dir"], first.to_string_lossy().as_ref());
 
         assert_eq!(ensure_in(&mut payload, root.path(), Some("trace")).unwrap(), first);

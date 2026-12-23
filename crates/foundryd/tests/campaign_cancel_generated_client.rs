@@ -19,6 +19,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/in_process.rs"]
+mod in_process;
+
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -32,23 +35,25 @@ use foundry_sdk::payload::CampaignCancelledPayload;
 use foundry_sdk::registry::Registry;
 use foundry_sdk::sentinel::SentinelStore;
 use foundryd::{
-    proto::{CancelCampaignRequest, foundry_client::FoundryClient, foundry_server::FoundryServer},
+    proto::CancelCampaignRequest,
     service::{FoundryService, RuntimeContext, StoreConfig},
     trace_store::TraceStore,
     workflow_tracker::WorkflowTracker,
 };
-use tempfile::{NamedTempFile, TempDir};
 use tokio::sync::{Notify, broadcast};
-use tokio_stream::wrappers::TcpListenerStream;
-use tonic::transport::Server;
 
 // ── Test harness ─────────────────────────────────────────────────────────────
 
-fn make_service() -> (FoundryService, NamedTempFile, broadcast::Receiver<Event>, TempDir) {
+fn make_service() -> (
+    FoundryService,
+    foundry_sdk::test_support::MemoryFile,
+    broadcast::Receiver<Event>,
+    foundry_sdk::test_support::MemoryDir,
+) {
     let (event_tx, rx) = broadcast::channel(64);
     let engine = Arc::new(Engine::new().with_event_broadcaster(event_tx.clone()));
 
-    let tmp_traces = tempfile::tempdir().expect("tempdir for traces");
+    let tmp_traces = foundry_sdk::test_support::MemoryDir::new();
     let trace_writer =
         Arc::new(TraceWriter::new(tmp_traces.path().to_str().expect("trace dir must be UTF-8")));
     let trace_store = Arc::new(TraceStore::with_trace_writer(
@@ -61,12 +66,12 @@ fn make_service() -> (FoundryService, NamedTempFile, broadcast::Receiver<Event>,
         projects: vec![],
     }));
 
-    let tmp_registry = NamedTempFile::new().expect("tempfile for registry");
+    let tmp_registry = foundry_sdk::test_support::MemoryFile::new();
     let registry_path = tmp_registry.path().to_path_buf();
-    let tmp_campaigns = NamedTempFile::new().expect("tempfile for campaigns");
+    let tmp_campaigns = foundry_sdk::test_support::MemoryFile::new();
     let campaigns_path = tmp_campaigns.path().to_path_buf();
     let sentinels = Arc::new(RwLock::new(SentinelStore::default_seed()));
-    let tmp_sentinels = NamedTempFile::new().expect("tempfile for sentinels");
+    let tmp_sentinels = foundry_sdk::test_support::MemoryFile::new();
     let sentinels_path = tmp_sentinels.path().to_path_buf();
     let scheduler_reload = Arc::new(Notify::new());
 
@@ -91,7 +96,7 @@ fn make_service() -> (FoundryService, NamedTempFile, broadcast::Receiver<Event>,
     (FoundryService::new(ctx, stores), tmp_campaigns, rx, tmp_traces)
 }
 
-fn seed_campaign(tmp: &NamedTempFile, campaign: Campaign) {
+fn seed_campaign(tmp: &foundry_sdk::test_support::MemoryFile, campaign: Campaign) {
     CampaignStore {
         findings: vec![],
         initiatives: vec![],
@@ -136,21 +141,8 @@ fn campaign(name: &str, status: CampaignStatus, authorized: bool) -> Campaign {
     }
 }
 
-async fn start_server(service: FoundryService) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind ephemeral port");
-    let port = listener.local_addr().expect("local addr").port();
-    let incoming = TcpListenerStream::new(listener);
-
-    tokio::spawn(async move {
-        Server::builder()
-            .add_service(FoundryServer::new(service))
-            .serve_with_incoming(incoming)
-            .await
-            .expect("gRPC server error");
-    });
-    tokio::task::yield_now().await;
-
-    format!("http://127.0.0.1:{port}")
+fn start_server(service: FoundryService) -> String {
+    in_process::serve(service)
 }
 
 /// Drain the broadcast until a `CampaignCancelled` arrives, or time out.
@@ -179,13 +171,13 @@ fn request(name: &str, terminate_now: bool, discard_work: bool) -> CancelCampaig
 
 // ── Proofs ───────────────────────────────────────────────────────────────────
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn cancel_dispatches_a_traceable_root_carrying_the_disposition() {
     let (service, tmp_campaigns, mut rx, _traces) = make_service();
     seed_campaign(&tmp_campaigns, campaign("c", CampaignStatus::Active, true));
-    let addr = start_server(service).await;
+    let addr = start_server(service);
 
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let mut client = in_process::connect(addr);
     let response = client
         .cancel_campaign(request("c", true, true))
         .await
@@ -225,14 +217,14 @@ async fn cancel_dispatches_a_traceable_root_carrying_the_disposition() {
     assert!(response.aborted_work_item_id.is_empty(), "nothing was in flight to abort");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn cancelling_twice_is_idempotent_and_emits_no_second_event() {
     let (service, tmp_campaigns, mut rx, _traces) = make_service();
     seed_campaign(&tmp_campaigns, campaign("c", CampaignStatus::Active, true));
     let path = tmp_campaigns.path().to_path_buf();
-    let addr = start_server(service).await;
+    let addr = start_server(service);
 
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let mut client = in_process::connect(addr);
     client.cancel_campaign(request("c", false, false)).await.expect("first cancel");
     next_cancelled(&mut rx).await.expect("first cancel emits");
 
@@ -261,14 +253,14 @@ async fn cancelling_twice_is_idempotent_and_emits_no_second_event() {
 
 /// Unlike `complete`, cancel must not require an owner — otherwise an
 /// unauthorized campaign can never reach any terminal state.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_unauthorized_campaign_can_still_be_cancelled() {
     let (service, tmp_campaigns, _rx, _traces) = make_service();
     seed_campaign(&tmp_campaigns, campaign("c", CampaignStatus::Staged, false));
     let path = tmp_campaigns.path().to_path_buf();
-    let addr = start_server(service).await;
+    let addr = start_server(service);
 
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let mut client = in_process::connect(addr);
     client
         .cancel_campaign(request("c", false, false))
         .await
@@ -285,12 +277,12 @@ async fn an_unauthorized_campaign_can_still_be_cancelled() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn cancel_rejects_empty_reason_unknown_campaign_and_completed_campaign() {
     let (service, tmp_campaigns, _rx, _traces) = make_service();
     seed_campaign(&tmp_campaigns, campaign("done", CampaignStatus::Completed, true));
-    let addr = start_server(service).await;
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let addr = start_server(service);
+    let mut client = in_process::connect(addr);
 
     let empty = client
         .cancel_campaign(CancelCampaignRequest {

@@ -17,6 +17,7 @@ tracing = { workspace = true }
 jiff = { workspace = true }
 
 [dev-dependencies]
+foundry-sdk = { workspace = true, features = ["test-support"] }
 tempfile = { workspace = true }
 
 [lints]

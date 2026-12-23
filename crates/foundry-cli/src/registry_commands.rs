@@ -1,3 +1,4 @@
+use foundry_sdk::files::FileProbe as _;
 use std::path::Path;
 
 use anyhow::{Result, bail};
@@ -66,7 +67,7 @@ pub fn init(registry_path: &Path, offline: bool) -> Result<()> {
         bail!("`foundry registry init` is an offline recovery command; rerun with `--offline`");
     }
 
-    if registry_path.exists() {
+    if registry_path.present() {
         println!("Registry already exists at {}", registry_path.display());
         return Ok(());
     }
@@ -473,7 +474,7 @@ pub fn edits_from_args(args: EditArgs) -> Result<ProjectEdits> {
 
 /// Load an existing registry or create a new empty one if the file doesn't exist.
 fn load_or_init(path: &Path) -> Result<Registry> {
-    if path.exists() {
+    if path.present() {
         Registry::load(path).map_err(Into::into)
     } else {
         Ok(Registry {

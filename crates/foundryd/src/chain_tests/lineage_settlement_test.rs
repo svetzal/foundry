@@ -109,7 +109,7 @@ fn settled_events_for<'a>(events: &'a [Event], id: &str) -> Vec<&'a Event> {
 
 #[tokio::test]
 async fn a_landed_resume_of_a_follow_up_settles_what_the_follow_up_continued() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
     let store_path = dir.path().join("work-items.json");
     // A was continued by B (`--continues A`); B was preserved and resumed as C.
     let a = settled("test-project", "wi_a", WorkItemState::Failed);
@@ -156,7 +156,7 @@ async fn a_landed_resume_of_a_follow_up_settles_what_the_follow_up_continued() {
 
 #[tokio::test]
 async fn a_dependent_held_on_a_preserved_dependency_starts_once_its_resumed_work_lands() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
     let store_path = dir.path().join("work-items.json");
     let mut d = queued("beta", "wi_d", 2);
     d.depends_on = vec!["wi_x".into()];

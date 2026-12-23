@@ -172,12 +172,11 @@ fn entry_from_proto(proto: &Sentinel) -> Result<foundry_sdk::sentinel::SentinelE
 #[cfg(test)]
 mod tests {
     use foundry_sdk::sentinel::SentinelStore;
-    use tempfile::NamedTempFile;
 
     use super::*;
 
-    fn seed_path() -> NamedTempFile {
-        let tmp = NamedTempFile::new().expect("tempfile");
+    fn seed_path() -> foundry_sdk::test_support::MemoryFile {
+        let tmp = foundry_sdk::test_support::MemoryFile::new();
         SentinelStore::default_seed().save(tmp.path()).unwrap();
         tmp
     }

@@ -1179,32 +1179,31 @@ impl Foundry for FoundryService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt as _;
+
     use std::time::Duration;
 
     /// Build a minimal `FoundryService` for testing, returning the service and
     /// a broadcast receiver to observe emitted events.
     fn test_service() -> (FoundryService, broadcast::Receiver<Event>) {
         let (event_tx, rx) = broadcast::channel(64);
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = foundry_sdk::test_support::MemoryDir::new().keep();
         let engine =
             Arc::new(Engine::new().with_event_broadcaster(event_tx.clone()).with_event_writer(
-                Arc::new(foundry_engine::event_writer::EventWriter::new(tmp.path().join("events"))),
+                Arc::new(foundry_engine::event_writer::EventWriter::new(tmp.join("events"))),
             ));
         let trace_store = Arc::new(TraceStore::new(Duration::from_secs(60)));
         let workflow_tracker = Arc::new(WorkflowTracker::new());
-        let trace_writer = Arc::new(TraceWriter::new(tmp.path().to_str().unwrap()));
+        let trace_writer = Arc::new(TraceWriter::new(tmp.to_str().unwrap()));
         let registry = Arc::new(RwLock::new(Registry {
             version: 2,
             projects: vec![],
         }));
-        let tmp_registry = tempfile::NamedTempFile::new().expect("tempfile");
+        let tmp_registry = foundry_sdk::test_support::MemoryFile::new();
         let registry_path = tmp_registry.path().to_path_buf();
-        let tmp_campaigns = tempfile::NamedTempFile::new().expect("tempfile");
+        let tmp_campaigns = foundry_sdk::test_support::MemoryFile::new();
         let campaigns_path = tmp_campaigns.path().to_path_buf();
         let sentinels = Arc::new(RwLock::new(SentinelStore::default_seed()));
-        let tmp_sentinels = tempfile::NamedTempFile::new().expect("tempfile");
+        let tmp_sentinels = foundry_sdk::test_support::MemoryFile::new();
         let sentinels_path = tmp_sentinels.path().to_path_buf();
         let scheduler_reload = Arc::new(Notify::new());
         let ctx = RuntimeContext {
@@ -1228,7 +1227,7 @@ mod tests {
         (service, rx)
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn project_run_broadcasts_completion_event() {
         let (service, mut rx) = test_service();
 
@@ -1276,7 +1275,7 @@ mod tests {
         assert_eq!(completed_payload["success"], true);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn system_maintenance_cycle_broadcasts_summary_request_with_root_event_id() {
         let (service, mut rx) = test_service();
 
@@ -1325,7 +1324,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn emit_mints_span_id_when_request_omits_it() {
         let (service, mut rx) = test_service();
 
@@ -1370,7 +1369,7 @@ mod tests {
         assert!(span_id.chars().all(|c| c.is_ascii_hexdigit()), "minted span_id must be hex");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn span_rpc_returns_events_sharing_requested_span_id() {
         let (service, mut rx) = test_service();
 
@@ -1447,7 +1446,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn span_rpc_returns_not_found_for_unknown_span() {
         let (service, _rx) = test_service();
 
@@ -1469,7 +1468,7 @@ mod tests {
         assert_eq!(resp.total_duration_ms, 0);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn non_maintenance_event_does_not_broadcast_completion() {
         let (service, mut rx) = test_service();
 
@@ -1504,7 +1503,7 @@ mod tests {
 
     // -- Registry mutation tests --
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn registry_add_inserts_project_and_saves() {
         let (service, _rx) = test_service();
 
@@ -1540,7 +1539,7 @@ mod tests {
         assert_eq!(reg.projects[0].name, "my-project");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn registry_add_duplicate_returns_already_exists() {
         let (service, _rx) = test_service();
 
@@ -1571,7 +1570,7 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::AlreadyExists);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn registry_remove_deletes_project() {
         let (service, _rx) = test_service();
 
@@ -1610,7 +1609,7 @@ mod tests {
         assert!(reg.projects.is_empty());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn registry_remove_not_found_returns_not_found_status() {
         let (service, _rx) = test_service();
 
@@ -1624,7 +1623,7 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::NotFound);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn registry_edit_updates_project_fields() {
         let (service, _rx) = test_service();
 
@@ -1689,7 +1688,7 @@ mod tests {
         assert!(project.iterate);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn registry_edit_not_found_returns_not_found_status() {
         let (service, _rx) = test_service();
 
@@ -1733,7 +1732,7 @@ mod tests {
     // Sentinel RPCs
     // -----------------------------------------------------------------
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn sentinel_disable_flips_in_memory_persists_and_notifies() {
         let (service, _rx) = test_service();
         let path = service.sentinels_path.clone();
@@ -1771,7 +1770,7 @@ mod tests {
             .expect("waiter task should finish");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn sentinel_enable_flips_in_memory_persists_and_notifies() {
         let (service, _rx) = test_service();
         let path = service.sentinels_path.clone();
@@ -1809,7 +1808,7 @@ mod tests {
             .expect("waiter task should finish");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn sentinel_enable_unknown_returns_not_found() {
         let (service, _rx) = test_service();
         let err = service
@@ -1821,7 +1820,7 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::NotFound);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn sentinel_disable_unknown_returns_not_found() {
         let (service, _rx) = test_service();
         let err = service
@@ -1833,7 +1832,7 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::NotFound);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn sentinel_list_returns_all_seed_entries() {
         let (service, _rx) = test_service();
 
@@ -1853,7 +1852,7 @@ mod tests {
         assert!(response.sentinels[0].enabled);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn sentinel_show_returns_full_seed_entry() {
         let (service, _rx) = test_service();
 
@@ -1878,31 +1877,14 @@ mod tests {
     #[cfg(unix)]
     fn make_sentinel_persist_failure_fixture(
         store: &SentinelStore,
-    ) -> (tempfile::TempDir, std::path::PathBuf, Vec<u8>) {
-        let tempdir = tempfile::tempdir().expect("tempdir");
+    ) -> (foundry_sdk::test_support::MemoryDir, std::path::PathBuf, Vec<u8>) {
+        let tempdir = foundry_sdk::test_support::MemoryDir::new();
         let sentinels_path = tempdir.path().join("sentinels.json");
         store.save(&sentinels_path).expect("save seeded sentinels");
-        let before = std::fs::read(&sentinels_path).expect("read seeded sentinels");
-        let mut file_permissions =
-            std::fs::metadata(&sentinels_path).expect("stat sentinel file").permissions();
-        file_permissions.set_mode(0o644);
-        std::fs::set_permissions(&sentinels_path, file_permissions)
-            .expect("set sentinel file writable for direct-write trap");
-        let mut dir_permissions = std::fs::metadata(tempdir.path())
-            .expect("stat sentinel directory")
-            .permissions();
-        dir_permissions.set_mode(0o555);
-        std::fs::set_permissions(tempdir.path(), dir_permissions)
-            .expect("set sentinel directory readonly");
-        (tempdir, sentinels_path, before)
-    }
+        let before = foundry_sdk::files::read(&sentinels_path).expect("read seeded sentinels");
 
-    #[cfg(unix)]
-    fn restore_sentinel_fixture_permissions(dir: &std::path::Path) {
-        let mut permissions =
-            std::fs::metadata(dir).expect("stat sentinel directory").permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(dir, permissions).expect("restore sentinel directory permissions");
+        tempdir.refuse_writes(tempdir.path());
+        (tempdir, sentinels_path, before)
     }
 
     #[cfg(unix)]
@@ -1914,15 +1896,15 @@ mod tests {
         let engine = Arc::new(Engine::new().with_event_broadcaster(event_tx.clone()));
         let trace_store = Arc::new(TraceStore::new(Duration::from_secs(60)));
         let workflow_tracker = Arc::new(WorkflowTracker::new());
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = foundry_sdk::test_support::MemoryDir::new();
         let trace_writer = Arc::new(TraceWriter::new(tmp.path().to_str().unwrap()));
         let registry = Arc::new(RwLock::new(Registry {
             version: 2,
             projects: vec![],
         }));
-        let tmp_registry = tempfile::NamedTempFile::new().expect("tempfile");
+        let tmp_registry = foundry_sdk::test_support::MemoryFile::new();
         let registry_path = tmp_registry.path().to_path_buf();
-        let tmp_campaigns = tempfile::NamedTempFile::new().expect("tempfile");
+        let tmp_campaigns = foundry_sdk::test_support::MemoryFile::new();
         let campaigns_path = tmp_campaigns.path().to_path_buf();
         let scheduler_reload = Arc::new(Notify::new());
         let ctx = RuntimeContext {
@@ -1946,7 +1928,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn sentinel_enable_failed_persistence_leaves_memory_scheduler_and_disk_unchanged() {
         let mut initial = SentinelStore::default_seed();
         initial.sentinels[0].enabled = false;
@@ -1978,17 +1960,18 @@ mod tests {
             assert!(!store.sentinels[0].enabled, "in-memory state must remain unchanged");
         }
         assert_eq!(
-            std::fs::read(&sentinels_path).expect("read sentinel file after failed enable"),
+            foundry_sdk::files::read(&sentinels_path)
+                .expect("read sentinel file after failed enable"),
             before,
             "disk bytes must remain byte-identical after failed enable"
         );
 
-        restore_sentinel_fixture_permissions(tempdir.path());
+        tempdir.accept_writes(tempdir.path());
         drop(tempdir);
     }
 
     #[cfg(unix)]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn sentinel_disable_failed_persistence_leaves_memory_scheduler_and_disk_unchanged() {
         let initial = SentinelStore::default_seed();
         let (tempdir, sentinels_path, before) = make_sentinel_persist_failure_fixture(&initial);
@@ -2023,16 +2006,17 @@ mod tests {
             assert!(store.sentinels[0].enabled, "in-memory state must remain unchanged");
         }
         assert_eq!(
-            std::fs::read(&sentinels_path).expect("read sentinel file after failed disable"),
+            foundry_sdk::files::read(&sentinels_path)
+                .expect("read sentinel file after failed disable"),
             before,
             "disk bytes must remain byte-identical after failed disable"
         );
 
-        restore_sentinel_fixture_permissions(tempdir.path());
+        tempdir.accept_writes(tempdir.path());
         drop(tempdir);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn sentinel_enable_success_notifies_scheduler_and_updates_list_state() {
         let (service, _rx) = test_service();
         {
@@ -2068,7 +2052,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn sentinel_disable_success_notifies_scheduler_and_updates_show_state() {
         let (service, _rx) = test_service();
 
@@ -2100,7 +2084,7 @@ mod tests {
         assert!(!shown.enabled, "show view must observe the committed disabled state");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn concurrent_sentinel_toggles_leave_store_and_disk_consistent() {
         let (service, _rx) = test_service();
         let path = service.sentinels_path.clone();
@@ -2150,16 +2134,16 @@ mod tests {
         let engine = Arc::new(Engine::new().with_event_broadcaster(event_tx.clone()));
         let trace_store = Arc::new(TraceStore::new(Duration::from_secs(60)));
         let workflow_tracker = Arc::new(WorkflowTracker::new());
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = foundry_sdk::test_support::MemoryDir::new();
         let trace_writer = Arc::new(TraceWriter::new(tmp.path().to_str().unwrap()));
         let registry = Arc::new(RwLock::new(Registry {
             version: 2,
             projects: vec![],
         }));
-        let tmp_registry = tempfile::NamedTempFile::new().expect("tempfile");
+        let tmp_registry = foundry_sdk::test_support::MemoryFile::new();
         let registry_path = tmp_registry.path().to_path_buf();
         let sentinels = Arc::new(RwLock::new(SentinelStore::default_seed()));
-        let tmp_sentinels = tempfile::NamedTempFile::new().expect("tempfile");
+        let tmp_sentinels = foundry_sdk::test_support::MemoryFile::new();
         let sentinels_path = tmp_sentinels.path().to_path_buf();
         let scheduler_reload = Arc::new(Notify::new());
         let ctx = RuntimeContext {
@@ -2182,7 +2166,7 @@ mod tests {
         FoundryService::new(ctx, stores)
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn get_campaign_returns_full_detail_with_gate_and_review_evidence() {
         use foundry_sdk::campaign::{
             Campaign, CampaignBudget, CampaignStatus, CampaignStore, DoneEvidence,
@@ -2190,7 +2174,7 @@ mod tests {
 
         // Write an on-disk campaign store with one campaign carrying both a
         // Gate and a Review done-evidence entry.
-        let tmp = tempfile::NamedTempFile::new().expect("tempfile");
+        let tmp = foundry_sdk::test_support::MemoryFile::new();
         let campaign = Campaign {
             recovery: None,
             initiative: None,
@@ -2272,13 +2256,13 @@ mod tests {
         assert_eq!(review.statement, "Human reviewer signed off.");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn get_campaign_returns_not_found_for_absent_name_in_non_empty_store() {
         use foundry_sdk::campaign::{
             Campaign, CampaignBudget, CampaignStatus, CampaignStore, DoneEvidence,
         };
 
-        let tmp = tempfile::NamedTempFile::new().expect("tempfile");
+        let tmp = foundry_sdk::test_support::MemoryFile::new();
         let store = CampaignStore {
             findings: vec![],
             initiatives: vec![],
@@ -2325,10 +2309,10 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::NotFound);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn get_campaign_returns_failed_precondition_on_malformed_store() {
-        let tmp = tempfile::NamedTempFile::new().expect("tempfile");
-        std::fs::write(tmp.path(), b"}{bad json}").expect("write");
+        let tmp = foundry_sdk::test_support::MemoryFile::new();
+        foundry_sdk::files::write(tmp.path(), b"}{bad json}").expect("write");
 
         let service = test_service_with_campaigns_path(tmp.path().to_path_buf());
         let err = service
@@ -2340,9 +2324,9 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::FailedPrecondition);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn get_campaign_returns_internal_on_unreadable_store() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = foundry_sdk::test_support::MemoryDir::new();
         // Pass the directory path — reading a directory as a file produces an Io error.
         let service = test_service_with_campaigns_path(tmp.path().to_path_buf());
         let err = service
@@ -2367,18 +2351,18 @@ mod tests {
         let engine = Arc::new(Engine::new().with_event_broadcaster(event_tx.clone()));
         let trace_store = Arc::new(TraceStore::new(Duration::from_secs(60)));
         let workflow_tracker = Arc::new(WorkflowTracker::new());
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = foundry_sdk::test_support::MemoryDir::new();
         let trace_writer = Arc::new(TraceWriter::new(tmp.path().to_str().unwrap()));
         let registry = Arc::new(RwLock::new(Registry {
             version: 2,
             projects: vec![],
         }));
-        let tmp_registry = tempfile::NamedTempFile::new().expect("tempfile");
+        let tmp_registry = foundry_sdk::test_support::MemoryFile::new();
         let registry_path = tmp_registry.path().to_path_buf();
-        let tmp_campaigns = tempfile::NamedTempFile::new().expect("tempfile");
+        let tmp_campaigns = foundry_sdk::test_support::MemoryFile::new();
         let campaigns_path = tmp_campaigns.path().to_path_buf();
         let sentinels = Arc::new(RwLock::new(SentinelStore::default_seed()));
-        let tmp_sentinels = tempfile::NamedTempFile::new().expect("tempfile");
+        let tmp_sentinels = foundry_sdk::test_support::MemoryFile::new();
         let sentinels_path = tmp_sentinels.path().to_path_buf();
         let scheduler_reload = Arc::new(Notify::new());
         let ctx = RuntimeContext {
@@ -2456,7 +2440,7 @@ mod tests {
             version: foundry_sdk::work_item::WORK_ITEM_STORE_VERSION,
             items,
         };
-        std::fs::write(path, serde_json::to_string_pretty(&store).expect("serialize"))
+        foundry_sdk::files::write(path, serde_json::to_string_pretty(&store).expect("serialize"))
             .expect("write");
     }
 
@@ -2498,9 +2482,9 @@ mod tests {
         ]
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn list_work_items_orders_by_group_then_timestamp_regardless_of_store_order() {
-        let tmp = tempfile::NamedTempFile::new().expect("tempfile");
+        let tmp = foundry_sdk::test_support::MemoryFile::new();
         write_ledger(tmp.path(), scrambled_ledger());
         let service = test_service_with_work_items_path(tmp.path().to_path_buf());
 
@@ -2525,10 +2509,10 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn list_work_items_breaks_equal_timestamps_by_id_ascending() {
         use foundry_sdk::work_item::WorkItemState as S;
-        let tmp = tempfile::NamedTempFile::new().expect("tempfile");
+        let tmp = foundry_sdk::test_support::MemoryFile::new();
         write_ledger(
             tmp.path(),
             vec![
@@ -2540,10 +2524,10 @@ mod tests {
         assert_eq!(listed_ids(&service, "", "").await, vec!["wi_alpha", "wi_zeta"]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn list_work_items_project_filter_matches_exactly_and_not_by_prefix() {
         use foundry_sdk::work_item::WorkItemState as S;
-        let tmp = tempfile::NamedTempFile::new().expect("tempfile");
+        let tmp = foundry_sdk::test_support::MemoryFile::new();
         write_ledger(
             tmp.path(),
             vec![
@@ -2556,9 +2540,9 @@ mod tests {
         assert_eq!(listed_ids(&service, "alpha-2", "").await, vec!["wi_on_alpha_2"]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn list_work_items_state_filter_preserves_the_unfiltered_relative_order() {
-        let tmp = tempfile::NamedTempFile::new().expect("tempfile");
+        let tmp = foundry_sdk::test_support::MemoryFile::new();
         let mut items = scrambled_ledger();
         items.push(ledger_item(
             "wi_preserved_newer",
@@ -2578,10 +2562,10 @@ mod tests {
         assert_eq!(relative, preserved, "filtering must not reorder");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn list_work_items_applies_project_and_state_filters_together() {
         use foundry_sdk::work_item::WorkItemState as S;
-        let tmp = tempfile::NamedTempFile::new().expect("tempfile");
+        let tmp = foundry_sdk::test_support::MemoryFile::new();
         write_ledger(
             tmp.path(),
             vec![
@@ -2613,10 +2597,10 @@ mod tests {
         })
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_continues_id_must_be_an_open_item_of_the_same_project() {
         use foundry_sdk::work_item::WorkItemState as S;
-        let tmp = tempfile::NamedTempFile::new().expect("tempfile");
+        let tmp = foundry_sdk::test_support::MemoryFile::new();
         write_ledger(
             tmp.path(),
             vec![
@@ -2626,7 +2610,7 @@ mod tests {
                 ledger_item("wi_closed", "alpha", S::Cancelled, 13, Some(23), Some(33)),
             ],
         );
-        let before = std::fs::read(tmp.path()).unwrap();
+        let before = foundry_sdk::files::read(tmp.path()).unwrap();
         let service = test_service_with_work_items_path(tmp.path().to_path_buf());
         for (continues, code) in [
             (vec!["wi_absent"], tonic::Code::InvalidArgument),
@@ -2642,16 +2626,16 @@ mod tests {
             assert_eq!(error.code(), code, "{continues:?}: {}", error.message());
             assert!(error.message().contains("--continues"), "{}", error.message());
         }
-        assert_eq!(std::fs::read(tmp.path()).unwrap(), before, "nothing was admitted");
+        assert_eq!(foundry_sdk::files::read(tmp.path()).unwrap(), before, "nothing was admitted");
         service
             .emit(task_with_continues("alpha", &["wi_open"]))
             .await
             .expect("an open item of the same project may be continued");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn list_work_items_rejects_an_unknown_state_tag() {
-        let tmp = tempfile::NamedTempFile::new().expect("tempfile");
+        let tmp = foundry_sdk::test_support::MemoryFile::new();
         write_ledger(tmp.path(), scrambled_ledger());
         let service = test_service_with_work_items_path(tmp.path().to_path_buf());
         let err = service
@@ -2666,9 +2650,9 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_missing_ledger_lists_nothing_and_finds_nothing() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let service = test_service_with_work_items_path(dir.path().join("absent.json"));
         let unexpected = listed_ids(&service, "", "").await;
         assert!(
@@ -2684,10 +2668,10 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::NotFound);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_empty_ledger_lists_nothing_and_finds_nothing() {
-        let tmp = tempfile::NamedTempFile::new().expect("tempfile");
-        std::fs::write(tmp.path(), br#"{"version":1,"items":[]}"#).expect("write");
+        let tmp = foundry_sdk::test_support::MemoryFile::new();
+        foundry_sdk::files::write(tmp.path(), br#"{"version":1,"items":[]}"#).expect("write");
         let service = test_service_with_work_items_path(tmp.path().to_path_buf());
         let unexpected = listed_ids(&service, "", "").await;
         assert!(
@@ -2703,9 +2687,9 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::NotFound);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_absent_id_in_a_non_empty_ledger_is_not_found() {
-        let tmp = tempfile::NamedTempFile::new().expect("tempfile");
+        let tmp = foundry_sdk::test_support::MemoryFile::new();
         write_ledger(tmp.path(), scrambled_ledger());
         let service = test_service_with_work_items_path(tmp.path().to_path_buf());
         let err = service
@@ -2717,10 +2701,10 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::NotFound);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_malformed_ledger_is_a_failed_precondition_on_both_read_rpcs() {
-        let tmp = tempfile::NamedTempFile::new().expect("tempfile");
-        std::fs::write(tmp.path(), b"}{not json}").expect("write");
+        let tmp = foundry_sdk::test_support::MemoryFile::new();
+        foundry_sdk::files::write(tmp.path(), b"}{not json}").expect("write");
         let service = test_service_with_work_items_path(tmp.path().to_path_buf());
         let list_err = service
             .list_work_items(Request::new(ListWorkItemsRequest {
@@ -2741,9 +2725,9 @@ mod tests {
         assert_eq!(get_err.code(), tonic::Code::FailedPrecondition);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_unreadable_ledger_path_is_internal_on_both_read_rpcs() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         // A directory exists but cannot be read as a file — an Io fault.
         let service = test_service_with_work_items_path(dir.path().to_path_buf());
         let list_err = service
@@ -2765,10 +2749,10 @@ mod tests {
         assert_eq!(get_err.code(), tonic::Code::Internal);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_ledger_is_loaded_at_request_time_and_never_cached() {
         use foundry_sdk::work_item::WorkItemState as S;
-        let tmp = tempfile::NamedTempFile::new().expect("tempfile");
+        let tmp = foundry_sdk::test_support::MemoryFile::new();
         write_ledger(
             tmp.path(),
             vec![ledger_item(
@@ -2805,10 +2789,10 @@ mod tests {
         assert_eq!(found.into_inner().item.expect("item").id, "wi_second");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn get_work_item_reports_every_durable_field_of_a_settled_item() {
         use foundry_sdk::work_item::{WorkDisposition, WorkItemKind, WorkItemState, WorkLane};
-        let tmp = tempfile::NamedTempFile::new().expect("tempfile");
+        let tmp = foundry_sdk::test_support::MemoryFile::new();
         let settled = foundry_sdk::work_item::WorkItem {
             id: "wi_settled".to_string(),
             project: "alpha".to_string(),
@@ -2883,10 +2867,10 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn get_work_item_reports_a_landed_commit_and_an_absent_preservation_ref() {
         use foundry_sdk::work_item::{WorkDisposition, WorkItemState};
-        let tmp = tempfile::NamedTempFile::new().expect("tempfile");
+        let tmp = foundry_sdk::test_support::MemoryFile::new();
         let mut landed = ledger_item(
             "wi_landed",
             "alpha",
@@ -2922,10 +2906,10 @@ mod tests {
         assert_eq!(item.worktree_removed, Some(true));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn get_work_item_reports_an_unsettled_item_with_absent_settlement_fields() {
         use foundry_sdk::work_item::WorkItemState;
-        let tmp = tempfile::NamedTempFile::new().expect("tempfile");
+        let tmp = foundry_sdk::test_support::MemoryFile::new();
         write_ledger(
             tmp.path(),
             vec![ledger_item(

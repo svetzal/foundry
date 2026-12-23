@@ -248,7 +248,7 @@ mod tests {
 
     #[tokio::test]
     async fn runs_assessment_when_strategic_true() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success_with(
             r#"{"areas": [{"area": "test coverage", "severity": 8, "category": "testing"}]}"#,
         );
@@ -284,7 +284,7 @@ mod tests {
 
     #[tokio::test]
     async fn forwards_actions() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success_with(r#"{"areas": []}"#);
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());

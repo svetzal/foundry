@@ -242,6 +242,7 @@ async fn run_command(
 
 #[cfg(test)]
 mod tests {
+    use foundry_sdk::files::FileProbe as _;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -548,7 +549,7 @@ mod tests {
         let stderr = numbered("   Compiling some-crate v1.0.0", 500);
         let shell = FakeShellGateway::always(result(&stdout, &stderr, false));
         let gates = vec![gate("coverage", "cargo tarpaulin --fail-under 56", true)];
-        let root = tempfile::tempdir().unwrap();
+        let root = foundry_sdk::test_support::MemoryDir::new();
 
         let run = run_gates_with_log_root(&gates, Path::new("."), shell.as_ref(), root.path())
             .await
@@ -568,7 +569,7 @@ mod tests {
         let stderr = numbered("stderr line", 1_000);
         let shell = FakeShellGateway::always(result(&stdout, &stderr, false));
         let gates = vec![gate("unit tests", "cargo test", true)];
-        let root = tempfile::tempdir().unwrap();
+        let root = foundry_sdk::test_support::MemoryDir::new();
 
         let run = run_gates_with_log_root(&gates, Path::new("."), shell.as_ref(), root.path())
             .await
@@ -580,8 +581,8 @@ mod tests {
             assert!(Path::new(path).is_absolute(), "{path} must be absolute");
             assert!(Path::new(path).starts_with(std::path::absolute(root.path()).unwrap()));
         }
-        assert_eq!(std::fs::read_to_string(&logs[0]).unwrap(), stdout);
-        assert_eq!(std::fs::read_to_string(&logs[1]).unwrap(), stderr);
+        assert_eq!(foundry_sdk::files::read_to_string(&logs[0]).unwrap(), stdout);
+        assert_eq!(foundry_sdk::files::read_to_string(&logs[1]).unwrap(), stderr);
         let run_dir = Path::new(&logs[0]).parent().unwrap();
         let run_dir_name = run_dir.file_name().unwrap().to_string_lossy();
         assert_eq!(run_dir.parent().unwrap(), std::path::absolute(root.path()).unwrap());
@@ -595,7 +596,7 @@ mod tests {
             gate("lint", "cargo clippy", true),
             gate("test", "cargo test", true),
         ];
-        let root = tempfile::tempdir().unwrap();
+        let root = foundry_sdk::test_support::MemoryDir::new();
 
         let run = run_gates_with_log_root(&gates, Path::new("."), shell.as_ref(), root.path())
             .await
@@ -603,14 +604,14 @@ mod tests {
 
         let dir = |r: &GateResult| Path::new(&r.logs[0]).parent().unwrap().to_path_buf();
         assert_eq!(dir(&run.results[0]), dir(&run.results[1]));
-        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+        assert_eq!(foundry_sdk::files::read_dir(root.path()).unwrap().count(), 1);
     }
 
     #[tokio::test]
     async fn a_passing_gate_writes_no_logs() {
         let shell = FakeShellGateway::always(result("all good", "Compiling", true));
         let gates = vec![gate("test", "cargo test", true)];
-        let root = tempfile::tempdir().unwrap();
+        let root = foundry_sdk::test_support::MemoryDir::new();
         let log_root = root.path().join("gate-logs");
 
         let run = run_gates_with_log_root(&gates, Path::new("."), shell.as_ref(), &log_root)
@@ -618,7 +619,7 @@ mod tests {
             .unwrap();
 
         assert!(run.results[0].logs.is_empty(), "{:?}", run.results[0].logs);
-        assert!(!log_root.exists(), "a passing run leaves nothing on disk");
+        assert!(!log_root.present(), "a passing run leaves nothing on disk");
         let json = serde_json::to_string(&run.results[0]).unwrap();
         assert!(!json.contains("logs"), "passing results serialize as before: {json}");
     }
@@ -636,7 +637,7 @@ mod tests {
             "build --fix",
             true,
         )];
-        let root = tempfile::tempdir().unwrap();
+        let root = foundry_sdk::test_support::MemoryDir::new();
 
         let run = run_gates_with_log_root(&gates, Path::new("."), shell.as_ref(), root.path())
             .await
@@ -652,7 +653,10 @@ mod tests {
                 "compile.recheck.stderr.log"
             ]
         );
-        assert_eq!(std::fs::read_to_string(&gate.logs[2]).unwrap(), "recheck type error");
+        assert_eq!(
+            foundry_sdk::files::read_to_string(&gate.logs[2]).unwrap(),
+            "recheck type error"
+        );
         assert!(gate.output.contains("initial type error"));
         assert!(gate.output.contains(output::AUTOFIX_STILL_FAILING_MARKER));
         assert!(gate.output.contains("recheck type error"));
@@ -665,7 +669,7 @@ mod tests {
             result("", "formatter crashed", false),
         ]);
         let gates = vec![gate_with_fix("format", "fmt --check", "fmt", true)];
-        let root = tempfile::tempdir().unwrap();
+        let root = foundry_sdk::test_support::MemoryDir::new();
 
         let run = run_gates_with_log_root(&gates, Path::new("."), shell.as_ref(), root.path())
             .await
@@ -685,7 +689,7 @@ mod tests {
             result("", "", true),
         ]);
         let gates = vec![gate_with_fix("format", "fmt --check", "fmt", true)];
-        let root = tempfile::tempdir().unwrap();
+        let root = foundry_sdk::test_support::MemoryDir::new();
         let log_root = root.path().join("gate-logs");
 
         let run = run_gates_with_log_root(&gates, Path::new("."), shell.as_ref(), &log_root)
@@ -694,16 +698,16 @@ mod tests {
 
         assert!(run.results[0].passed);
         assert!(run.results[0].logs.is_empty(), "{:?}", run.results[0].logs);
-        assert!(!log_root.exists());
+        assert!(!log_root.present());
     }
 
     #[tokio::test]
     async fn an_unwritable_log_root_never_changes_the_outcome() {
         let shell = FakeShellGateway::always(result("out", "err", false));
         let gates = vec![gate("test", "cargo test", true)];
-        let root = tempfile::tempdir().unwrap();
+        let root = foundry_sdk::test_support::MemoryDir::new();
         let blocked = root.path().join("file");
-        std::fs::write(&blocked, "not a directory").unwrap();
+        foundry_sdk::files::write(&blocked, "not a directory").unwrap();
 
         let run = run_gates_with_log_root(&gates, Path::new("."), shell.as_ref(), &blocked)
             .await

@@ -1,3 +1,4 @@
+use foundry_sdk::files::FileProbe as _;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -248,7 +249,8 @@ fn read_blocker(scratch: &std::path::Path) -> Option<Result<Blocker, String>> {
         return None;
     }
     let parse = || -> anyhow::Result<Blocker> {
-        let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+        let value: serde_json::Value =
+            serde_json::from_str(&foundry_sdk::files::read_to_string(&path)?)?;
         require_object(&value, "blocker")?;
         if require_string(&value["kind"], "kind")? != "blocked" {
             anyhow::bail!("kind must be \"blocked\"");
@@ -297,7 +299,8 @@ fn read_blocker(scratch: &std::path::Path) -> Option<Result<Blocker, String>> {
 fn proof_error(scratch: &std::path::Path) -> Option<String> {
     let path = scratch.join(PROOF_FILE);
     let check = || -> anyhow::Result<()> {
-        let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+        let value: serde_json::Value =
+            serde_json::from_str(&foundry_sdk::files::read_to_string(&path)?)?;
         require_object(&value, "proof")?;
         let kind = require_string(&value["kind"], "kind")?;
         match kind {
@@ -392,7 +395,7 @@ fn validate_probe(
             scratch.display()
         );
     }
-    if !log_path.is_file() {
+    if !log_path.is_present_file() {
         anyhow::bail!("probe log is missing: {log}");
     }
     Ok(())
@@ -830,8 +833,8 @@ mod tests {
     async fn missing_campaign_proof_stops_before_a_paid_review() {
         use crate::{blocks::test_helpers, gateway::fakes::FakeAgentGateway};
         use foundry_sdk::{event::EventType, task_block::TaskBlock};
-        let dir = tempfile::tempdir().unwrap();
-        let scratch = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        let scratch = foundry_sdk::test_support::MemoryDir::new();
         let registry = test_helpers::registry_with_project("p", dir.path().to_str().unwrap());
         let agent = FakeAgentGateway::success_with("unused");
         let block = super::ReviewTask::new(agent.clone(), registry);
@@ -875,7 +878,7 @@ mod tests {
     async fn a_provider_refused_execution_is_a_runner_error_not_a_missing_proof_defect() {
         use crate::{blocks::test_helpers, gateway::fakes::FakeAgentGateway};
         use foundry_sdk::{event::EventType, task_block::TaskBlock};
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = test_helpers::registry_with_project("p", dir.path().to_str().unwrap());
         let agent = FakeAgentGateway::success_with("```json\n{\"verdict\":\"complete\"}\n```");
         let block = super::ReviewTask::new(agent.clone(), registry);
@@ -924,7 +927,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let scratch = tempfile::tempdir().unwrap();
         for (path, content) in scratch_files {
-            std::fs::write(scratch.path().join(path), content).unwrap();
+            foundry_sdk::files::write(scratch.path().join(path), content).unwrap();
         }
         let registry = test_helpers::registry_with_project("p", dir.path().to_str().unwrap());
         let dispatch = serde_json::json!({
@@ -1056,9 +1059,9 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         for (path, content) in files {
             let target = scratch.path().join(path);
-            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            foundry_sdk::files::create_dir_all(target.parent().unwrap()).unwrap();
             let content = content.replace("{SCRATCH}", scratch.path().to_str().unwrap());
-            std::fs::write(target, content).unwrap();
+            foundry_sdk::files::write(target, content).unwrap();
         }
         let registry = test_helpers::registry_with_project("p", dir.path().to_str().unwrap());
         let agent = FakeAgentGateway::success_with("```json\n{\"verdict\":\"complete\"}\n```");
@@ -1105,7 +1108,7 @@ mod tests {
 
     #[test]
     fn standalone_reconciliation_requires_proof_and_review_of_source_changes() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = foundry_sdk::test_support::MemoryDir::new();
         let context = LoopContext {
             reconciliation: Some(foundry_sdk::payload::Reconciliation {
                 source_ref: "foundry-task/source".into(),
@@ -1138,11 +1141,12 @@ mod tests {
         let mut blocker = darwin_blocker();
         blocker["recovery_kind"] = serde_json::json!("capability_unavailable");
         blocker.as_object_mut().unwrap().remove("question");
-        std::fs::write(directory.path().join("blocker.json"), blocker.to_string()).unwrap();
+        foundry_sdk::files::write(directory.path().join("blocker.json"), blocker.to_string())
+            .unwrap();
         let result =
             campaign_proof_review(Throttle::Full, &context, "diagnose timeout", "p", &[]).unwrap();
         assert!(matches!(result.verdict, TaskVerdict::BlockedOnRecovery { .. }));
-        std::fs::remove_file(directory.path().join("blocker.json")).unwrap();
+        foundry_sdk::files::remove_file(directory.path().join("blocker.json")).unwrap();
         assert!(
             campaign_proof_review(Throttle::Full, &context, "ordinary task", "p", &[]).is_none()
         );
@@ -1620,40 +1624,40 @@ mod tests {
     }
     #[test]
     fn early_proof_needs_actual_rejection_correction_and_existing_logs() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         assert!(super::proof_error(dir.path()).is_some());
-        std::fs::write(dir.path().join("reject.log"), "assertion failed").unwrap();
-        std::fs::write(dir.path().join("pass.log"), "assertion passed").unwrap();
+        foundry_sdk::files::write(dir.path().join("reject.log"), "assertion failed").unwrap();
+        foundry_sdk::files::write(dir.path().join("pass.log"), "assertion passed").unwrap();
         let mut proof = serde_json::json!({"kind":"behavioral", "source_change":"src/core.rs",
             "rejecting":{"command":"test core","exit_code":1,"log":dir.path().join("reject.log")},
             "corrected":{"command":"test core","exit_code":0,"log":dir.path().join("pass.log")}});
         let path = dir.path().join("proof.json");
-        std::fs::write(&path, proof.to_string()).unwrap();
+        foundry_sdk::files::write(&path, proof.to_string()).unwrap();
         assert!(super::proof_error(dir.path()).is_none());
         proof["rejecting"]["exit_code"] = serde_json::json!(0);
-        std::fs::write(&path, proof.to_string()).unwrap();
+        foundry_sdk::files::write(&path, proof.to_string()).unwrap();
         assert!(super::proof_error(dir.path()).is_some());
         proof["rejecting"]["exit_code"] = serde_json::json!(1);
         proof["corrected"]["log"] = serde_json::json!(dir.path().join("absent.log"));
-        std::fs::write(&path, proof.to_string()).unwrap();
+        foundry_sdk::files::write(&path, proof.to_string()).unwrap();
         assert!(super::proof_error(dir.path()).is_some());
     }
     #[test]
     fn early_proof_accepts_source_path_arrays() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("probe.log"), "actual probe output").unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(dir.path().join("probe.log"), "actual probe output").unwrap();
         let proof = serde_json::json!({"kind":"behavioral", "source_change":["src/core.rs", "tests/core.rs"],
             "rejecting":{"command":"test core","exit_code":1,"log":dir.path().join("probe.log")},
             "corrected":{"command":"test core","exit_code":0,"log":dir.path().join("probe.log")}});
         let path = dir.path().join("proof.json");
-        std::fs::write(&path, proof.to_string()).unwrap();
+        foundry_sdk::files::write(&path, proof.to_string()).unwrap();
         assert_eq!(super::proof_error(dir.path()), None);
     }
 
     #[test]
     fn early_proof_names_wrong_field_types() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("probe.log"), "actual probe output").unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(dir.path().join("probe.log"), "actual probe output").unwrap();
         let mut proof = serde_json::json!({"kind":"behavioral", "source_change":"src/core.rs",
             "rejecting":{"command":"test core","exit_code":1,"log":dir.path().join("probe.log")},
             "corrected":{"command":"test core","exit_code":0,"log":dir.path().join("probe.log")}});
@@ -1663,7 +1667,7 @@ mod tests {
             (serde_json::json!({}), "object"),
         ] {
             proof["source_change"] = value;
-            std::fs::write(&path, proof.to_string()).unwrap();
+            foundry_sdk::files::write(&path, proof.to_string()).unwrap();
             assert!(
                 super::proof_error(dir.path())
                     .unwrap()
@@ -1676,12 +1680,12 @@ mod tests {
             serde_json::json!(["src/core.rs", 42]),
         ] {
             proof["source_change"] = invalid;
-            std::fs::write(&path, proof.to_string()).unwrap();
+            foundry_sdk::files::write(&path, proof.to_string()).unwrap();
             assert!(super::proof_error(dir.path()).is_some());
         }
         proof["source_change"] = serde_json::json!("src/core.rs");
         proof["corrected"] = serde_json::json!([]);
-        std::fs::write(&path, proof.to_string()).unwrap();
+        foundry_sdk::files::write(&path, proof.to_string()).unwrap();
         assert!(
             super::proof_error(dir.path())
                 .unwrap()

@@ -6,6 +6,7 @@ pub mod dependency_holds;
 pub mod disk;
 pub mod error;
 pub mod event;
+pub mod files;
 pub mod gates;
 pub mod gateway;
 pub mod grpc;
@@ -19,6 +20,7 @@ pub mod registry;
 pub mod scatter;
 pub mod sentinel;
 pub mod span_context;
+mod store_file;
 pub mod supply_chain;
 pub mod task_block;
 #[cfg(any(test, feature = "test-support"))]

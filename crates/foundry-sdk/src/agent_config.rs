@@ -26,6 +26,7 @@
 //! `{"deep": "high", "balanced": "medium"}`). Caps are operator policy: the seed
 //! carries none, and the seed merge never adds, removes, or rewrites them.
 
+use crate::files::FileProbe as _;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -229,12 +230,12 @@ impl AgentConfigStore {
     /// [`StoreError::Io`] on read failure, and [`StoreError::Parse`] when
     /// the file contains malformed JSON.
     pub fn load(path: &Path) -> Result<Self, StoreError> {
-        if !path.exists() {
+        if !path.present() {
             return Err(StoreError::NotFound {
                 path: path.to_owned(),
             });
         }
-        let content = std::fs::read_to_string(path).map_err(|source| StoreError::Io {
+        let content = crate::files::read_to_string(path).map_err(|source| StoreError::Io {
             path: path.to_owned(),
             source,
         })?;
@@ -254,7 +255,7 @@ impl AgentConfigStore {
     /// rare in practice).
     pub fn save(&self, path: &Path) -> Result<(), StoreError> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|source| StoreError::Io {
+            crate::files::create_dir_all(parent).map_err(|source| StoreError::Io {
                 path: path.to_owned(),
                 source,
             })?;
@@ -263,7 +264,7 @@ impl AgentConfigStore {
             path: path.to_owned(),
             source,
         })?;
-        std::fs::write(path, content).map_err(|source| StoreError::Io {
+        crate::files::write(path, content).map_err(|source| StoreError::Io {
             path: path.to_owned(),
             source,
         })?;

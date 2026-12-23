@@ -180,8 +180,8 @@ mod tests {
 
     #[tokio::test]
     async fn allowlisted_findings_are_accepted_not_detected() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(
             dir.path().join(".supply-chain-allow.json"),
             r#"{"version": 1, "allowed": [{"cve": "CVE-2026-45829", "reason": "not exposed", "expires": "2099-12-31"}]}"#,
         )

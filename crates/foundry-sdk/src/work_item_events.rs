@@ -29,6 +29,7 @@
 //! This module only reads. It never writes the log and never takes the ledger
 //! write gate.
 
+use crate::files::FileProbe as _;
 use std::path::{Path, PathBuf};
 
 use crate::time::UtcDateTime;
@@ -113,7 +114,7 @@ pub fn read_work_item_events(
 ) -> Result<Vec<WorkItemEventRecord>, EventLogReadError> {
     let mut records = Vec::new();
     for path in log_files(events_dir)? {
-        let bytes = std::fs::read(&path).map_err(|source| EventLogReadError {
+        let bytes = crate::files::read(&path).map_err(|source| EventLogReadError {
             path: path.clone(),
             source,
         })?;
@@ -127,7 +128,7 @@ pub fn read_work_item_events(
 /// The log files in `events_dir`, in file-name order (`YYYY-MM.jsonl` sorts
 /// chronologically). A missing directory has none.
 pub(crate) fn log_files(events_dir: &Path) -> Result<Vec<PathBuf>, EventLogReadError> {
-    let entries = match std::fs::read_dir(events_dir) {
+    let entries = match crate::files::read_dir(events_dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(source) => {
@@ -145,7 +146,7 @@ pub(crate) fn log_files(events_dir: &Path) -> Result<Vec<PathBuf>, EventLogReadE
             source,
         })?;
         let path = entry.path();
-        if path.extension().is_some_and(|ext| ext == "jsonl") && path.is_file() {
+        if path.extension().is_some_and(|ext| ext == "jsonl") && path.is_present_file() {
             files.push(path);
         }
     }
@@ -302,21 +303,21 @@ mod tests {
 
     #[test]
     fn a_missing_events_directory_is_an_empty_history() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = crate::test_support::MemoryDir::new();
         let records = read_work_item_events(&dir.path().join("absent"), "wi_a").expect("no fault");
         assert!(records.is_empty(), "expected `records` to be empty: {records:?}");
     }
 
     #[test]
     fn events_are_selected_by_payload_item_id_and_ordered_chronologically() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = crate::test_support::MemoryDir::new();
         let settled = event(EventType::WorkItemSettled, "wi_a", WorkItemState::Landed, at(2, 3));
         let submitted =
             event(EventType::WorkItemSubmitted, "wi_a", WorkItemState::Submitted, at(1, 1));
         let other = event(EventType::WorkItemSubmitted, "wi_b", WorkItemState::Submitted, at(1, 2));
-        std::fs::write(dir.path().join("2026-02.jsonl"), format!("{}\n", line(&settled)))
+        crate::files::write(dir.path().join("2026-02.jsonl"), format!("{}\n", line(&settled)))
             .expect("write");
-        std::fs::write(
+        crate::files::write(
             dir.path().join("2026-01.jsonl"),
             format!("{}\n{}\n", line(&other), line(&submitted)),
         )
@@ -329,10 +330,10 @@ mod tests {
 
     #[test]
     fn events_sharing_a_timestamp_keep_log_order() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = crate::test_support::MemoryDir::new();
         let first = event(EventType::WorkItemStarted, "wi_a", WorkItemState::Running, at(1, 1));
         let second = event(EventType::WorkItemSettled, "wi_a", WorkItemState::Failed, at(1, 1));
-        std::fs::write(
+        crate::files::write(
             dir.path().join("2026-01.jsonl"),
             format!("{}\n{}\n", line(&first), line(&second)),
         )
@@ -344,7 +345,7 @@ mod tests {
 
     #[test]
     fn malformed_and_glued_lines_are_skipped_without_losing_other_lines() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = crate::test_support::MemoryDir::new();
         let good = event(EventType::WorkItemSubmitted, "wi_a", WorkItemState::Submitted, at(1, 1));
         let glued_a = event(EventType::WorkItemStarted, "wi_a", WorkItemState::Running, at(1, 2));
         let glued_b = event(EventType::WorkItemSettled, "wi_a", WorkItemState::Landed, at(1, 3));
@@ -356,7 +357,7 @@ mod tests {
             line(&glued_b),
             line(&after)
         );
-        std::fs::write(dir.path().join("2026-01.jsonl"), content).expect("write");
+        crate::files::write(dir.path().join("2026-01.jsonl"), content).expect("write");
 
         let records = read_work_item_events(dir.path(), "wi_a").expect("read");
         assert_eq!(event_ids(&records), vec![good.id.as_str(), after.id.as_str()]);
@@ -364,7 +365,7 @@ mod tests {
 
     #[test]
     fn a_non_work_item_event_mentioning_the_id_is_ignored() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = crate::test_support::MemoryDir::new();
         let mut unrelated = Event::new(
             EventType::GreetingRequested,
             "alpha".to_string(),
@@ -372,7 +373,7 @@ mod tests {
             serde_json::json!({"item_id": "wi_a"}),
         );
         unrelated.occurred_at = at(1, 1);
-        std::fs::write(dir.path().join("2026-01.jsonl"), format!("{}\n", line(&unrelated)))
+        crate::files::write(dir.path().join("2026-01.jsonl"), format!("{}\n", line(&unrelated)))
             .expect("write");
 
         assert!(
@@ -384,10 +385,10 @@ mod tests {
 
     #[test]
     fn an_id_that_is_a_prefix_of_another_does_not_match_it() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = crate::test_support::MemoryDir::new();
         let longer =
             event(EventType::WorkItemSubmitted, "wi_abc", WorkItemState::Submitted, at(1, 1));
-        std::fs::write(dir.path().join("2026-01.jsonl"), format!("{}\n", line(&longer)))
+        crate::files::write(dir.path().join("2026-01.jsonl"), format!("{}\n", line(&longer)))
             .expect("write");
 
         assert!(
@@ -399,9 +400,10 @@ mod tests {
 
     #[test]
     fn non_jsonl_files_in_the_directory_are_not_read() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = crate::test_support::MemoryDir::new();
         let stray = event(EventType::WorkItemSubmitted, "wi_a", WorkItemState::Submitted, at(1, 1));
-        std::fs::write(dir.path().join("notes.txt"), format!("{}\n", line(&stray))).expect("write");
+        crate::files::write(dir.path().join("notes.txt"), format!("{}\n", line(&stray)))
+            .expect("write");
 
         assert!(
             read_work_item_events(dir.path(), "wi_a").expect("read").is_empty(),
@@ -412,10 +414,12 @@ mod tests {
 
     #[test]
     fn an_events_path_that_is_a_file_is_an_error_not_an_empty_history() {
-        let file = tempfile::NamedTempFile::new().expect("tempfile");
-        let err = read_work_item_events(file.path(), "wi_a")
+        let dir = crate::test_support::MemoryDir::new();
+        let file = dir.path().join("events");
+        crate::files::write(&file, "").unwrap();
+        let err = read_work_item_events(&file, "wi_a")
             .expect_err("an unlistable events directory must fail");
-        assert_eq!(err.path, file.path());
+        assert_eq!(err.path, file);
     }
 
     #[test]

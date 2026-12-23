@@ -1,3 +1,4 @@
+use foundry_sdk::files::FileProbe as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -32,7 +33,7 @@ pub fn show(project_dir: &Path) -> Result<()> {
 /// Derive gates by inspecting the project and invoking Claude, then write .hone-gates.json.
 pub fn init(project_dir: &Path) -> Result<()> {
     let gate_path = project_dir.join(".hone-gates.json");
-    if gate_path.exists() {
+    if gate_path.present() {
         println!("Warning: {} already exists and will be overwritten.", gate_path.display());
     }
 
@@ -150,7 +151,7 @@ fn gather_context(project_dir: &Path) -> String {
     // Package/build files
     let mut found_packages = Vec::new();
     for name in PACKAGE_FILES {
-        if project_dir.join(name).exists() {
+        if project_dir.join(name).present() {
             found_packages.push((*name).to_string());
         }
     }
@@ -161,8 +162,8 @@ fn gather_context(project_dir: &Path) -> String {
     // CI configurations
     let mut found_ci = Vec::new();
     let workflows_dir = project_dir.join(".github/workflows");
-    if workflows_dir.is_dir() {
-        match std::fs::read_dir(&workflows_dir) {
+    if workflows_dir.is_present_dir() {
+        match foundry_sdk::files::read_dir(&workflows_dir) {
             Ok(entries) => {
                 for entry in entries.flatten() {
                     let file_name = entry.file_name();
@@ -190,7 +191,7 @@ fn gather_context(project_dir: &Path) -> String {
         }
     }
     for name in CI_FILES {
-        if project_dir.join(name).exists() {
+        if project_dir.join(name).present() {
             found_ci.push((*name).to_string());
         }
     }
@@ -201,7 +202,7 @@ fn gather_context(project_dir: &Path) -> String {
     // Tool config files
     let mut found_tools = Vec::new();
     for name in TOOL_CONFIG_FILES {
-        if project_dir.join(name).exists() {
+        if project_dir.join(name).present() {
             found_tools.push((*name).to_string());
         }
     }
@@ -212,7 +213,7 @@ fn gather_context(project_dir: &Path) -> String {
     // Lockfiles / package manager detection
     let mut found_managers = Vec::new();
     for (lockfile, manager) in LOCKFILE_MAP {
-        if project_dir.join(lockfile).exists() {
+        if project_dir.join(lockfile).present() {
             found_managers.push(format!("{lockfile} → {manager}"));
         }
     }
@@ -242,7 +243,7 @@ fn collect_tree(dir: &Path, depth: usize, max_depth: usize, lines: &mut Vec<Stri
         return;
     }
 
-    let entries = match std::fs::read_dir(dir) {
+    let entries = match foundry_sdk::files::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) => {
             // Best-effort: build_tree() produces advisory context for a prompt, not a
@@ -259,7 +260,7 @@ fn collect_tree(dir: &Path, depth: usize, max_depth: usize, lines: &mut Vec<Stri
     };
 
     let mut items: Vec<_> = entries.filter_map(Result::ok).collect();
-    items.sort_by_key(std::fs::DirEntry::file_name);
+    items.sort_by_key(foundry_sdk::files::DirEntry::file_name);
 
     for entry in items {
         let name = entry.file_name().to_string_lossy().to_string();
@@ -269,7 +270,7 @@ fn collect_tree(dir: &Path, depth: usize, max_depth: usize, lines: &mut Vec<Stri
             continue;
         }
 
-        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+        let is_dir = entry.file_type().is_ok_and(foundry_sdk::files::FileKind::is_dir);
         let indent = "  ".repeat(depth);
         let suffix = if is_dir { "/" } else { "" };
         lines.push(format!("{indent}{name}{suffix}"));
@@ -403,7 +404,7 @@ pub fn resolve_project_dir(
         (None, None) => bail!("specify a project name or use --dir <path>"),
         (None, Some(d)) => {
             let path = PathBuf::from(d);
-            if !path.is_dir() {
+            if !path.is_present_dir() {
                 bail!("{d} is not a directory");
             }
             Ok(path)
@@ -419,7 +420,7 @@ pub fn resolve_project_dir(
                 .find(|p| p.name == name)
                 .with_context(|| format!("project {name:?} not found in registry"))?;
             let path = PathBuf::from(&entry.path);
-            if !path.is_dir() {
+            if !path.is_present_dir() {
                 bail!("registry path for {name:?} does not exist: {}", path.display());
             }
             Ok(path)
@@ -468,7 +469,7 @@ mod tests {
 
     #[test]
     fn gather_context_on_empty_dir() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let ctx = gather_context(dir.path());
         // No package files, CI, etc. — context should be minimal (just empty tree)
         assert!(!ctx.contains("## Package/Build Files"));
@@ -476,9 +477,10 @@ mod tests {
 
     #[test]
     fn gather_context_detects_cargo_project() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"test\"").unwrap();
-        std::fs::write(dir.path().join("Cargo.lock"), "").unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(dir.path().join("Cargo.toml"), "[package]\nname = \"test\"")
+            .unwrap();
+        foundry_sdk::files::write(dir.path().join("Cargo.lock"), "").unwrap();
 
         let ctx = gather_context(dir.path());
         assert!(ctx.contains("Cargo.toml"));
@@ -487,10 +489,10 @@ mod tests {
 
     #[test]
     fn gather_context_detects_node_project() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("package.json"), "{}").unwrap();
-        std::fs::write(dir.path().join("package-lock.json"), "{}").unwrap();
-        std::fs::write(dir.path().join("tsconfig.json"), "{}").unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(dir.path().join("package.json"), "{}").unwrap();
+        foundry_sdk::files::write(dir.path().join("package-lock.json"), "{}").unwrap();
+        foundry_sdk::files::write(dir.path().join("tsconfig.json"), "{}").unwrap();
 
         let ctx = gather_context(dir.path());
         assert!(ctx.contains("package.json"));
@@ -500,11 +502,11 @@ mod tests {
 
     #[test]
     fn build_tree_excludes_hidden_and_artifacts() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join(".git")).unwrap();
-        std::fs::create_dir(dir.path().join("node_modules")).unwrap();
-        std::fs::create_dir(dir.path().join("src")).unwrap();
-        std::fs::write(dir.path().join("src/main.rs"), "").unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::create_dir(dir.path().join(".git")).unwrap();
+        foundry_sdk::files::create_dir(dir.path().join("node_modules")).unwrap();
+        foundry_sdk::files::create_dir(dir.path().join("src")).unwrap();
+        foundry_sdk::files::write(dir.path().join("src/main.rs"), "").unwrap();
 
         let tree = build_tree(dir.path(), 3);
         assert!(!tree.contains(".git"));
@@ -515,7 +517,7 @@ mod tests {
 
     #[test]
     fn resolve_project_dir_with_dir_flag() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let result = resolve_project_dir(
             None,
             Some(dir.path().to_str().unwrap()),

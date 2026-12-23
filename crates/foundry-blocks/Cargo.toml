@@ -21,12 +21,12 @@ jiff = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
 toml = { workspace = true }
-tempfile = { workspace = true }
 
 [features]
 # Exposes the blocks' test-only constructors (with_gateways, stub, …) so the
-# host can wire them into engine-level integration tests in another crate.
-test-support = []
+# host can wire them into engine-level integration tests in another crate, and
+# keeps a run's own files (scratch, sandbox policies, gate logs) in memory.
+test-support = ["foundry-sdk/test-support"]
 
 [dev-dependencies]
 # Gateway fakes for testing blocks without real I/O.
@@ -34,6 +34,8 @@ foundry-sdk = { workspace = true, features = ["test-support"] }
 # `test-util` (NOT part of tokio's "full") powers `#[tokio::test(start_paused = true)]`
 # used by the watch_pipeline time-advance tests.
 tokio = { workspace = true, features = ["test-util"] }
+# Real directories, for the integration suite only.
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

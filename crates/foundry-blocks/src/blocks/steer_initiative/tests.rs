@@ -1,6 +1,7 @@
 use super::*;
 use crate::gateway::fakes::{FakeAgentGateway, FakeShellGateway};
 use crate::gateway::{AgentRequest, AgentResponse, CommandResult};
+use foundry_sdk::files::FileProbe as _;
 use foundry_sdk::initiative::{Finding, FindingKind, FindingSource};
 use foundry_sdk::throttle::Throttle;
 use foundry_sdk::work_item::{WorkDisposition, WorkItem, WorkItemKind, WorkItemSpec, WorkLane};
@@ -16,7 +17,7 @@ impl Fixture {
         let temp = tempfile::tempdir().unwrap();
         let store_path = temp.path().join("campaigns.json");
         let ledger = temp.path().join("ledger.json");
-        std::fs::write(temp.path().join("contract.rs"), "evidence").unwrap();
+        foundry_sdk::files::write(temp.path().join("contract.rs"), "evidence").unwrap();
         let mut store = CampaignStore::default();
         for name in ["one", "two"] {
             let campaign = serde_json::from_value(serde_json::json!({"name":name,"project":"sample","mission":"Ship behavior","authorized_by":"Stacey","done_evidence":[{"kind":"review","statement":"works"}]})).unwrap();
@@ -375,13 +376,13 @@ fn task_landing_consumes_only_the_shown_findings_and_records_verified_milestones
         store.find_finding(&unseen.id).unwrap().consumed_by
     );
     assert_eq!(store.initiative_view("shared").unwrap().milestones.len(), 2);
-    assert!(fixture.temp.path().exists());
+    assert!(fixture.temp.path().present());
 }
 
 fn git_repository(fixture: &Fixture) {
     let repo = fixture.temp.path().join("registered");
-    std::fs::create_dir(&repo).unwrap();
-    std::fs::write(repo.join("contract.rs"), "contract v1").unwrap();
+    foundry_sdk::files::create_dir(&repo).unwrap();
+    foundry_sdk::files::write(repo.join("contract.rs"), "contract v1").unwrap();
     for args in [
         vec!["init", "-b", "main"],
         vec!["add", "contract.rs"],
@@ -429,8 +430,11 @@ async fn committed_action_rechecks_external_evidence_and_releases_stale_reservat
             .external_context
             .is_some()
     );
-    std::fs::write(fixture.temp.path().join("registered/contract.rs"), "changed after assessment")
-        .unwrap();
+    foundry_sdk::files::write(
+        fixture.temp.path().join("registered/contract.rs"),
+        "changed after assessment",
+    )
+    .unwrap();
     let apply = ApplyInitiativeAction::new(
         fixture.registry.clone(),
         fixture.store.clone(),

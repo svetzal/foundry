@@ -1,5 +1,6 @@
 //! Inventory, conservative scheduled settlement, guarded landed-branch
 //! cleanup, and the sweep of aged orphan worktrees and task branches.
+use foundry_sdk::files::FileProbe as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -360,7 +361,7 @@ impl ReconcileWork {
                 "branch={}; registered={}; directory={}",
                 trees.get(path).map_or("detached/unknown", String::as_str),
                 trees.contains_key(path),
-                Path::new(path).exists()
+                Path::new(path).present()
             );
             let category = match sweep_after {
                 Some(max_age)
@@ -533,7 +534,7 @@ impl ReconcileWork {
                 if let Some(branch) = trees.get(path) {
                     owned_branches.insert(branch.trim_start_matches("refs/heads/").to_string());
                 }
-                if !Path::new(path).exists() || !trees.contains_key(path) {
+                if !Path::new(path).present() || !trees.contains_key(path) {
                     // Removal recorded at settlement is normal, not a broken worktree.
                     if disposition.and_then(|d| d.worktree_removed) != Some(true) {
                         finding(
@@ -636,8 +637,8 @@ async fn git(path: &Path, args: &[&str]) -> Result<String> {
 /// The newest modification time of `path` and its immediate entries, or
 /// `None` when the directory is gone.
 fn newest_write(path: &Path) -> Option<SystemTime> {
-    let own = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
-    let entries = std::fs::read_dir(path).into_iter().flatten().flatten();
+    let own = foundry_sdk::files::metadata(path).and_then(|m| m.modified()).ok()?;
+    let entries = foundry_sdk::files::read_dir(path).into_iter().flatten().flatten();
     Some(
         entries
             .filter_map(|entry| entry.metadata().and_then(|m| m.modified()).ok())
@@ -736,7 +737,7 @@ fn apply_verified(path: &Path, verified: &[(WorkItem, String)]) -> Result<Vec<Wo
 }
 
 fn directory_inventory(root: &Path) -> Result<Option<Vec<String>>> {
-    let entries = match std::fs::read_dir(root) {
+    let entries = match foundry_sdk::files::read_dir(root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
@@ -762,7 +763,7 @@ fn running_evidence(events: &Path, items: &[WorkItem]) -> Result<WorkspaceEviden
     if !items.iter().any(WorkItem::is_running) {
         return Ok(evidence);
     }
-    let files = match std::fs::read_dir(events) {
+    let files = match foundry_sdk::files::read_dir(events) {
         Ok(files) => files,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(evidence),
         Err(error) => return Err(error.into()),
@@ -774,7 +775,7 @@ fn running_evidence(events: &Path, items: &[WorkItem]) -> Result<WorkspaceEviden
         .into_iter()
         .filter(|file| file.extension().is_some_and(|ext| ext == "jsonl"))
     {
-        for line in std::fs::read_to_string(&file)?.lines() {
+        for line in foundry_sdk::files::read_to_string(&file)?.lines() {
             let event: Event = serde_json::from_str(line)
                 .with_context(|| format!("malformed event in {}", file.display()))?;
             for item in items.iter().filter(|item| {
@@ -847,13 +848,13 @@ fn render(report: &mut WorkReconcileCompletedPayload, pruned: usize, swept: (usi
 }
 async fn write_report(destination: &Path, markdown: &str) -> Result<()> {
     let parent = destination.parent().context("digest has no directory")?;
-    tokio::fs::create_dir_all(parent).await?;
+    foundry_sdk::files::nonblocking::create_dir_all(parent).await?;
     let temporary = parent.join(format!(".reconcile-{}.tmp", uuid::Uuid::new_v4()));
-    tokio::fs::write(&temporary, markdown).await?;
-    if let Err(error) = tokio::fs::rename(&temporary, destination).await {
+    foundry_sdk::files::nonblocking::write(&temporary, markdown).await?;
+    if let Err(error) = foundry_sdk::files::nonblocking::rename(&temporary, destination).await {
         // Best-effort: the rename error is propagated; temporary report cleanup
         // cannot change the already durable ledger or hide the primary error.
-        if let Err(cleanup) = tokio::fs::remove_file(&temporary).await {
+        if let Err(cleanup) = foundry_sdk::files::nonblocking::remove_file(&temporary).await {
             tracing::warn!(path = %temporary.display(), error = %cleanup, "could not remove temporary reconciliation report");
         }
         return Err(error.into());

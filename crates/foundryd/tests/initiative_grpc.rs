@@ -1,10 +1,11 @@
 //! Real typed client coverage for initiatives sharing the campaign store.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use foundry_sdk::files::FileProbe as _;
 use std::time::Duration;
 
 use foundry_sdk::campaign::{Campaign, CampaignStore};
-use foundryd::proto::{self, foundry_client::FoundryClient};
+use foundryd::proto::{self};
 use serde_json::json;
 
 #[path = "support/registered_service.rs"]
@@ -57,8 +58,8 @@ fn seed_outcome_repository(home: &std::path::Path) {
     ] {
         git(home, &args);
     }
-    std::fs::write(home.join(".gitignore"), "*\n!.gitignore\n!README.md\n").unwrap();
-    std::fs::write(home.join("README.md"), "Synthetic trunk").unwrap();
+    foundry_sdk::files::write(home.join(".gitignore"), "*\n!.gitignore\n!README.md\n").unwrap();
+    foundry_sdk::files::write(home.join("README.md"), "Synthetic trunk").unwrap();
     for args in [
         vec!["add", ".gitignore", "README.md"],
         vec!["commit", "--quiet", "-m", "Seed trunk"],
@@ -143,7 +144,7 @@ async fn typed_outcome_evidence_and_owner_confirmation_survive_rpc_round_trip() 
     let home = tempfile::tempdir().unwrap();
     seed_outcome_repository(home.path());
     seed(home.path());
-    let (mut client, server) = client(home.path()).await;
+    let mut client = client(home.path());
     client
         .add_initiative(proto::AddInitiativeRequest {
             definition_json: definition(),
@@ -196,14 +197,13 @@ async fn typed_outcome_evidence_and_owner_confirmation_survive_rpc_round_trip() 
         .initiative
         .unwrap();
     assert_eq!(retried, completed);
-    server.abort();
 }
 
 #[tokio::test]
 async fn typed_commands_fan_out_decisions_and_serve_owned_brief_and_findings() {
-    let home = tempfile::tempdir().unwrap();
+    let home = foundry_sdk::test_support::MemoryDir::new();
     seed(home.path());
-    let (mut client, server) = client(home.path()).await;
+    let mut client = client(home.path());
     let added = client
         .add_initiative(proto::AddInitiativeRequest {
             definition_json: definition(),
@@ -295,14 +295,13 @@ async fn typed_commands_fan_out_decisions_and_serve_owned_brief_and_findings() {
         .unwrap_err();
     assert_eq!(incomplete.code(), tonic::Code::FailedPrecondition);
     assert!(incomplete.message().contains("no done proposal"));
-    server.abort();
 }
 
 #[tokio::test]
 async fn failed_mutation_preserves_the_store_and_returns_internal_through_the_client() {
-    let home = tempfile::tempdir().unwrap();
+    let home = foundry_sdk::test_support::MemoryDir::new();
     seed(home.path());
-    let (mut client, server) = client(home.path()).await;
+    let mut client = client(home.path());
     client
         .add_initiative(proto::AddInitiativeRequest {
             definition_json: definition(),
@@ -310,8 +309,8 @@ async fn failed_mutation_preserves_the_store_and_returns_internal_through_the_cl
         .await
         .unwrap();
     let path = home.path().join("campaigns.json");
-    let before = std::fs::read(&path).unwrap();
-    std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+    let before = foundry_sdk::files::read(&path).unwrap();
+    foundry_sdk::files::create_dir(path.with_extension("json.tmp")).unwrap();
     let error = client
         .decide_initiative(proto::DecideInitiativeRequest {
             name: "shared".into(),
@@ -323,15 +322,14 @@ async fn failed_mutation_preserves_the_store_and_returns_internal_through_the_cl
         .await
         .unwrap_err();
     assert_eq!(error.code(), tonic::Code::Internal);
-    assert_eq!(std::fs::read(path).unwrap(), before);
-    server.abort();
+    assert_eq!(foundry_sdk::files::read(path).unwrap(), before);
 }
 
 #[tokio::test]
 async fn concurrent_typed_steers_admit_once_and_explicit_owner_override_is_not_lost() {
-    let home = tempfile::tempdir().unwrap();
+    let home = foundry_sdk::test_support::MemoryDir::new();
     seed(home.path());
-    let (mut first, server) = client(home.path()).await;
+    let mut first = client(home.path());
     first
         .add_initiative(proto::AddInitiativeRequest {
             definition_json: definition(),
@@ -375,14 +373,13 @@ async fn concurrent_typed_steers_admit_once_and_explicit_owner_override_is_not_l
     assert_eq!(override_result.code(), tonic::Code::FailedPrecondition);
     let stored = CampaignStore::load(&home.path().join("campaigns.json")).unwrap();
     assert!(stored.find_initiative("shared").unwrap().steering_enabled);
-    server.abort();
 }
 
 #[tokio::test]
 async fn owner_hold_stays_passive_and_member_pin_releases_it() {
-    let home = tempfile::tempdir().unwrap();
+    let home = foundry_sdk::test_support::MemoryDir::new();
     seed(home.path());
-    let (mut client, server) = client(home.path()).await;
+    let mut client = client(home.path());
     client
         .add_initiative(proto::AddInitiativeRequest {
             definition_json: definition(),
@@ -455,14 +452,13 @@ async fn owner_hold_stays_passive_and_member_pin_releases_it() {
         response.holds
     );
     assert!(response.steering_enabled);
-    server.abort();
 }
 
 #[tokio::test]
 async fn shared_budget_changes_only_through_initiative_and_never_after_terminal() {
-    let home = tempfile::tempdir().unwrap();
+    let home = foundry_sdk::test_support::MemoryDir::new();
     seed(home.path());
-    let (mut client, server) = client(home.path()).await;
+    let mut client = client(home.path());
     client
         .add_initiative(proto::AddInitiativeRequest {
             definition_json: definition(),
@@ -503,7 +499,6 @@ async fn shared_budget_changes_only_through_initiative_and_never_after_terminal(
             .code(),
         tonic::Code::FailedPrecondition
     );
-    server.abort();
 }
 
 /// Commit `projection` as the source repository's `.et/projection.json`.
@@ -522,8 +517,8 @@ fn seed_tracker_source(source: &std::path::Path, projection: &serde_json::Value)
                 .success()
         );
     }
-    std::fs::create_dir(source.join(".et")).unwrap();
-    std::fs::write(source.join(".et/projection.json"), projection.to_string()).unwrap();
+    foundry_sdk::files::create_dir(source.join(".et")).unwrap();
+    foundry_sdk::files::write(source.join(".et/projection.json"), projection.to_string()).unwrap();
     assert!(
         std::process::Command::new("git")
             .args(["add", ".et/projection.json"])
@@ -553,7 +548,7 @@ async fn derivation_reads_intent_on_the_daemon_and_keeps_targets_registered() {
             "interactions":[{"id":"contract","description":"Implement the contract","state":"create","goals":["outcome"]}], "journeys":[]
         }),
     );
-    let (mut client, server) = client(home.path()).await;
+    let mut client = client(home.path());
     let request = |projects| proto::DeriveInitiativeRequest {
         from_ref: "et:goal:outcome".into(),
         projects,
@@ -610,7 +605,7 @@ async fn derivation_reads_intent_on_the_daemon_and_keeps_targets_registered() {
     assert!(!derived.steering_enabled);
     assert_eq!(
         derived.derive_source.unwrap().repo,
-        source.path().canonicalize().unwrap().to_string_lossy()
+        source.path().resolved().unwrap().to_string_lossy()
     );
     assert!(
         foundry_sdk::work_item::WorkItemStore::load(&home.path().join("work-items.json"))
@@ -619,14 +614,13 @@ async fn derivation_reads_intent_on_the_daemon_and_keeps_targets_registered() {
             .is_empty(),
         "no work item is queued"
     );
-    server.abort();
 }
 
 #[tokio::test]
 async fn manual_campaign_completion_records_authoritative_milestone() {
-    let home = tempfile::tempdir().unwrap();
+    let home = foundry_sdk::test_support::MemoryDir::new();
     seed(home.path());
-    let (mut client, server) = client(home.path()).await;
+    let mut client = client(home.path());
     client
         .add_initiative(proto::AddInitiativeRequest {
             definition_json: definition(),
@@ -653,22 +647,21 @@ async fn manual_campaign_completion_records_authoritative_milestone() {
         foundry_sdk::campaign::CampaignStatus::Completed
     );
     assert!(!initiative.steering_enabled);
-    server.abort();
 }
 
 /// Consumer and provider execute this same versioned set, rather than inventing mocks independently.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn initiative_attention_v1_provider_verifies_shared_contract() {
     let bytes = include_bytes!("../../../contracts/initiative-attention-v1.json");
     let contract: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(contract["contract"], "foundry.initiative-attention");
     assert_eq!(contract["version"], 1);
-    let home = tempfile::tempdir().unwrap();
+    let home = foundry_sdk::test_support::MemoryDir::new();
     let path = home.path().join("campaigns.json");
     seed_attention_contract(&contract["seed"], &path);
-    let (mut client, server) = client(home.path()).await;
+    let mut client = client(home.path());
     for scenario in contract["scenarios"].as_array().unwrap() {
-        let before = std::fs::read(&path).unwrap();
+        let before = foundry_sdk::files::read(&path).unwrap();
         let request = &scenario["request"];
         let result = match scenario["method"].as_str().unwrap() {
             "ListInitiatives" => client.list_initiatives(proto::ListInitiativesRequest {}).await
@@ -695,7 +688,12 @@ async fn initiative_attention_v1_provider_verifies_shared_contract() {
             assert_eq!(result.unwrap(), scenario["response"], "{}", scenario["id"]);
         }
         if scenario["unchanged"] == true {
-            assert_eq!(std::fs::read(&path).unwrap(), before, "{} mutated state", scenario["id"]);
+            assert_eq!(
+                foundry_sdk::files::read(&path).unwrap(),
+                before,
+                "{} mutated state",
+                scenario["id"]
+            );
         }
         // The contract's question identity and oldest age also survive a durable reload.
         let restored = CampaignStore::load(&path).unwrap();
@@ -719,7 +717,6 @@ async fn initiative_attention_v1_provider_verifies_shared_contract() {
             case["id"]
         );
     }
-    server.abort();
 }
 
 fn seed_attention_contract(seed: &serde_json::Value, path: &std::path::Path) {
@@ -826,12 +823,11 @@ async fn initiative_control_v3_provider_verifies_shared_contract() {
             contract["seeds"].get(name).unwrap_or_else(|| panic!("undeclared seed {name}"))
         });
         let fixture = ControlFixture::seed(fragments);
-        let (mut client, server) = client(fixture.home()).await;
+        let mut client = client(fixture.home());
         let mut minted = std::collections::HashMap::new();
         for scenario in group["scenarios"].as_array().unwrap() {
             verify_control_scenario(&mut client, &fixture, scenario, &mut minted).await;
         }
-        server.abort();
     }
 }
 
@@ -889,7 +885,7 @@ impl ControlFixture {
     fn tracker_path(&self) -> Option<String> {
         self.tracker
             .as_ref()
-            .map(|source| source.path().canonicalize().unwrap().to_string_lossy().into_owned())
+            .map(|source| source.path().resolved().unwrap().to_string_lossy().into_owned())
     }
 
     fn to_daemon(&self, request: &serde_json::Value) -> serde_json::Value {
@@ -930,8 +926,8 @@ fn seed_recorded_brief(
 ) {
     let name = brief["initiative"].as_str().unwrap();
     let path = home.join("initiatives").join(name).join("BRIEF.md");
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, brief["file"].as_str().unwrap()).unwrap();
+    foundry_sdk::files::create_dir_all(path.parent().unwrap()).unwrap();
+    foundry_sdk::files::write(&path, brief["file"].as_str().unwrap()).unwrap();
     store.find_initiative_mut(name).unwrap().brief =
         Some(foundry_sdk::initiative::InitiativeBrief {
             path: path.to_string_lossy().into_owned(),
@@ -963,7 +959,7 @@ fn seed_completion_proposal(
 }
 
 async fn verify_control_scenario(
-    client: &mut FoundryClient<tonic::transport::Channel>,
+    client: &mut registered_service::in_process::Client,
     fixture: &ControlFixture,
     scenario: &serde_json::Value,
     minted: &mut std::collections::HashMap<String, String>,
@@ -971,7 +967,7 @@ async fn verify_control_scenario(
     let id = scenario["id"].as_str().unwrap();
     let method = scenario["method"].as_str().unwrap();
     let store = fixture.home().join("campaigns.json");
-    let before = std::fs::read(&store).unwrap();
+    let before = foundry_sdk::files::read(&store).unwrap();
     let request = fixture.to_daemon(&scenario["request"]);
     let result = call_control(client, method, &request, fixture.home()).await;
     match (scenario.get("response"), scenario.get("error")) {
@@ -995,7 +991,11 @@ async fn verify_control_scenario(
         _ => panic!("{id} must declare exactly one of response or error"),
     }
     if scenario["unchanged"] == true {
-        assert_eq!(std::fs::read(&store).unwrap(), before, "{id} mutated the campaign store");
+        assert_eq!(
+            foundry_sdk::files::read(&store).unwrap(),
+            before,
+            "{id} mutated the campaign store"
+        );
     }
 }
 
@@ -1120,7 +1120,7 @@ impl<'a> Message<'a> {
 }
 
 async fn call_control(
-    client: &mut FoundryClient<tonic::transport::Channel>,
+    client: &mut registered_service::in_process::Client,
     method: &str,
     request: &serde_json::Value,
     home: &std::path::Path,
@@ -1485,7 +1485,7 @@ fn assert_brief_under_home(brief: &proto::InitiativeBrief, home: &std::path::Pat
 /// questions on different members: member scope alone must never resolve them.
 #[tokio::test]
 async fn decisions_answer_exact_ids_and_preserve_other_questions_through_rpc() {
-    let home = tempfile::tempdir().unwrap();
+    let home = foundry_sdk::test_support::MemoryDir::new();
     seed(home.path());
     let path = home.path().join("campaigns.json");
     let mut store = CampaignStore::load(&path).unwrap();
@@ -1501,7 +1501,7 @@ async fn decisions_answer_exact_ids_and_preserve_other_questions_through_rpc() {
         .unwrap();
     store.save(&path).unwrap();
     let baseline = store.initiative_view("shared").unwrap();
-    let (mut client, server) = client(home.path()).await;
+    let mut client = client(home.path());
     let policy = client
         .record_initiative_decision(proto::DecideInitiativeRequest {
             name: "shared".into(),
@@ -1520,7 +1520,7 @@ async fn decisions_answer_exact_ids_and_preserve_other_questions_through_rpc() {
         policy.owner_decisions.last().unwrap().question_ids,
         [] as [std::string::String; 0]
     );
-    let before = std::fs::read(&path).unwrap();
+    let before = foundry_sdk::files::read(&path).unwrap();
     let error = client
         .record_initiative_decision(proto::DecideInitiativeRequest {
             name: "shared".into(),
@@ -1532,7 +1532,7 @@ async fn decisions_answer_exact_ids_and_preserve_other_questions_through_rpc() {
         .await
         .unwrap_err();
     assert_eq!(error.code(), tonic::Code::InvalidArgument);
-    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(foundry_sdk::files::read(&path).unwrap(), before);
     let answered = client
         .record_initiative_decision(proto::DecideInitiativeRequest {
             name: "shared".into(),
@@ -1556,12 +1556,11 @@ async fn decisions_answer_exact_ids_and_preserve_other_questions_through_rpc() {
     let current = reloaded.initiative_view("shared").unwrap();
     assert_eq!(current.open_questions[0], baseline.deferred_questions[0]);
     assert_eq!(current.status.to_string(), "escalated");
-    server.abort();
 }
 
 #[tokio::test]
 async fn status_notes_are_durable_observations_and_save_failure_is_atomic_through_rpc() {
-    let home = tempfile::tempdir().unwrap();
+    let home = foundry_sdk::test_support::MemoryDir::new();
     seed(home.path());
     let path = home.path().join("campaigns.json");
     let mut store = CampaignStore::load(&path).unwrap();
@@ -1572,7 +1571,7 @@ async fn status_notes_are_durable_observations_and_save_failure_is_atomic_throug
     store.hold_member("shared", "second", "Wait for publication").unwrap();
     store.find_initiative_mut("shared").unwrap().budget.max_cycles = 0;
     store.save(&path).unwrap();
-    let (mut client, server) = client(home.path()).await;
+    let mut client = client(home.path());
     let noted = client
         .record_initiative_status(proto::RecordInitiativeStatusRequest {
             name: "shared".into(),
@@ -1595,7 +1594,7 @@ async fn status_notes_are_durable_observations_and_save_failure_is_atomic_throug
         serde_json::to_value(store).unwrap(),
         "the note is the only state change, even with a spent budget"
     );
-    let before = std::fs::read(&path).unwrap();
+    let before = foundry_sdk::files::read(&path).unwrap();
     let empty = client
         .record_initiative_status(proto::RecordInitiativeStatusRequest {
             name: "shared".into(),
@@ -1604,8 +1603,8 @@ async fn status_notes_are_durable_observations_and_save_failure_is_atomic_throug
         .await
         .unwrap_err();
     assert_eq!(empty.code(), tonic::Code::InvalidArgument);
-    assert_eq!(std::fs::read(&path).unwrap(), before);
-    std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+    assert_eq!(foundry_sdk::files::read(&path).unwrap(), before);
+    foundry_sdk::files::create_dir(path.with_extension("json.tmp")).unwrap();
     let failed = client
         .record_initiative_status(proto::RecordInitiativeStatusRequest {
             name: "shared".into(),
@@ -1614,8 +1613,7 @@ async fn status_notes_are_durable_observations_and_save_failure_is_atomic_throug
         .await
         .unwrap_err();
     assert_eq!(failed.code(), tonic::Code::Internal);
-    assert_eq!(std::fs::read(&path).unwrap(), before);
-    server.abort();
+    assert_eq!(foundry_sdk::files::read(&path).unwrap(), before);
 }
 
 fn recovery_contract() -> Vec<serde_json::Value> {
@@ -1649,7 +1647,7 @@ fn verify_recovery_response(response: &proto::RecoverResponse, case: &serde_json
 #[tokio::test]
 async fn typed_campaign_recheck_preserves_owner_controls_and_refuses_stale_or_empty_evidence() {
     use foundry_sdk::recovery::RecoveryKind;
-    let home = tempfile::tempdir().unwrap();
+    let home = foundry_sdk::test_support::MemoryDir::new();
     seed(home.path());
     let path = home.path().join("campaigns.json");
     let mut store = CampaignStore::load(&path).unwrap();
@@ -1669,8 +1667,8 @@ async fn typed_campaign_recheck_preserves_owner_controls_and_refuses_stale_or_em
         )
         .unwrap();
     store.save(&path).unwrap();
-    let (mut client, server) = client(home.path()).await;
-    let before = std::fs::read(&path).unwrap();
+    let mut client = client(home.path());
+    let before = foundry_sdk::files::read(&path).unwrap();
     let cases = recovery_contract();
     for (case, code) in cases.iter().zip([
         tonic::Code::FailedPrecondition,
@@ -1682,7 +1680,7 @@ async fn typed_campaign_recheck_preserves_owner_controls_and_refuses_stale_or_em
             .unwrap_err();
         assert_eq!(error.code(), code);
         assert!(error.message().contains(case["error"]["detail"].as_str().unwrap()), "{error}");
-        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(foundry_sdk::files::read(&path).unwrap(), before);
     }
     let response = client
         .recover_campaign(recovery_request(&cases[2], "RecoverCampaign"))
@@ -1706,7 +1704,7 @@ async fn typed_campaign_recheck_preserves_owner_controls_and_refuses_stale_or_em
         serde_json::to_value(store).unwrap(),
         "recheck changes only recovery resolution, never authority"
     );
-    let before = std::fs::read(&path).unwrap();
+    let before = foundry_sdk::files::read(&path).unwrap();
     assert_eq!(
         client
             .recover_campaign(proto::RecoverRequest {
@@ -1719,14 +1717,13 @@ async fn typed_campaign_recheck_preserves_owner_controls_and_refuses_stale_or_em
             .code(),
         tonic::Code::FailedPrecondition
     );
-    assert_eq!(std::fs::read(&path).unwrap(), before);
-    server.abort();
+    assert_eq!(foundry_sdk::files::read(&path).unwrap(), before);
 }
 
 #[tokio::test]
 async fn typed_initiative_recheck_retains_questions_holds_budgets_and_records_no_policy() {
     use foundry_sdk::recovery::RecoveryKind;
-    let home = tempfile::tempdir().unwrap();
+    let home = foundry_sdk::test_support::MemoryDir::new();
     seed(home.path());
     let path = home.path().join("campaigns.json");
     let mut store = CampaignStore::load(&path).unwrap();
@@ -1745,7 +1742,7 @@ async fn typed_initiative_recheck_retains_questions_holds_budgets_and_records_no
         )
         .unwrap();
     store.save(&path).unwrap();
-    let (mut client, server) = client(home.path()).await;
+    let mut client = client(home.path());
     let cases = recovery_contract();
     let response = client
         .recover_initiative(recovery_request(&cases[3], "RecoverInitiative"))
@@ -1762,13 +1759,12 @@ async fn typed_initiative_recheck_retains_questions_holds_budgets_and_records_no
         .unwrap()
         .resolution = None;
     assert_eq!(serde_json::to_value(restored).unwrap(), serde_json::to_value(store).unwrap());
-    server.abort();
 }
 
 #[tokio::test]
 async fn failed_recovery_write_changes_no_state_or_events() {
     use foundry_sdk::recovery::RecoveryKind;
-    let home = tempfile::tempdir().unwrap();
+    let home = foundry_sdk::test_support::MemoryDir::new();
     seed(home.path());
     let path = home.path().join("campaigns.json");
     let mut store = CampaignStore::load(&path).unwrap();
@@ -1782,9 +1778,9 @@ async fn failed_recovery_write_changes_no_state_or_events() {
         )
         .unwrap();
     store.save(&path).unwrap();
-    let before = std::fs::read(&path).unwrap();
-    std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
-    let (mut client, server) = client(home.path()).await;
+    let before = foundry_sdk::files::read(&path).unwrap();
+    foundry_sdk::files::create_dir(path.with_extension("json.tmp")).unwrap();
+    let mut client = client(home.path());
     let error = client
         .recover_campaign(proto::RecoverRequest {
             name: "first".into(),
@@ -1794,17 +1790,16 @@ async fn failed_recovery_write_changes_no_state_or_events() {
         .await
         .unwrap_err();
     assert_eq!(error.code(), tonic::Code::Internal);
-    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(foundry_sdk::files::read(&path).unwrap(), before);
     tokio::task::yield_now().await;
-    assert!(!home.path().join("events").exists());
-    server.abort();
+    assert!(!home.path().join("events").present());
 }
 
 #[tokio::test]
 async fn readiness_reads_wait_for_the_outcome_and_preserve_all_controls_without_writes() {
     use foundry_sdk::campaign::{CampaignCycle, CycleOutcome};
     use foundry_sdk::payload::TaskVerdict;
-    let home = tempfile::tempdir().unwrap();
+    let home = foundry_sdk::test_support::MemoryDir::new();
     seed(home.path());
     let path = home.path().join("campaigns.json");
     let mut store = CampaignStore::load(&path).unwrap();
@@ -1828,8 +1823,8 @@ async fn readiness_reads_wait_for_the_outcome_and_preserve_all_controls_without_
         }),
     });
     store.save(&path).unwrap();
-    let before = std::fs::read(&path).unwrap();
-    let (mut client, server) = client(home.path()).await;
+    let before = foundry_sdk::files::read(&path).unwrap();
+    let mut client = client(home.path());
     let shown = client
         .get_initiative(proto::GetInitiativeRequest {
             name: "shared".into(),
@@ -1855,11 +1850,11 @@ async fn readiness_reads_wait_for_the_outcome_and_preserve_all_controls_without_
         .into_inner()
         .initiatives;
     assert_eq!(listed[0].readiness.as_ref().unwrap().members, readiness.members);
-    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(foundry_sdk::files::read(&path).unwrap(), before);
     assert_eq!(shown.open_questions, [] as [foundryd::proto::InitiativeQuestion; 0]);
     assert_eq!(shown.owner_decisions, [] as [foundryd::proto::InitiativeDecision; 0]);
-    assert!(!home.path().join("work-items.json").exists());
-    assert!(!home.path().join("events").exists());
+    assert!(!home.path().join("work-items.json").present());
+    assert!(!home.path().join("events").present());
 
     client
         .complete_campaign(proto::CompleteCampaignRequest {
@@ -1891,20 +1886,19 @@ async fn readiness_reads_wait_for_the_outcome_and_preserve_all_controls_without_
     assert_eq!(completed.open_questions, [] as [foundryd::proto::InitiativeQuestion; 0]);
     assert_eq!(completed.budget, shown.budget);
     assert_eq!(completed.holds, shown.holds);
-    server.abort();
 }
 
 #[tokio::test]
 async fn readiness_never_reports_ready_when_live_ledger_cannot_be_read() {
-    let home = tempfile::tempdir().unwrap();
+    let home = foundry_sdk::test_support::MemoryDir::new();
     seed(home.path());
     let mut store = CampaignStore::load(&home.path().join("campaigns.json")).unwrap();
     store
         .add_initiative(serde_json::from_str(&definition()).unwrap(), &["sample".into()])
         .unwrap();
     store.save(&home.path().join("campaigns.json")).unwrap();
-    std::fs::write(home.path().join("work-items.json"), "{broken").unwrap();
-    let (mut client, server) = client(home.path()).await;
+    foundry_sdk::files::write(home.path().join("work-items.json"), "{broken").unwrap();
+    let mut client = client(home.path());
     assert_eq!(
         client
             .get_initiative(proto::GetInitiativeRequest {
@@ -1915,5 +1909,4 @@ async fn readiness_never_reports_ready_when_live_ledger_cannot_be_read() {
             .code(),
         tonic::Code::Internal
     );
-    server.abort();
 }

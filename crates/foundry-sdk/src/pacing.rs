@@ -47,6 +47,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::StoreError;
 use crate::registry::Registry;
+use crate::store_file;
 use crate::work_item::{WorkItem, WorkItemKind, WorkItemState, WorkLane};
 
 /// How many items may run at once on one host when `pacing.json` says
@@ -84,6 +85,15 @@ impl Default for Limits {
 }
 
 impl Limits {
+    /// Decode the store from the text of its file.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `text` is not valid JSON for this store.
+    pub fn from_json(text: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(text)
+    }
+
     /// Load the limits from `path`. A missing file is the defaults.
     ///
     /// # Errors
@@ -91,17 +101,10 @@ impl Limits {
     /// Returns [`StoreError::Io`] on read failure and [`StoreError::Parse`]
     /// when the file holds malformed JSON.
     pub fn load(path: &Path) -> Result<Self, StoreError> {
-        if !path.exists() {
-            return Ok(Self::default());
+        match store_file::read(path)? {
+            Some(text) => Self::from_json(&text).map_err(store_file::json_at(path)),
+            None => Ok(Self::default()),
         }
-        let content = std::fs::read_to_string(path).map_err(|source| StoreError::Io {
-            path: path.to_owned(),
-            source,
-        })?;
-        serde_json::from_str(&content).map_err(|source| StoreError::Parse {
-            path: path.to_owned(),
-            source,
-        })
     }
 }
 
@@ -171,6 +174,24 @@ impl Default for PauseState {
 }
 
 impl PauseState {
+    /// Decode the store from the text of its file.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `text` is not valid JSON for this store.
+    pub fn from_json(text: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(text)
+    }
+
+    /// Encode the store as the text of its file.
+    ///
+    /// # Errors
+    ///
+    /// Fails when serialization fails, which it does not for this type.
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
     /// Load the state from `path`. A missing file means nothing is paused.
     ///
     /// # Errors
@@ -178,17 +199,10 @@ impl PauseState {
     /// Returns [`StoreError::Io`] on read failure and [`StoreError::Parse`]
     /// when the file holds malformed JSON.
     pub fn load(path: &Path) -> Result<Self, StoreError> {
-        if !path.exists() {
-            return Ok(Self::default());
+        match store_file::read(path)? {
+            Some(text) => Self::from_json(&text).map_err(store_file::json_at(path)),
+            None => Ok(Self::default()),
         }
-        let content = std::fs::read_to_string(path).map_err(|source| StoreError::Io {
-            path: path.to_owned(),
-            source,
-        })?;
-        serde_json::from_str(&content).map_err(|source| StoreError::Parse {
-            path: path.to_owned(),
-            source,
-        })
     }
 
     /// Save the state to `path` through a same-directory temp-file rename, so
@@ -199,37 +213,7 @@ impl PauseState {
     ///
     /// Returns [`StoreError::Io`] if the directory, write or rename fails.
     pub fn save(&self, path: &Path) -> Result<(), StoreError> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|source| StoreError::Io {
-                path: parent.to_owned(),
-                source,
-            })?;
-        }
-        let content = serde_json::to_string_pretty(self).map_err(|source| StoreError::Parse {
-            path: path.to_owned(),
-            source,
-        })?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, content).map_err(|source| StoreError::Io {
-            path: tmp.clone(),
-            source,
-        })?;
-        std::fs::rename(&tmp, path).map_err(|source| {
-            // Best-effort: the save already failed and the caller is being told
-            // so; all that is left is not to leave a half-written sibling on
-            // disk for the next reader to trip over.
-            if let Err(cleanup) = std::fs::remove_file(&tmp) {
-                tracing::warn!(
-                    path = %tmp.display(),
-                    error = %cleanup,
-                    "could not remove the pacing state temp file after a failed rename"
-                );
-            }
-            StoreError::Io {
-                path: path.to_owned(),
-                source,
-            }
-        })
+        store_file::replace(path, &self.to_json().map_err(store_file::json_at(path))?)
     }
 
     /// Whether `lane` is paused.
@@ -645,6 +629,7 @@ fn decide(
 
 #[cfg(test)]
 mod tests {
+    use crate::files::FileProbe as _;
     use crate::time::UtcDateTime;
 
     use super::*;
@@ -1252,20 +1237,20 @@ mod tests {
 
     #[test]
     fn limits_default_to_two_and_read_the_file_when_present() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::MemoryDir::new();
         let path = dir.path().join("pacing.json");
         assert_eq!(Limits::load(&path).unwrap(), Limits { max_running: 2 });
-        std::fs::write(&path, r#"{"max_running": 4}"#).unwrap();
+        crate::files::write(&path, r#"{"max_running": 4}"#).unwrap();
         assert_eq!(Limits::load(&path).unwrap(), Limits { max_running: 4 });
-        std::fs::write(&path, "{}").unwrap();
+        crate::files::write(&path, "{}").unwrap();
         assert_eq!(Limits::load(&path).unwrap().max_running, 2, "an empty object is the defaults");
-        std::fs::write(&path, "{ nope").unwrap();
+        crate::files::write(&path, "{ nope").unwrap();
         assert!(matches!(Limits::load(&path).unwrap_err(), StoreError::Parse { .. }));
     }
 
     #[test]
     fn pause_state_round_trips_through_an_atomic_save() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::MemoryDir::new();
         let path = dir.path().join("pacing-state.json");
         assert_eq!(PauseState::load(&path).unwrap(), PauseState::default());
 
@@ -1281,7 +1266,7 @@ mod tests {
         );
         assert!(state.pause(&[WorkLane::Campaign]).is_empty(), "already paused");
         state.save(&path).unwrap();
-        assert!(!path.with_extension("json.tmp").exists());
+        assert!(!path.with_extension("json.tmp").present());
 
         let loaded = PauseState::load(&path).unwrap();
         assert_eq!(loaded, state);
@@ -1289,7 +1274,7 @@ mod tests {
         assert!(!loaded.is_paused(WorkLane::Maintenance));
 
         let json: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            serde_json::from_str(&crate::files::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(json["paused"], serde_json::json!(["interactive", "campaign"]));
 
         let mut resumed = loaded;
@@ -1308,11 +1293,11 @@ mod tests {
 
     #[test]
     fn faulty_files_fall_back_to_defaults_for_limits_and_fail_closed_for_pauses() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::MemoryDir::new();
         let limits = dir.path().join("pacing.json");
         let state = dir.path().join("pacing-state.json");
-        std::fs::write(&limits, "nope").unwrap();
-        std::fs::write(&state, "nope").unwrap();
+        crate::files::write(&limits, "nope").unwrap();
+        crate::files::write(&state, "nope").unwrap();
         assert_eq!(limits_in_force(&limits), Limits::default());
         assert_eq!(pauses_in_force(&state).paused, WorkLane::ALL.to_vec());
         assert_eq!(pauses_in_force(&dir.path().join("absent.json")), PauseState::default());

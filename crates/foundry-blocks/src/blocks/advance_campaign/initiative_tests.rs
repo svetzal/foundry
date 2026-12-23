@@ -19,7 +19,7 @@ fn initiative_store(dir: &std::path::Path, max_cycles: u64, max_active: usize) -
 
 #[tokio::test]
 async fn initiative_findings_and_brief_reach_formation_and_execution() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
     let (path, registry) = initiative_store(dir.path(), 5, 2);
     let mut store = CampaignStore::load(&path).unwrap();
     let brief = store.set_brief("both", dir.path(), "Binding acceptance policy").unwrap();
@@ -47,7 +47,7 @@ async fn initiative_findings_and_brief_reach_formation_and_execution() {
 
 #[tokio::test]
 async fn initiative_formation_receives_contract_guidance_without_a_brief_or_findings() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
     let (path, registry) = initiative_store(dir.path(), 5, 2);
     let agent = FakeAgentGateway::success_with(r#"{"decision":"advance","objective":"Verify shared contract","reason":"missing verification"}"#);
     let block = advance_block(agent.clone(), FakeShellGateway::success(), registry, path);
@@ -63,7 +63,7 @@ async fn initiative_formation_receives_contract_guidance_without_a_brief_or_find
 
 #[tokio::test]
 async fn initiative_consumes_only_seen_findings_when_the_cycle_lands() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
     let (path, registry) = initiative_store(dir.path(), 5, 2);
     let mut store = CampaignStore::load(&path).unwrap();
     let finding = store.add_finding(foundry_sdk::initiative::Finding::new("both", foundry_sdk::initiative::FindingSource {kind:"owner".into(),id:"owner".into()}, vec![], foundry_sdk::initiative::FindingKind::Evidence, "Already delivered contract", vec![])).unwrap();
@@ -97,7 +97,7 @@ async fn initiative_consumes_only_seen_findings_when_the_cycle_lands() {
 #[tokio::test]
 async fn simultaneous_member_advances_never_exceed_the_initiative_budget_or_active_cap() {
     for (budget, active_cap) in [(1,2),(5,1)] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let (path, registry) = initiative_store(dir.path(), budget, active_cap);
         let agent = FakeAgentGateway::success_with(r#"{"decision":"advance","objective":"Build one behavior","reason":"gap"}"#);
         let block = advance_block(agent, FakeShellGateway::success(), registry, path.clone());
@@ -138,7 +138,7 @@ impl crate::gateway::AgentGateway for InitiativeDecisionDuringFormation {
 
 #[tokio::test]
 async fn initiative_decision_arriving_during_formation_is_kept_and_reformed() {
-    let dir=tempfile::tempdir().unwrap();
+    let dir=foundry_sdk::test_support::MemoryDir::new();
     let (path,registry)=initiative_store(dir.path(),5,2);
     let agent=std::sync::Arc::new(InitiativeDecisionDuringFormation {status_only:false,path:path.clone(),asked:std::sync::atomic::AtomicUsize::new(0),prompts:std::sync::Mutex::new(Vec::new())});
     let block=advance_block(agent.clone(),FakeShellGateway::success(),registry,path.clone());
@@ -154,7 +154,7 @@ async fn initiative_decision_arriving_during_formation_is_kept_and_reformed() {
 
 #[tokio::test]
 async fn automatic_diagnosis_names_the_exact_member_cycle_before_trace_fallback() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
     let (path, registry) = initiative_store(dir.path(), 5, 2);
     let mut ledger = WorkItemStore::default();
     for (id, member, minute) in [("wi_exact", "c", 0), ("wi_unrelated", "second", 1)] {
@@ -183,7 +183,7 @@ async fn automatic_diagnosis_names_the_exact_member_cycle_before_trace_fallback(
 
 #[tokio::test]
 async fn initiative_status_arriving_during_formation_is_retained_without_reformation() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
     let (path, registry) = initiative_store(dir.path(), 5, 2);
     let agent = std::sync::Arc::new(InitiativeDecisionDuringFormation {
         status_only: true, path: path.clone(),

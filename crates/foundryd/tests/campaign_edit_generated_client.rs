@@ -4,6 +4,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/in_process.rs"]
+mod in_process;
+
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -15,16 +18,13 @@ use foundry_sdk::gateway::fakes::FakeShellGateway;
 use foundry_sdk::registry::{ActionFlags, ProjectEntry, Registry, Stack};
 use foundry_sdk::sentinel::SentinelStore;
 use foundryd::{
-    proto::{EditCampaignRequest, foundry_client::FoundryClient, foundry_server::FoundryServer},
+    proto::EditCampaignRequest,
     service::{FoundryService, RuntimeContext, StoreConfig},
     trace_store::TraceStore,
     workflow_tracker::WorkflowTracker,
 };
-use tempfile::{NamedTempFile, TempDir};
 use tokio::sync::{Notify, broadcast};
-use tokio_stream::wrappers::TcpListenerStream;
 use tonic::Code;
-use tonic::transport::Server;
 
 fn registry_with_project(repo_root: &std::path::Path) -> Registry {
     Registry {
@@ -50,13 +50,13 @@ fn registry_with_project(repo_root: &std::path::Path) -> Registry {
 
 struct Daemon {
     addr: String,
-    campaigns: NamedTempFile,
+    campaigns: foundry_sdk::test_support::MemoryFile,
     shell: Arc<FakeShellGateway>,
-    _traces: TempDir,
+    _traces: foundry_sdk::test_support::MemoryDir,
 }
 
-async fn start(registry: Registry, seed: Vec<Campaign>, shell: Arc<FakeShellGateway>) -> Daemon {
-    let campaigns = NamedTempFile::new().expect("tempfile for campaigns");
+fn start(registry: Registry, seed: Vec<Campaign>, shell: Arc<FakeShellGateway>) -> Daemon {
+    let campaigns = foundry_sdk::test_support::MemoryFile::new();
     CampaignStore {
         campaigns: seed,
         ..CampaignStore::default()
@@ -66,7 +66,7 @@ async fn start(registry: Registry, seed: Vec<Campaign>, shell: Arc<FakeShellGate
 
     let (event_tx, _rx) = broadcast::channel(64);
     let engine = Arc::new(Engine::new().with_event_broadcaster(event_tx.clone()));
-    let traces = tempfile::tempdir().expect("tempdir for traces");
+    let traces = foundry_sdk::test_support::MemoryDir::new();
     let trace_writer =
         Arc::new(TraceWriter::new(traces.path().to_str().expect("trace dir must be UTF-8")));
     let trace_store = Arc::new(TraceStore::with_trace_writer(
@@ -85,26 +85,16 @@ async fn start(registry: Registry, seed: Vec<Campaign>, shell: Arc<FakeShellGate
         work_items_path: std::path::PathBuf::new(),
         events_dir: std::path::PathBuf::new(),
         campaigns_path: campaigns.path().to_path_buf(),
-        registry_path: NamedTempFile::new().expect("registry").path().to_path_buf(),
+        registry_path: foundry_sdk::test_support::MemoryFile::new().path().to_path_buf(),
         sentinels: Arc::new(RwLock::new(SentinelStore::default_seed())),
-        sentinels_path: NamedTempFile::new().expect("sentinels").path().to_path_buf(),
+        sentinels_path: foundry_sdk::test_support::MemoryFile::new().path().to_path_buf(),
         scheduler_reload: Arc::new(Notify::new()),
     };
     let service = FoundryService::new(ctx, stores).with_shell(shell.clone());
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind ephemeral port");
-    let port = listener.local_addr().expect("local addr").port();
-    let incoming = TcpListenerStream::new(listener);
-    tokio::spawn(async move {
-        Server::builder()
-            .add_service(FoundryServer::new(service))
-            .serve_with_incoming(incoming)
-            .await
-            .expect("gRPC server error");
-    });
-    tokio::task::yield_now().await;
+    let address = in_process::serve(service);
     Daemon {
-        addr: format!("http://127.0.0.1:{port}"),
+        addr: address,
         campaigns,
         shell,
         _traces: traces,
@@ -163,14 +153,13 @@ fn result(stdout: &str, exit_code: i32) -> CommandResult {
 /// the new gate's trunk probe.
 #[tokio::test]
 async fn edit_replaces_evidence_records_the_amendment_reactivates_and_probes_trunk() {
-    let repo_root = tempfile::tempdir().expect("repo tempdir");
+    let repo_root = foundry_sdk::test_support::MemoryDir::new();
     let daemon = start(
         registry_with_project(repo_root.path()),
         vec![campaign("timeouts", "escalated", true)],
         FakeShellGateway::always(result("", 0)),
-    )
-    .await;
-    let mut client = FoundryClient::connect(daemon.addr.clone()).await.expect("connect");
+    );
+    let mut client = in_process::connect(daemon.addr.clone());
 
     let response = client
         .edit_campaign(edit("timeouts", REPLACEMENT, "the grep matched SocketTimeoutException"))
@@ -222,7 +211,7 @@ async fn edit_replaces_evidence_records_the_amendment_reactivates_and_probes_tru
 /// correct a gate before its first cycle.
 #[tokio::test]
 async fn edit_keeps_the_status_of_a_campaign_that_is_not_escalated() {
-    let repo_root = tempfile::tempdir().expect("repo tempdir");
+    let repo_root = foundry_sdk::test_support::MemoryDir::new();
     let daemon = start(
         registry_with_project(repo_root.path()),
         vec![
@@ -231,9 +220,8 @@ async fn edit_keeps_the_status_of_a_campaign_that_is_not_escalated() {
             campaign("paused", "paused", true),
         ],
         FakeShellGateway::success(),
-    )
-    .await;
-    let mut client = FoundryClient::connect(daemon.addr.clone()).await.expect("connect");
+    );
+    let mut client = in_process::connect(daemon.addr.clone());
     for name in ["staged", "active", "paused"] {
         let detail = client
             .edit_campaign(edit(name, REPLACEMENT, "narrow the gate"))
@@ -249,7 +237,7 @@ async fn edit_keeps_the_status_of_a_campaign_that_is_not_escalated() {
 /// Every refusal saves nothing and runs no gate.
 #[tokio::test]
 async fn edit_refusals_change_nothing_and_probe_nothing() {
-    let repo_root = tempfile::tempdir().expect("repo tempdir");
+    let repo_root = foundry_sdk::test_support::MemoryDir::new();
     let daemon = start(
         registry_with_project(repo_root.path()),
         vec![
@@ -259,10 +247,9 @@ async fn edit_refusals_change_nothing_and_probe_nothing() {
             campaign("cancelled", "cancelled", true),
         ],
         FakeShellGateway::success(),
-    )
-    .await;
-    let mut client = FoundryClient::connect(daemon.addr.clone()).await.expect("connect");
-    let before = std::fs::read(daemon.campaigns.path()).expect("read store");
+    );
+    let mut client = in_process::connect(daemon.addr.clone());
+    let before = foundry_sdk::files::read(daemon.campaigns.path()).expect("read store");
     let current = r#"[{"kind": "gate", "command": "! rg -n Timeout src", "required": true}]"#;
     let remote =
         r#"[{"kind": "gate", "command": "ssh odin 'systemctl is-active x'", "required": true}]"#;
@@ -320,7 +307,7 @@ async fn edit_refusals_change_nothing_and_probe_nothing() {
         assert!(err.message().contains(message), "{label}: {}", err.message());
     }
 
-    assert_eq!(std::fs::read(daemon.campaigns.path()).expect("read store"), before);
+    assert_eq!(foundry_sdk::files::read(daemon.campaigns.path()).expect("read store"), before);
     assert!(daemon.shell.invocations().is_empty(), "a refused edit runs no gate");
 }
 
@@ -335,9 +322,8 @@ async fn edit_of_an_unregistered_project_applies_and_reports_the_probe_was_not_r
         },
         vec![campaign("orphan", "escalated", true)],
         FakeShellGateway::success(),
-    )
-    .await;
-    let mut client = FoundryClient::connect(daemon.addr.clone()).await.expect("connect");
+    );
+    let mut client = in_process::connect(daemon.addr.clone());
 
     let response = client
         .edit_campaign(edit("orphan", REPLACEMENT, "narrow the gate"))

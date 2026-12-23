@@ -1,6 +1,7 @@
 //! Per-invocation Claude policy. File tools receive only the exact repository
 //! edit allowance; shell writes are constrained by the OS sandbox.
 
+use foundry_sdk::files::FileProbe as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -19,12 +20,12 @@ pub(super) struct Boundary {
 fn declared_root(request: &AgentRequest) -> Result<PathBuf> {
     let root = request
         .working_dir
-        .canonicalize()
+        .resolved()
         .context("cannot resolve Claude working directory")?;
     if let Some((_, declared)) = request.env.iter().find(|(key, _)| key == "FOUNDRY_WRITABLE_ROOT")
     {
         let declared = Path::new(declared)
-            .canonicalize()
+            .resolved()
             .context("cannot resolve declared writable root")?;
         anyhow::ensure!(
             declared == root,
@@ -55,7 +56,7 @@ fn declared_run_scratch(request: &AgentRequest, root: &Path) -> Result<Option<Pa
         return Ok(None);
     };
     let scratch = Path::new(declared)
-        .canonicalize()
+        .resolved()
         .context("cannot resolve the run's scratch directory")?;
     anyhow::ensure!(
         !scratch.starts_with(root),
@@ -113,25 +114,23 @@ pub(super) fn prepare(request: &AgentRequest, session_id: &str) -> Result<Option
     }
     let root = declared_root(request)?;
     let run_scratch = declared_run_scratch(request, &root)?;
-    let files = RunFiles::create(
-        foundry_sdk::paths::foundry_home().join("agent-sandboxes").join(session_id),
-    )
-    .context("cannot create private Claude invocation files")?;
+    let files = RunFiles::create(crate::run_home::home().join("agent-sandboxes").join(session_id))
+        .context("cannot create private Claude invocation files")?;
     anyhow::ensure!(
         !files
             .directory
-            .canonicalize()
+            .resolved()
             .context("cannot resolve private Claude invocation directory")?
             .starts_with(&root),
         "Claude invocation files must be outside the selected repository"
     );
     let scratch = files.directory.join("scratch");
-    std::fs::create_dir(&scratch).context("cannot create Claude scratch directory")?;
+    foundry_sdk::files::create_dir(&scratch).context("cannot create Claude scratch directory")?;
     let policy_directory = files.directory.join("policy");
-    std::fs::create_dir(&policy_directory)
+    foundry_sdk::files::create_dir(&policy_directory)
         .context("cannot create immutable Claude policy directory")?;
     let settings_path = policy_directory.join("settings.json");
-    std::fs::write(
+    foundry_sdk::files::write(
         &settings_path,
         serde_json::to_vec(&settings(
             &root,
@@ -246,35 +245,38 @@ mod tests {
 
     #[test]
     fn the_runs_scratch_directory_must_be_outside_the_repository() {
-        let work = tempfile::tempdir().unwrap();
+        let work = foundry_sdk::test_support::MemoryDir::new();
         let inside = work.path().join(".foundry");
-        std::fs::create_dir(&inside).unwrap();
+        foundry_sdk::files::create_dir(&inside).unwrap();
         let root = declared_root(&writable_request(work.path(), &inside)).unwrap();
         assert!(declared_run_scratch(&writable_request(work.path(), &inside), &root).is_err());
 
-        let outside = tempfile::tempdir().unwrap();
+        let outside = foundry_sdk::test_support::MemoryDir::new();
         let declared =
             declared_run_scratch(&writable_request(work.path(), outside.path()), &root).unwrap();
-        assert_eq!(declared, Some(outside.path().canonicalize().unwrap()));
+        assert_eq!(declared, Some(outside.path().resolved().unwrap()));
     }
 
     #[test]
     fn private_run_files_are_removed_on_error_and_never_reused() {
-        let parent = tempfile::tempdir().unwrap();
+        let parent = foundry_sdk::test_support::MemoryDir::new();
         let path = parent.path().join("run");
         {
             let _files = RunFiles::create(path.clone()).unwrap();
-            std::fs::write(path.join("settings.json"), "policy").unwrap();
+            foundry_sdk::files::write(path.join("settings.json"), "policy").unwrap();
             assert!(RunFiles::create(path.clone()).is_err());
-            assert_eq!(std::fs::read_to_string(path.join("settings.json")).unwrap(), "policy");
+            assert_eq!(
+                foundry_sdk::files::read_to_string(path.join("settings.json")).unwrap(),
+                "policy"
+            );
         }
-        assert!(!path.exists());
+        assert!(!path.present());
     }
 
     #[test]
     fn declared_root_must_match_the_actual_working_directory() {
-        let work = tempfile::tempdir().unwrap();
-        let other = tempfile::tempdir().unwrap();
+        let work = foundry_sdk::test_support::MemoryDir::new();
+        let other = foundry_sdk::test_support::MemoryDir::new();
         let request = AgentRequest {
             prompt: "test".into(),
             project: "test".into(),

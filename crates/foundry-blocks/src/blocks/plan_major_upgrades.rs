@@ -17,6 +17,7 @@
 //! missing) in the payload rather than failing, because the summary runs on
 //! the event it emits.
 
+use foundry_sdk::files::FileProbe as _;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -125,7 +126,7 @@ pub(crate) fn logged_upgrade_tasks(
     let mut completed: HashMap<String, TaskRunCompletedPayload> = HashMap::new();
     for month in months {
         let path = events_dir.join(format!("{month}.jsonl"));
-        let text = match std::fs::read_to_string(&path) {
+        let text = match foundry_sdk::files::read_to_string(&path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(format!("event log {} unreadable: {e}", path.display())),
@@ -217,7 +218,7 @@ pub(crate) fn blocking_reason(
 /// Whether a preserved ref still exists: a bundle file, or a branch on `origin`.
 async fn preserved_ref_exists(shell: &dyn ShellGateway, repo: &Path, reference: &str) -> bool {
     if let Some(bundle) = reference.strip_prefix("bundle:") {
-        return Path::new(bundle).exists();
+        return Path::new(bundle).present();
     }
     match shell
         .run(
@@ -710,7 +711,7 @@ mod tests {
 
     #[test]
     fn accepts_returns_false_when_the_classification_is_not_a_review() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let b = block(dir.path(), dir.path(), Caps::default());
         assert!(!b.accepts(&classified(
             "p",
@@ -734,8 +735,8 @@ mod tests {
 
     #[tokio::test]
     async fn the_nightly_plan_uses_after_classifications_and_forwards_summary_fields() {
-        let traces = tempfile::tempdir().unwrap();
-        let events = tempfile::tempdir().unwrap();
+        let traces = foundry_sdk::test_support::MemoryDir::new();
+        let events = foundry_sdk::test_support::MemoryDir::new();
         let tw = TraceWriter::new(traces.path().to_str().unwrap());
         write_trace(
             &tw,
@@ -799,8 +800,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_interrupted_cycle_plans_without_dispatching() {
-        let traces = tempfile::tempdir().unwrap();
-        let events = tempfile::tempdir().unwrap();
+        let traces = foundry_sdk::test_support::MemoryDir::new();
+        let events = foundry_sdk::test_support::MemoryDir::new();
         let tw = TraceWriter::new(traces.path().to_str().unwrap());
         write_trace(
             &tw,
@@ -836,8 +837,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_dry_run_plans_without_dispatching() {
-        let traces = tempfile::tempdir().unwrap();
-        let events = tempfile::tempdir().unwrap();
+        let traces = foundry_sdk::test_support::MemoryDir::new();
+        let events = foundry_sdk::test_support::MemoryDir::new();
         let tw = TraceWriter::new(traces.path().to_str().unwrap());
         write_trace(
             &tw,
@@ -867,7 +868,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_review_plans_one_project_and_never_dispatches() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let b = block(dir.path(), dir.path(), Caps::default());
         let trigger =
             classified("alpha", ClassificationPhase::Review, UpdatePolicy::Major, vec![major("x")]);
@@ -966,7 +967,7 @@ mod tests {
 
     #[test]
     fn logged_tasks_pair_starts_with_completions_by_trace() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let obj = objective("alpha", &major("x"));
         let mut start =
             test_event!(EventType::TaskRunStarted, "alpha", {"project": "alpha", "objective": obj});
@@ -982,7 +983,7 @@ mod tests {
             .iter()
             .map(|e| serde_json::to_string(e).unwrap() + "\n")
             .collect();
-        std::fs::write(
+        foundry_sdk::files::write(
             dir.path().join(format!("{}.jsonl", UtcDateTime::now().format("%Y-%m"))),
             text,
         )
@@ -998,8 +999,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_blocking_history_dedupes_the_nightly_dispatch() {
-        let traces = tempfile::tempdir().unwrap();
-        let events = tempfile::tempdir().unwrap();
+        let traces = foundry_sdk::test_support::MemoryDir::new();
+        let events = foundry_sdk::test_support::MemoryDir::new();
         let tw = TraceWriter::new(traces.path().to_str().unwrap());
         write_trace(
             &tw,
@@ -1016,7 +1017,7 @@ mod tests {
         );
         let mut start = test_event!(EventType::TaskRunStarted, "alpha", {"project": "alpha", "objective": objective("alpha", &major("x"))});
         start.trace_id = Some("t1".to_string());
-        std::fs::write(
+        foundry_sdk::files::write(
             events.path().join(format!("{}.jsonl", UtcDateTime::now().format("%Y-%m"))),
             serde_json::to_string(&start).unwrap() + "\n",
         )
@@ -1037,8 +1038,8 @@ mod tests {
     /// the ledger can, and must, or every nightly would plan it again.
     #[tokio::test]
     async fn a_queued_upgrade_in_the_ledger_dedupes_the_nightly_dispatch() {
-        let traces = tempfile::tempdir().unwrap();
-        let events = tempfile::tempdir().unwrap();
+        let traces = foundry_sdk::test_support::MemoryDir::new();
+        let events = foundry_sdk::test_support::MemoryDir::new();
         let tw = TraceWriter::new(traces.path().to_str().unwrap());
         write_trace(
             &tw,

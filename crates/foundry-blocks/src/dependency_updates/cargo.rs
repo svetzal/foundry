@@ -1,6 +1,7 @@
 //! Cargo: direct dependencies from `Cargo.toml` (and workspace members),
 //! locked versions from `Cargo.lock`, releases from the crates.io sparse index.
 
+use foundry_sdk::files::FileProbe as _;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -79,13 +80,13 @@ fn member_dirs(root: &Path, manifest: &Value) -> Vec<std::path::PathBuf> {
     let mut dirs = Vec::new();
     for member in list("members") {
         if let Some(parent) = member.strip_suffix("/*") {
-            let Ok(entries) = std::fs::read_dir(root.join(parent)) else {
+            let Ok(entries) = foundry_sdk::files::read_dir(root.join(parent)) else {
                 continue;
             };
             let mut found: Vec<_> = entries
                 .flatten()
                 .map(|e| e.path())
-                .filter(|p| p.join("Cargo.toml").is_file())
+                .filter(|p| p.join("Cargo.toml").is_present_file())
                 .collect();
             found.sort();
             dirs.extend(found);
@@ -357,10 +358,14 @@ toml-old = { workspace = true }
 
     #[test]
     fn members_expand_globs_and_honour_exclude() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         for m in ["crates/a", "crates/b", "crates/skip"] {
-            std::fs::create_dir_all(dir.path().join(m)).unwrap();
-            std::fs::write(dir.path().join(m).join("Cargo.toml"), "[package]\nname='x'\n").unwrap();
+            foundry_sdk::files::create_dir_all(dir.path().join(m)).unwrap();
+            foundry_sdk::files::write(
+                dir.path().join(m).join("Cargo.toml"),
+                "[package]\nname='x'\n",
+            )
+            .unwrap();
         }
         let root = parse("[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/skip\"]\n");
         let dirs = member_dirs(dir.path(), &root);

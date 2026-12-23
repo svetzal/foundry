@@ -68,7 +68,7 @@ pub struct CampaignReport {
 pub fn read_report(campaign: &Campaign, directory: &Path) -> anyhow::Result<CampaignReport> {
     let mut events = Vec::new();
     let mut incomplete = 0;
-    let entries = match std::fs::read_dir(directory) {
+    let entries = match crate::files::read_dir(directory) {
         Ok(entries) => Some(entries),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
@@ -79,7 +79,7 @@ pub fn read_report(campaign: &Campaign, directory: &Path) -> anyhow::Result<Camp
             if path.extension().is_none_or(|ext| ext != "jsonl") {
                 continue;
             }
-            let mut reader = std::io::BufReader::new(std::fs::File::open(&path)?);
+            let mut reader = std::io::BufReader::new(crate::files::open(&path)?);
             let mut line = String::new();
             while reader.read_line(&mut line)? != 0 {
                 match serde_json::from_str::<Value>(&line) {
@@ -462,11 +462,11 @@ mod tests {
 
     #[test]
     fn damaged_complete_logs_fail_but_incomplete_appends_are_visible() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::MemoryDir::new();
         let path = dir.path().join("2026-09.jsonl");
-        std::fs::write(&path, "broken\n").unwrap();
+        crate::files::write(&path, "broken\n").unwrap();
         assert!(read_report(&campaign(), dir.path()).is_err());
-        std::fs::write(&path, "{\"event_type\":").unwrap();
+        crate::files::write(&path, "{\"event_type\":").unwrap();
         assert_eq!(read_report(&campaign(), dir.path()).unwrap().incomplete_log_lines, 1);
     }
 }

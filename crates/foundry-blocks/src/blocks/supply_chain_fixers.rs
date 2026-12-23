@@ -1,3 +1,4 @@
+use foundry_sdk::files::FileProbe as _;
 use std::path::Path;
 
 use foundry_sdk::gateway::ShellGateway;
@@ -66,7 +67,7 @@ pub(super) async fn apply_full_update(
     match stack {
         Stack::Rust => run_full_update(shell, path, vec!["Cargo.lock"], "cargo", &["update"]).await,
         Stack::Swift => {
-            if !path.join("Package.resolved").exists() {
+            if !path.join("Package.resolved").present() {
                 return Err(ApplyFailure {
                     files: vec![],
                     detail: "no Package.resolved; Swift auto-fix updates the committed lockfile"
@@ -78,7 +79,7 @@ pub(super) async fn apply_full_update(
                 .await
         }
         Stack::Python => {
-            if !path.join("uv.lock").exists() {
+            if !path.join("uv.lock").present() {
                 return Err(ApplyFailure {
                     files: vec![],
                     detail: "no uv.lock; Python auto-fix currently requires a uv project"
@@ -228,11 +229,11 @@ enum TypeScriptManager {
 
 impl TypeScriptManager {
     fn detect(path: &Path) -> Option<(Self, &'static str)> {
-        if path.join("bun.lock").exists() {
+        if path.join("bun.lock").present() {
             Some((Self::Bun, "bun.lock"))
-        } else if path.join("bun.lockb").exists() {
+        } else if path.join("bun.lockb").present() {
             Some((Self::Bun, "bun.lockb"))
-        } else if path.join("package-lock.json").exists() {
+        } else if path.join("package-lock.json").present() {
             Some((Self::Npm, "package-lock.json"))
         } else {
             None
@@ -255,10 +256,11 @@ async fn apply_typescript(
     };
 
     let manifest_path = path.join("package.json");
-    let original = std::fs::read_to_string(&manifest_path).map_err(|e| ApplyFailure {
-        files: vec![],
-        detail: format!("could not read package.json: {e}"),
-    })?;
+    let original =
+        foundry_sdk::files::read_to_string(&manifest_path).map_err(|e| ApplyFailure {
+            files: vec![],
+            detail: format!("could not read package.json: {e}"),
+        })?;
     let rewritten = rewrite_json_requirement(&original, package, version);
     let manifest_changed = rewritten.as_ref().is_some_and(|content| content != &original);
     write_manifest_if_changed(
@@ -366,7 +368,7 @@ async fn apply_python(
     package: &str,
     version: &str,
 ) -> Result<AppliedFix, ApplyFailure> {
-    if !path.join("uv.lock").exists() {
+    if !path.join("uv.lock").present() {
         return Err(ApplyFailure {
             files: vec![],
             detail: "no uv.lock; Python auto-fix currently requires a uv project".to_string(),
@@ -374,10 +376,11 @@ async fn apply_python(
     }
 
     let manifest_path = path.join("pyproject.toml");
-    let original = std::fs::read_to_string(&manifest_path).map_err(|e| ApplyFailure {
-        files: vec![],
-        detail: format!("could not read pyproject.toml: {e}"),
-    })?;
+    let original =
+        foundry_sdk::files::read_to_string(&manifest_path).map_err(|e| ApplyFailure {
+            files: vec![],
+            detail: format!("could not read pyproject.toml: {e}"),
+        })?;
     let rewritten = rewrite_python_requirements(&original, package, version);
     let manifest_changed = rewritten.as_ref().is_some_and(|content| content != &original);
     write_manifest_if_changed(
@@ -424,7 +427,7 @@ fn write_manifest_if_changed(
     if let Some(content) = content
         && changed
     {
-        std::fs::write(path, content).map_err(|e| ApplyFailure {
+        foundry_sdk::files::write(path, content).map_err(|e| ApplyFailure {
             files: vec![file.to_string()],
             detail: format!("could not rewrite {file} requirement: {e}"),
         })?;
@@ -683,7 +686,7 @@ mod tests {
 
     #[tokio::test]
     async fn apply_rust_names_gateway_failure_in_detail() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
 
         let result = apply_fix(
             &FakeErrorShellGateway,
@@ -703,9 +706,10 @@ mod tests {
 
     #[tokio::test]
     async fn apply_typescript_names_gateway_failure_in_detail() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("package.json"), "{\"name\":\"demo\"}\n").unwrap();
-        std::fs::write(dir.path().join("package-lock.json"), "{}\n").unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(dir.path().join("package.json"), "{\"name\":\"demo\"}\n")
+            .unwrap();
+        foundry_sdk::files::write(dir.path().join("package-lock.json"), "{}\n").unwrap();
 
         let result = apply_fix(
             &FakeErrorShellGateway,
@@ -725,13 +729,13 @@ mod tests {
 
     #[tokio::test]
     async fn apply_python_names_gateway_failure_in_detail() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(
             dir.path().join("pyproject.toml"),
             "[project]\ndependencies = [\"chromadb>=1.5.9\"]\n",
         )
         .unwrap();
-        std::fs::write(dir.path().join("uv.lock"), "").unwrap();
+        foundry_sdk::files::write(dir.path().join("uv.lock"), "").unwrap();
 
         let result = apply_fix(
             &FakeErrorShellGateway,
@@ -751,9 +755,10 @@ mod tests {
 
     #[tokio::test]
     async fn apply_uses_npm_fix_package_target_for_transitive_finding() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("package.json"), "{\"name\":\"demo\"}\n").unwrap();
-        std::fs::write(dir.path().join("package-lock.json"), "{}\n").unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(dir.path().join("package.json"), "{\"name\":\"demo\"}\n")
+            .unwrap();
+        foundry_sdk::files::write(dir.path().join("package-lock.json"), "{}\n").unwrap();
         let shell = FakeShellGateway::success();
         let finding = finding("transitive", Some("direct-parent"), "3.2.1");
 
@@ -767,13 +772,13 @@ mod tests {
 
     #[tokio::test]
     async fn apply_rewrites_bun_override_then_refreshes_lockfile() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(
             dir.path().join("package.json"),
             "{\n  \"overrides\": { \"esbuild\": \"^0.28.0\" }\n}\n",
         )
         .unwrap();
-        std::fs::write(dir.path().join("bun.lock"), "").unwrap();
+        foundry_sdk::files::write(dir.path().join("bun.lock"), "").unwrap();
         let shell = FakeShellGateway::success();
 
         let result = apply_fix(
@@ -787,7 +792,7 @@ mod tests {
 
         assert_eq!(result.files, vec!["package.json", "bun.lock"]);
         assert!(
-            std::fs::read_to_string(dir.path().join("package.json"))
+            foundry_sdk::files::read_to_string(dir.path().join("package.json"))
                 .unwrap()
                 .contains("^0.28.1")
         );
@@ -796,13 +801,13 @@ mod tests {
 
     #[tokio::test]
     async fn apply_rewrites_python_requirement_then_runs_uv_lock() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(
             dir.path().join("pyproject.toml"),
             "[project]\ndependencies = [\"chromadb>=1.5.9\"]\n",
         )
         .unwrap();
-        std::fs::write(dir.path().join("uv.lock"), "").unwrap();
+        foundry_sdk::files::write(dir.path().join("uv.lock"), "").unwrap();
         let shell = FakeShellGateway::success();
 
         let result = apply_fix(
@@ -816,7 +821,7 @@ mod tests {
 
         assert_eq!(result.files, vec!["pyproject.toml", "uv.lock"]);
         assert!(
-            std::fs::read_to_string(dir.path().join("pyproject.toml"))
+            foundry_sdk::files::read_to_string(dir.path().join("pyproject.toml"))
                 .unwrap()
                 .contains("chromadb>=1.6.1")
         );
@@ -829,7 +834,7 @@ mod tests {
 
     #[tokio::test]
     async fn full_update_runs_cargo_update_for_rust() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let shell = FakeShellGateway::success();
 
         let applied = apply_full_update(shell.as_ref(), dir.path(), &Stack::Rust).await.unwrap();
@@ -843,10 +848,10 @@ mod tests {
 
     #[tokio::test]
     async fn full_update_runs_uv_lock_upgrade_for_python() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let manifest = "[project]\ndependencies = [\"chromadb>=1.5.9\"]\n";
-        std::fs::write(dir.path().join("pyproject.toml"), manifest).unwrap();
-        std::fs::write(dir.path().join("uv.lock"), "").unwrap();
+        foundry_sdk::files::write(dir.path().join("pyproject.toml"), manifest).unwrap();
+        foundry_sdk::files::write(dir.path().join("uv.lock"), "").unwrap();
         let shell = FakeShellGateway::success();
 
         let applied = apply_full_update(shell.as_ref(), dir.path(), &Stack::Python).await.unwrap();
@@ -855,7 +860,7 @@ mod tests {
         assert_eq!(shell.invocations()[0].command, "uv");
         assert_eq!(shell.invocations()[0].args, vec!["lock", "--upgrade"]);
         assert_eq!(
-            std::fs::read_to_string(dir.path().join("pyproject.toml")).unwrap(),
+            foundry_sdk::files::read_to_string(dir.path().join("pyproject.toml")).unwrap(),
             manifest,
             "the full update never rewrites a requirement"
         );
@@ -863,7 +868,7 @@ mod tests {
 
     #[tokio::test]
     async fn full_update_requires_uv_lock_for_python() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let shell = FakeShellGateway::success();
 
         let failure =
@@ -875,9 +880,10 @@ mod tests {
 
     #[tokio::test]
     async fn full_update_runs_npm_update_for_all_packages() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("package.json"), "{\"name\":\"demo\"}\n").unwrap();
-        std::fs::write(dir.path().join("package-lock.json"), "{}\n").unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(dir.path().join("package.json"), "{\"name\":\"demo\"}\n")
+            .unwrap();
+        foundry_sdk::files::write(dir.path().join("package-lock.json"), "{}\n").unwrap();
         let shell = FakeShellGateway::success();
 
         let applied =
@@ -896,9 +902,10 @@ mod tests {
 
     #[tokio::test]
     async fn full_update_runs_bun_update_for_bun_projects() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("package.json"), "{\"name\":\"demo\"}\n").unwrap();
-        std::fs::write(dir.path().join("bun.lock"), "").unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(dir.path().join("package.json"), "{\"name\":\"demo\"}\n")
+            .unwrap();
+        foundry_sdk::files::write(dir.path().join("bun.lock"), "").unwrap();
         let shell = FakeShellGateway::success();
 
         let applied =
@@ -914,7 +921,7 @@ mod tests {
 
     #[tokio::test]
     async fn full_update_command_failure_names_files_to_restore() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let shell = FakeShellGateway::failure("resolver conflict");
 
         let failure =
@@ -926,7 +933,7 @@ mod tests {
 
     #[tokio::test]
     async fn full_update_names_gateway_failure_in_detail() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
 
         let failure = apply_full_update(&FakeErrorShellGateway, dir.path(), &Stack::Rust)
             .await
@@ -941,7 +948,7 @@ mod tests {
 
     #[tokio::test]
     async fn full_update_reports_unsupported_stack() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let shell = FakeShellGateway::success();
 
         let failure =
@@ -953,8 +960,8 @@ mod tests {
 
     #[tokio::test]
     async fn full_update_runs_swift_package_update_for_swift() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("Package.resolved"), "{}").unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(dir.path().join("Package.resolved"), "{}").unwrap();
         let shell = FakeShellGateway::success();
 
         let applied = apply_full_update(shell.as_ref(), dir.path(), &Stack::Swift).await.unwrap();
@@ -967,7 +974,7 @@ mod tests {
 
     #[tokio::test]
     async fn full_update_requires_package_resolved_for_swift() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let shell = FakeShellGateway::success();
 
         let failure =
@@ -979,7 +986,7 @@ mod tests {
 
     #[tokio::test]
     async fn targeted_pin_is_explicitly_refused_for_swift() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let shell = FakeShellGateway::success();
 
         let failure = apply_fix(
@@ -997,7 +1004,7 @@ mod tests {
 
     #[tokio::test]
     async fn kotlin_has_no_fixer() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let shell = FakeShellGateway::success();
 
         assert!(!supports(&Stack::Kotlin));
@@ -1025,8 +1032,8 @@ mod tests {
     #[tokio::test]
     #[ignore = "networked live validation of the real bun resolver"]
     async fn live_bun_override_rewrite_refreshes_a_real_lockfile() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(
             dir.path().join("package.json"),
             r#"{
   "name": "foundry-supply-chain-live-fixture",
@@ -1046,7 +1053,7 @@ mod tests {
             )
             .await
         );
-        assert!(dir.path().join("bun.lock").exists());
+        assert!(dir.path().join("bun.lock").present());
 
         let applied = apply_fix(
             &ProcessShellGateway,
@@ -1058,7 +1065,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(applied.files, vec!["package.json", "bun.lock"]);
-        let manifest = std::fs::read_to_string(dir.path().join("package.json")).unwrap();
+        let manifest = foundry_sdk::files::read_to_string(dir.path().join("package.json")).unwrap();
         assert!(manifest.contains("\"esbuild\": \"^0.28.1\""));
         assert!(dir.path().join("bun.lock").metadata().unwrap().len() > 0);
     }
@@ -1066,8 +1073,8 @@ mod tests {
     #[tokio::test]
     #[ignore = "networked live validation of the real npm resolver"]
     async fn live_npm_requirement_rewrite_refreshes_a_real_lockfile() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(
             dir.path().join("package.json"),
             r#"{
   "name": "foundry-supply-chain-live-fixture",
@@ -1091,7 +1098,7 @@ mod tests {
             )
             .await
         );
-        assert!(dir.path().join("package-lock.json").exists());
+        assert!(dir.path().join("package-lock.json").present());
 
         let applied = apply_fix(
             &ProcessShellGateway,
@@ -1103,9 +1110,10 @@ mod tests {
         .unwrap();
 
         assert_eq!(applied.files, vec!["package.json", "package-lock.json"]);
-        let manifest = std::fs::read_to_string(dir.path().join("package.json")).unwrap();
+        let manifest = foundry_sdk::files::read_to_string(dir.path().join("package.json")).unwrap();
         assert!(manifest.contains("\"lodash\": \"4.17.21\""));
-        let lock = std::fs::read_to_string(dir.path().join("package-lock.json")).unwrap();
+        let lock =
+            foundry_sdk::files::read_to_string(dir.path().join("package-lock.json")).unwrap();
         assert!(lock.contains("node_modules/lodash"));
         assert!(lock.contains("\"version\": \"4.17.21\""));
     }
@@ -1113,8 +1121,8 @@ mod tests {
     #[tokio::test]
     #[ignore = "networked live validation of the real uv resolver"]
     async fn live_python_requirement_rewrite_refreshes_a_real_uv_lockfile() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(
             dir.path().join("pyproject.toml"),
             r#"[project]
 name = "foundry-supply-chain-live-fixture"
@@ -1125,7 +1133,7 @@ dependencies = ["idna==3.6"]
         )
         .unwrap();
         assert!(run_successfully(&ProcessShellGateway, dir.path(), "uv", &["lock"]).await);
-        assert!(dir.path().join("uv.lock").exists());
+        assert!(dir.path().join("uv.lock").present());
 
         let applied = apply_fix(
             &ProcessShellGateway,
@@ -1137,9 +1145,10 @@ dependencies = ["idna==3.6"]
         .unwrap();
 
         assert_eq!(applied.files, vec!["pyproject.toml", "uv.lock"]);
-        let manifest = std::fs::read_to_string(dir.path().join("pyproject.toml")).unwrap();
+        let manifest =
+            foundry_sdk::files::read_to_string(dir.path().join("pyproject.toml")).unwrap();
         assert!(manifest.contains("idna==3.7"));
-        let lock = std::fs::read_to_string(dir.path().join("uv.lock")).unwrap();
+        let lock = foundry_sdk::files::read_to_string(dir.path().join("uv.lock")).unwrap();
         assert!(lock.contains("name = \"idna\""));
         assert!(lock.contains("version = \"3.7\""));
     }

@@ -1,3 +1,4 @@
+use foundry_sdk::files::FileProbe as _;
 use std::path::{Component, Path, PathBuf};
 
 use crate::gateway::ShellGateway;
@@ -192,11 +193,11 @@ fn export_packet(
     evidence_root: &Path,
 ) -> anyhow::Result<(serde_json::Value, (PathBuf, String))> {
     let root = evidence_root.join("initiatives").join("steering-evidence");
-    std::fs::create_dir_all(&root)?;
+    foundry_sdk::files::create_dir_all(&root)?;
     let path = root.join(format!("{}.json", uuid::Uuid::new_v4()));
     let hash = context_hash(content);
-    std::fs::write(&path, content)?;
-    let path = path.canonicalize()?;
+    foundry_sdk::files::write(&path, content)?;
+    let path = path.resolved()?;
     Ok((
         serde_json::json!({"context_artifact":{
             "path":path,"sha256":hash,"bytes":content.len(),
@@ -236,7 +237,7 @@ pub(super) async fn repositories(
         let entry = registry
             .find_project(project)
             .ok_or_else(|| anyhow::anyhow!("initiative project '{project}' is not registered"))?;
-        let root = PathBuf::from(&entry.path).canonicalize()?;
+        let root = PathBuf::from(&entry.path).resolved()?;
         let branch = format!("refs/heads/{}", entry.branch);
         snapshots.push(RepositorySnapshot {
             project: project.clone(),
@@ -260,8 +261,8 @@ pub(super) fn checked_evidence_path(root: &Path, relative: &str) -> anyhow::Resu
     }) {
         anyhow::bail!("audit reference must be relative to its registered project");
     }
-    let root = root.canonicalize()?;
-    let path = root.join(relative).canonicalize()?;
+    let root = root.resolved()?;
+    let path = root.join(relative).resolved()?;
     if !path.starts_with(&root) {
         anyhow::bail!("audit reference escapes its registered project");
     }
@@ -371,11 +372,11 @@ mod tests {
 
     #[test]
     fn evidence_must_name_an_existing_path_inside_the_registered_checkout() {
-        let repo = tempfile::tempdir().unwrap();
-        std::fs::write(repo.path().join("contract.rs"), "contract").unwrap();
+        let repo = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(repo.path().join("contract.rs"), "contract").unwrap();
         assert_eq!(
             checked_evidence_path(repo.path(), "contract.rs").unwrap(),
-            repo.path().join("contract.rs").canonicalize().unwrap()
+            repo.path().join("contract.rs").resolved().unwrap()
         );
         assert!(checked_evidence_path(repo.path(), "missing.rs").is_err());
         assert!(checked_evidence_path(repo.path(), "../contract.rs").is_err());
@@ -387,7 +388,7 @@ mod tests {
     fn an_evidence_symlink_cannot_relabel_a_sibling_checkout() {
         let repo = tempfile::tempdir().unwrap();
         let sibling = tempfile::tempdir().unwrap();
-        std::fs::write(sibling.path().join("contract.rs"), "contract").unwrap();
+        foundry_sdk::files::write(sibling.path().join("contract.rs"), "contract").unwrap();
         std::os::unix::fs::symlink(sibling.path(), repo.path().join("sibling")).unwrap();
         assert!(checked_evidence_path(repo.path(), "sibling/contract.rs").is_err());
         assert!(checked_evidence_path(repo.path(), ".").is_ok());
@@ -405,14 +406,14 @@ mod tests {
 
     #[test]
     fn oversized_policy_uses_a_hashed_selected_context_artifact() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = foundry_sdk::test_support::MemoryDir::new();
         let policy = "Binding owner decision ".repeat(6000);
         let packet = serde_json::json!({"owner_decisions":[policy],"members":["one","two"]});
         let content = serde_json::to_string(&packet).unwrap();
         let bounded = bounded_prompt(&content, directory.path(), render_prompt).unwrap();
         assert!(bounded.text.len() <= PACKET_BYTES);
         let (path, hash) = bounded.artifact.unwrap();
-        let exported = std::fs::read_to_string(&path).unwrap();
+        let exported = foundry_sdk::files::read_to_string(&path).unwrap();
         assert_eq!(context_hash(&exported), hash);
         assert_eq!(serde_json::from_str::<serde_json::Value>(&exported).unwrap(), packet);
         assert!(bounded.text.contains("Read this entire Foundry-exported selected context"));
@@ -440,7 +441,7 @@ mod tests {
     /// 2026-10-17, inside that window once the test-design rule was added.
     #[test]
     fn a_packet_just_under_the_old_margin_threshold_is_exported_instead_of_failing() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = foundry_sdk::test_support::MemoryDir::new();
         let content = packet_of(PACKET_BYTES - 8192 - 64);
         assert!(
             render_prompt(&content).len() > PACKET_BYTES,
@@ -449,12 +450,12 @@ mod tests {
         let bounded = bounded_prompt(&content, directory.path(), render_prompt).unwrap();
         assert!(bounded.text.len() <= PACKET_BYTES);
         let (path, _) = bounded.artifact.expect("the packet must be exported");
-        assert_eq!(std::fs::read_to_string(path).unwrap(), content);
+        assert_eq!(foundry_sdk::files::read_to_string(path).unwrap(), content);
     }
 
     #[test]
     fn the_packet_stays_inline_exactly_while_the_whole_prompt_fits_the_limit() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = foundry_sdk::test_support::MemoryDir::new();
         let fixed = render_prompt("").len();
 
         let fits = packet_of(PACKET_BYTES - fixed);
@@ -471,7 +472,7 @@ mod tests {
 
     #[test]
     fn a_prompt_that_cannot_fit_even_with_an_exported_packet_is_refused() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = foundry_sdk::test_support::MemoryDir::new();
         let padded = |packet: &str| format!("{}{packet}", "p".repeat(PACKET_BYTES));
         let Err(error) = bounded_prompt(&packet_of(64), directory.path(), padded) else {
             panic!("a prompt over the limit with an exported packet must be refused");

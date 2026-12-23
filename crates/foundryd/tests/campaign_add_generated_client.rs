@@ -3,7 +3,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt as _;
+#[path = "support/in_process.rs"]
+mod in_process;
+
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -13,16 +15,13 @@ use foundry_sdk::campaign::{CampaignStatus, CampaignStore};
 use foundry_sdk::registry::{ActionFlags, ProjectEntry, Registry, Stack};
 use foundry_sdk::sentinel::SentinelStore;
 use foundryd::{
-    proto::{AddCampaignRequest, foundry_client::FoundryClient, foundry_server::FoundryServer},
+    proto::AddCampaignRequest,
     service::{FoundryService, RuntimeContext, StoreConfig},
     trace_store::TraceStore,
     workflow_tracker::WorkflowTracker,
 };
-use tempfile::{NamedTempFile, TempDir};
 use tokio::sync::{Notify, broadcast};
-use tokio_stream::wrappers::TcpListenerStream;
 use tonic::Code;
-use tonic::transport::Server;
 
 fn registry_with_project(repo_root: &std::path::Path) -> Registry {
     Registry {
@@ -49,10 +48,10 @@ fn registry_with_project(repo_root: &std::path::Path) -> Registry {
 fn make_service_with_campaigns_path(
     campaigns_path: std::path::PathBuf,
     registry: Registry,
-) -> (FoundryService, TempDir) {
+) -> (FoundryService, foundry_sdk::test_support::MemoryDir) {
     let (event_tx, _rx) = broadcast::channel(64);
     let engine = Arc::new(Engine::new().with_event_broadcaster(event_tx.clone()));
-    let tmp_traces = tempfile::tempdir().expect("tempdir for traces");
+    let tmp_traces = foundry_sdk::test_support::MemoryDir::new();
     let trace_writer =
         Arc::new(TraceWriter::new(tmp_traces.path().to_str().expect("trace dir must be UTF-8")));
     let trace_store = Arc::new(TraceStore::with_trace_writer(
@@ -61,10 +60,10 @@ fn make_service_with_campaigns_path(
     ));
     let workflow_tracker = Arc::new(WorkflowTracker::new());
     let registry = Arc::new(RwLock::new(registry));
-    let tmp_registry = NamedTempFile::new().expect("tempfile for registry");
+    let tmp_registry = foundry_sdk::test_support::MemoryFile::new();
     let registry_path = tmp_registry.path().to_path_buf();
     let sentinels = Arc::new(RwLock::new(SentinelStore::default_seed()));
-    let tmp_sentinels = NamedTempFile::new().expect("tempfile for sentinels");
+    let tmp_sentinels = foundry_sdk::test_support::MemoryFile::new();
     let sentinels_path = tmp_sentinels.path().to_path_buf();
     let scheduler_reload = Arc::new(Notify::new());
 
@@ -88,8 +87,14 @@ fn make_service_with_campaigns_path(
     (FoundryService::new(ctx, stores), tmp_traces)
 }
 
-fn make_service(repo_root: &std::path::Path) -> (FoundryService, NamedTempFile, TempDir) {
-    let tmp_campaigns = NamedTempFile::new().expect("tempfile for campaigns");
+fn make_service(
+    repo_root: &std::path::Path,
+) -> (
+    FoundryService,
+    foundry_sdk::test_support::MemoryFile,
+    foundry_sdk::test_support::MemoryDir,
+) {
+    let tmp_campaigns = foundry_sdk::test_support::MemoryFile::new();
     let (service, tmp_traces) = make_service_with_campaigns_path(
         tmp_campaigns.path().to_path_buf(),
         registry_with_project(repo_root),
@@ -97,21 +102,8 @@ fn make_service(repo_root: &std::path::Path) -> (FoundryService, NamedTempFile, 
     (service, tmp_campaigns, tmp_traces)
 }
 
-async fn start_server(service: FoundryService) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind ephemeral port");
-    let port = listener.local_addr().expect("local addr").port();
-    let incoming = TcpListenerStream::new(listener);
-
-    tokio::spawn(async move {
-        Server::builder()
-            .add_service(FoundryServer::new(service))
-            .serve_with_incoming(incoming)
-            .await
-            .expect("gRPC server error");
-    });
-    tokio::task::yield_now().await;
-
-    format!("http://127.0.0.1:{port}")
+fn start_server(service: FoundryService) -> String {
+    in_process::serve(service)
 }
 
 fn add_definition_json(name: &str) -> String {
@@ -122,11 +114,11 @@ fn add_definition_json(name: &str) -> String {
 
 #[tokio::test]
 async fn generated_client_add_persists_definition_and_returns_detail() {
-    let repo_root = tempfile::tempdir().expect("repo tempdir");
+    let repo_root = foundry_sdk::test_support::MemoryDir::new();
     let (service, tmp_campaigns, _tmp_traces) = make_service(repo_root.path());
-    let addr = start_server(service).await;
+    let addr = start_server(service);
 
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let mut client = in_process::connect(addr);
     let response = client
         .add_campaign(AddCampaignRequest {
             definition_json: add_definition_json("alpha"),
@@ -148,21 +140,22 @@ async fn generated_client_add_persists_definition_and_returns_detail() {
 
 #[tokio::test]
 async fn generated_client_add_duplicate_returns_already_exists_store_unchanged_and_no_path() {
-    let repo_root = tempfile::tempdir().expect("repo tempdir");
+    let repo_root = foundry_sdk::test_support::MemoryDir::new();
     let (service, tmp_campaigns, _tmp_traces) = make_service(repo_root.path());
     CampaignStore::default()
         .save(tmp_campaigns.path())
         .expect("save empty campaigns");
-    let addr = start_server(service).await;
+    let addr = start_server(service);
 
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let mut client = in_process::connect(addr);
     client
         .add_campaign(AddCampaignRequest {
             definition_json: add_definition_json("alpha"),
         })
         .await
         .expect("initial add succeeds");
-    let before = std::fs::read(tmp_campaigns.path()).expect("read campaigns before duplicate");
+    let before =
+        foundry_sdk::files::read(tmp_campaigns.path()).expect("read campaigns before duplicate");
 
     let err = client
         .add_campaign(AddCampaignRequest {
@@ -175,19 +168,19 @@ async fn generated_client_add_duplicate_returns_already_exists_store_unchanged_a
     assert!(err.message().contains("campaign 'alpha' already exists"));
     assert!(!err.message().contains(&tmp_campaigns.path().display().to_string()));
     assert_eq!(
-        std::fs::read(tmp_campaigns.path()).expect("read campaigns after duplicate"),
+        foundry_sdk::files::read(tmp_campaigns.path()).expect("read campaigns after duplicate"),
         before
     );
 }
 
 #[tokio::test]
 async fn generated_client_add_unknown_project_returns_failed_precondition_and_no_path() {
-    let repo_root = tempfile::tempdir().expect("repo tempdir");
+    let repo_root = foundry_sdk::test_support::MemoryDir::new();
     let (service, tmp_campaigns, _tmp_traces) = make_service(repo_root.path());
-    let addr = start_server(service).await;
-    let before = std::fs::read(tmp_campaigns.path()).expect("read empty campaigns");
+    let addr = start_server(service);
+    let before = foundry_sdk::files::read(tmp_campaigns.path()).expect("read empty campaigns");
 
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let mut client = in_process::connect(addr);
     let err = client
         .add_campaign(AddCampaignRequest {
             definition_json: "{\"name\":\"alpha\",\"project\":\"missing-project\",\"mission\":\"Mission\",\"done_evidence\":[{\"kind\":\"review\",\"statement\":\"done\"}]}".to_string(),
@@ -199,7 +192,7 @@ async fn generated_client_add_unknown_project_returns_failed_precondition_and_no
     assert!(err.message().contains("references unknown registered project"));
     assert!(!err.message().contains(&tmp_campaigns.path().display().to_string()));
     assert_eq!(
-        std::fs::read(tmp_campaigns.path()).expect("read campaigns after failure"),
+        foundry_sdk::files::read(tmp_campaigns.path()).expect("read campaigns after failure"),
         before
     );
 }
@@ -211,16 +204,17 @@ async fn generated_client_add_unknown_project_returns_failed_precondition_and_no
 /// CLI alone.
 #[tokio::test]
 async fn generated_client_add_rejects_mission_over_the_prompt_budget() {
-    let repo_root = tempfile::tempdir().expect("repo tempdir");
+    let repo_root = foundry_sdk::test_support::MemoryDir::new();
     let huge = "x".repeat(
         usize::try_from(foundry_sdk::campaign::MAX_INLINE_CONTEXT_BYTES + 1).expect("fits usize"),
     );
-    std::fs::write(repo_root.path().join("HUGE.md"), &huge).expect("write oversized context");
+    foundry_sdk::files::write(repo_root.path().join("HUGE.md"), &huge)
+        .expect("write oversized context");
     let (service, tmp_campaigns, _tmp_traces) = make_service(repo_root.path());
-    let addr = start_server(service).await;
-    let before = std::fs::read(tmp_campaigns.path()).expect("read empty campaigns");
+    let addr = start_server(service);
+    let before = foundry_sdk::files::read(tmp_campaigns.path()).expect("read empty campaigns");
 
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let mut client = in_process::connect(addr);
     let err = client
         .add_campaign(AddCampaignRequest {
             definition_json: serde_json::json!({"name":"alpha", "project":"daemon-project", "mission":huge, "context_paths":["HUGE.md"], "done_evidence":[{"kind":"review", "statement":"done"}]}).to_string(),
@@ -240,7 +234,7 @@ async fn generated_client_add_rejects_mission_over_the_prompt_budget() {
         "must not leak the store path"
     );
     assert_eq!(
-        std::fs::read(tmp_campaigns.path()).expect("read campaigns after failure"),
+        foundry_sdk::files::read(tmp_campaigns.path()).expect("read campaigns after failure"),
         before,
         "a rejected definition must leave the store byte-identical"
     );
@@ -250,15 +244,16 @@ async fn generated_client_add_rejects_mission_over_the_prompt_budget() {
 /// nothing in the prompt and must not be charged against the budget.
 #[tokio::test]
 async fn generated_client_add_accepts_large_source_context() {
-    let repo_root = tempfile::tempdir().expect("repo tempdir");
+    let repo_root = foundry_sdk::test_support::MemoryDir::new();
     let huge = "x".repeat(
         usize::try_from(foundry_sdk::campaign::MAX_INLINE_CONTEXT_BYTES * 2).expect("fits usize"),
     );
-    std::fs::write(repo_root.path().join("big.rs"), &huge).expect("write oversized source");
+    foundry_sdk::files::write(repo_root.path().join("big.rs"), &huge)
+        .expect("write oversized source");
     let (service, tmp_campaigns, _tmp_traces) = make_service(repo_root.path());
-    let addr = start_server(service).await;
+    let addr = start_server(service);
 
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let mut client = in_process::connect(addr);
     client
         .add_campaign(AddCampaignRequest {
             definition_json: "{\"name\":\"alpha\",\"project\":\"daemon-project\",\"mission\":\"Mission\",\"context_paths\":[\"big.rs\"],\"done_evidence\":[{\"kind\":\"review\",\"statement\":\"done\"}]}".to_string(),
@@ -272,12 +267,12 @@ async fn generated_client_add_accepts_large_source_context() {
 
 #[tokio::test]
 async fn generated_client_add_invalid_json_returns_invalid_argument_store_unchanged() {
-    let repo_root = tempfile::tempdir().expect("repo tempdir");
+    let repo_root = foundry_sdk::test_support::MemoryDir::new();
     let (service, tmp_campaigns, _tmp_traces) = make_service(repo_root.path());
-    let addr = start_server(service).await;
-    let before = std::fs::read(tmp_campaigns.path()).expect("read empty campaigns");
+    let addr = start_server(service);
+    let before = foundry_sdk::files::read(tmp_campaigns.path()).expect("read empty campaigns");
 
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let mut client = in_process::connect(addr);
     let err = client
         .add_campaign(AddCampaignRequest {
             definition_json: "{ not valid json }".to_string(),
@@ -288,19 +283,19 @@ async fn generated_client_add_invalid_json_returns_invalid_argument_store_unchan
     assert_eq!(err.code(), Code::InvalidArgument);
     assert!(err.message().contains("campaign definition JSON is invalid"));
     assert_eq!(
-        std::fs::read(tmp_campaigns.path()).expect("read campaigns after invalid json"),
+        foundry_sdk::files::read(tmp_campaigns.path()).expect("read campaigns after invalid json"),
         before
     );
 }
 
 #[tokio::test]
 async fn generated_client_concurrent_adds_to_distinct_names_have_no_lost_update() {
-    let repo_root = tempfile::tempdir().expect("repo tempdir");
+    let repo_root = foundry_sdk::test_support::MemoryDir::new();
     let (service, tmp_campaigns, _tmp_traces) = make_service(repo_root.path());
-    let addr = start_server(service).await;
+    let addr = start_server(service);
 
-    let mut client_a = FoundryClient::connect(addr.clone()).await.expect("connect client a");
-    let mut client_b = FoundryClient::connect(addr).await.expect("connect client b");
+    let mut client_a = in_process::connect(addr.clone());
+    let mut client_b = in_process::connect(addr);
     let first = client_a.add_campaign(AddCampaignRequest {
         definition_json: add_definition_json("alpha"),
     });
@@ -320,27 +315,23 @@ async fn generated_client_concurrent_adds_to_distinct_names_have_no_lost_update(
 #[cfg(unix)]
 #[tokio::test]
 async fn generated_client_add_persist_failure_returns_internal_and_store_unchanged() {
-    let repo_root = tempfile::tempdir().expect("repo tempdir");
-    let campaigns_dir = tempfile::tempdir().expect("campaigns tempdir");
+    let repo_root = foundry_sdk::test_support::MemoryDir::new();
+    let campaigns_dir = foundry_sdk::test_support::MemoryDir::new();
     let campaigns_path = campaigns_dir.path().join("campaigns.json");
     CampaignStore::default().save(&campaigns_path).expect("save initial campaigns");
     drop(
         CampaignStore::lock_exclusive(&campaigns_path)
             .expect("create lock file before making directory readonly"),
     );
-    let before = std::fs::read(&campaigns_path).expect("read initial campaigns");
-    let mut permissions = std::fs::metadata(campaigns_dir.path())
-        .expect("stat campaigns dir")
-        .permissions();
-    permissions.set_mode(0o555);
-    std::fs::set_permissions(campaigns_dir.path(), permissions).expect("set readonly dir");
+    let before = foundry_sdk::files::read(&campaigns_path).expect("read initial campaigns");
+    campaigns_dir.refuse_writes(campaigns_dir.path());
 
     let (service, _tmp_traces) = make_service_with_campaigns_path(
         campaigns_path.clone(),
         registry_with_project(repo_root.path()),
     );
-    let addr = start_server(service).await;
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let addr = start_server(service);
+    let mut client = in_process::connect(addr);
     let err = client
         .add_campaign(AddCampaignRequest {
             definition_json: add_definition_json("alpha"),
@@ -348,16 +339,15 @@ async fn generated_client_add_persist_failure_returns_internal_and_store_unchang
         .await
         .expect_err("persist failure must fail");
 
-    let mut restore = std::fs::metadata(campaigns_dir.path())
-        .expect("stat campaigns dir for restore")
-        .permissions();
-    restore.set_mode(0o755);
-    std::fs::set_permissions(campaigns_dir.path(), restore).expect("restore dir perms");
+    campaigns_dir.accept_writes(campaigns_dir.path());
 
     assert_eq!(err.code(), Code::Internal);
     assert!(err.message().contains("campaign store save failed"));
     assert!(!err.message().contains(&campaigns_path.display().to_string()));
-    assert_eq!(std::fs::read(&campaigns_path).expect("read campaigns after failure"), before);
+    assert_eq!(
+        foundry_sdk::files::read(&campaigns_path).expect("read campaigns after failure"),
+        before
+    );
 }
 
 // -- done-gate probes at add --
@@ -391,15 +381,15 @@ fn command_result(stdout: &str, exit_code: i32) -> foundry_blocks::shell::Comman
 /// formation uses. A failing gate does not refuse the add.
 #[tokio::test]
 async fn add_returns_each_done_gate_probed_against_the_registered_checkout() {
-    let repo_root = tempfile::tempdir().expect("repo tempdir");
+    let repo_root = foundry_sdk::test_support::MemoryDir::new();
     let shell = foundry_sdk::gateway::fakes::FakeShellGateway::sequence(vec![
         command_result("src/net.rs:3: java.net.SocketTimeoutException", 1),
         command_result("test result: ok", 0),
     ]);
     let (service, tmp_campaigns, _tmp_traces) = make_service(repo_root.path());
-    let addr = start_server(service.with_shell(shell.clone())).await;
+    let addr = start_server(service.with_shell(shell.clone()));
 
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let mut client = in_process::connect(addr);
     let response = client
         .add_campaign(AddCampaignRequest {
             definition_json: gate_definition_json("alpha"),
@@ -439,11 +429,11 @@ async fn add_returns_each_done_gate_probed_against_the_registered_checkout() {
 /// Review-only evidence has nothing to run, and a refused add probes nothing.
 #[tokio::test]
 async fn add_probes_nothing_without_gates_or_when_refused() {
-    let repo_root = tempfile::tempdir().expect("repo tempdir");
+    let repo_root = foundry_sdk::test_support::MemoryDir::new();
     let shell = foundry_sdk::gateway::fakes::FakeShellGateway::success();
     let (service, _tmp_campaigns, _tmp_traces) = make_service(repo_root.path());
-    let addr = start_server(service.with_shell(shell.clone())).await;
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let addr = start_server(service.with_shell(shell.clone()));
+    let mut client = in_process::connect(addr);
 
     let review_only = client
         .add_campaign(AddCampaignRequest {

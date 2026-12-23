@@ -143,8 +143,8 @@ mod tests {
 
     #[tokio::test]
     async fn passes_when_charter_exists() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("CHARTER.md"), "a".repeat(100)).unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(dir.path().join("CHARTER.md"), "a".repeat(100)).unwrap();
 
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());
@@ -166,7 +166,7 @@ mod tests {
 
     #[tokio::test]
     async fn fails_when_no_charter() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
 
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());
@@ -188,8 +188,8 @@ mod tests {
 
     #[tokio::test]
     async fn forwards_actions_from_payload() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("CHARTER.md"), "a".repeat(100)).unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(dir.path().join("CHARTER.md"), "a".repeat(100)).unwrap();
 
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());
@@ -235,7 +235,7 @@ mod tests {
 
     #[test]
     fn accepts_returns_false_for_a_task_dispatch_that_awaits_admission() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());
         let block = CheckCharter::new(registry);

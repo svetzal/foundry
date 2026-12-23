@@ -1,6 +1,7 @@
 //! PyPI: direct dependencies from `pyproject.toml`, locked versions from
 //! `uv.lock`, releases from the PyPI JSON API.
 
+use foundry_sdk::files::FileProbe as _;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -14,8 +15,8 @@ pub(super) fn scopes(root: &Path, rel: &str) -> Vec<Scope> {
         Ok(t) => t,
         Err(reason) => return vec![unclassified(Ecosystem::Pypi, rel, reason)],
     };
-    if !root.join("uv.lock").is_file() {
-        let reason = if root.join("poetry.lock").is_file() {
+    if !root.join("uv.lock").is_present_file() {
+        let reason = if root.join("poetry.lock").is_present_file() {
             "poetry.lock is not supported (uv.lock is)"
         } else {
             "no uv.lock"

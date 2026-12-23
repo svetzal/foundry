@@ -6,7 +6,6 @@
 //! On a dry-run firing neither the file nor the watermark is written — the
 //! chain still terminates cleanly with `digest_path = None`.
 
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use foundry_sdk::event::{Event, EventType};
@@ -98,15 +97,11 @@ fn render_full_document(date: &str, composed: &OpsSummaryCompletedPayload) -> St
 fn write_watermark(path: &Path, watermark: &str) -> anyhow::Result<()> {
     // Write to a sibling temp file then rename for atomicity.
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
+    foundry_sdk::files::create_dir_all(parent)?;
     let mut tmp = path.to_path_buf();
     tmp.set_extension("watermark.tmp");
-    {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(watermark.as_bytes())?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, path)?;
+    foundry_sdk::files::write_synced(&tmp, watermark)?;
+    foundry_sdk::files::rename(&tmp, path)?;
     Ok(())
 }
 
@@ -117,6 +112,7 @@ fn write_watermark(path: &Path, watermark: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use foundry_sdk::event::EventType;
+    use foundry_sdk::files::FileProbe as _;
 
     use super::*;
 
@@ -161,7 +157,7 @@ mod tests {
 
     #[tokio::test]
     async fn dry_run_skips_file_and_watermark() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let wm_path = dir.path().join("ops-digest.watermark");
         let block = WriteOpsDigest::new(dir.path(), &wm_path);
         let payload = composed(3, "## Infrastructure\nbody\n", Some("2026-05-29T12:00:00Z"));
@@ -170,13 +166,13 @@ mod tests {
         assert!(out.success, "dry-run is still a clean chain completion");
         assert!(!out.skipped);
         assert!(out.digest_path.is_none());
-        assert!(!today_path(dir.path()).exists(), "dry-run must not write the file");
-        assert!(!wm_path.exists(), "dry-run must not write the watermark");
+        assert!(!today_path(dir.path()).present(), "dry-run must not write the file");
+        assert!(!wm_path.present(), "dry-run must not write the watermark");
     }
 
     #[tokio::test]
     async fn full_throttle_writes_dated_file_and_watermark() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let wm_path = dir.path().join("ops-digest.watermark");
         let block = WriteOpsDigest::new(dir.path(), &wm_path);
         let payload = composed(5, "## Infrastructure\n- ci failed\n", Some("2026-05-29T15:00:00Z"));
@@ -186,19 +182,19 @@ mod tests {
         assert!(!out.skipped);
         let expected = today_path(dir.path());
         assert_eq!(out.digest_path.as_deref(), Some(expected.to_string_lossy().as_ref()));
-        let contents = std::fs::read_to_string(&expected).unwrap();
+        let contents = foundry_sdk::files::read_to_string(&expected).unwrap();
         assert!(contents.starts_with("# Ops Digest — "));
         assert!(contents.contains("5 operational events"));
         // Watermark should be written.
-        let wm = std::fs::read_to_string(&wm_path).unwrap();
+        let wm = foundry_sdk::files::read_to_string(&wm_path).unwrap();
         assert_eq!(wm.trim(), "2026-05-29T15:00:00Z");
     }
 
     #[tokio::test]
     async fn unwritable_dir_emits_failure() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let parent = dir.path().join("blocker");
-        std::fs::write(&parent, b"i am a file").unwrap();
+        foundry_sdk::files::write(&parent, b"i am a file").unwrap();
         let unwritable = parent.join("nested-dir");
         let wm_path = dir.path().join("ops-digest.watermark");
         let block = WriteOpsDigest::new(&unwritable, &wm_path);

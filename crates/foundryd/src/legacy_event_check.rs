@@ -33,7 +33,7 @@ pub fn detect_legacy_event_names(events_dir: &std::path::Path) -> Option<String>
     // Missing dir = nothing to check. Any other error (permissions, etc.) is
     // unexpected and worth surfacing, since it silently skips the startup
     // guard this function exists to provide.
-    let read_dir = match std::fs::read_dir(events_dir) {
+    let read_dir = match foundry_sdk::files::read_dir(events_dir) {
         Ok(read_dir) => read_dir,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => {
@@ -51,7 +51,7 @@ pub fn detect_legacy_event_names(events_dir: &std::path::Path) -> Option<String>
         if path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
             continue;
         }
-        let Ok(file) = std::fs::File::open(&path) else {
+        let Ok(file) = foundry_sdk::files::open(&path) else {
             tracing::warn!(
                 path = %path.display(),
                 "unable to open event file for legacy-event scan; skipping",
@@ -97,18 +97,16 @@ pub fn detect_legacy_event_names(events_dir: &std::path::Path) -> Option<String>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
-    use tempfile::TempDir;
 
     #[test]
     fn detects_legacy_maintenance_run_started() {
-        let dir = TempDir::new().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let p = dir.path().join("2026-05.jsonl");
-        let mut f = std::fs::File::create(&p).unwrap();
-        writeln!(
-            f,
-            r#"{{"id":"evt_a","event_type":"maintenance_run_started","project":"system","occurred_at":"2026-05-01T00:00:00Z","recorded_at":"2026-05-01T00:00:00Z","throttle":"full","payload":{{}}}}"#
-        ).unwrap();
+        foundry_sdk::files::write(
+            &p,
+            concat!(r#"{"id":"evt_a","event_type":"maintenance_run_started","project":"system","occurred_at":"2026-05-01T00:00:00Z","recorded_at":"2026-05-01T00:00:00Z","throttle":"full","payload":{}}"#, "\n"),
+        )
+        .unwrap();
 
         let result = detect_legacy_event_names(dir.path());
         assert_eq!(result.as_deref(), Some("maintenance_run_started"));
@@ -116,20 +114,20 @@ mod tests {
 
     #[test]
     fn returns_none_for_clean_directory() {
-        let dir = TempDir::new().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let p = dir.path().join("2026-05.jsonl");
-        let mut f = std::fs::File::create(&p).unwrap();
-        writeln!(
-            f,
-            r#"{{"id":"evt_a","event_type":"maintenance_cycle_started","project":"system","occurred_at":"2026-05-01T00:00:00Z","recorded_at":"2026-05-01T00:00:00Z","throttle":"full","payload":{{}}}}"#
-        ).unwrap();
+        foundry_sdk::files::write(
+            &p,
+            concat!(r#"{"id":"evt_a","event_type":"maintenance_cycle_started","project":"system","occurred_at":"2026-05-01T00:00:00Z","recorded_at":"2026-05-01T00:00:00Z","throttle":"full","payload":{}}"#, "\n"),
+        )
+        .unwrap();
 
         assert!(detect_legacy_event_names(dir.path()).is_none());
     }
 
     #[test]
     fn returns_none_for_missing_directory() {
-        let dir = TempDir::new().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let missing = dir.path().join("does-not-exist");
         assert!(detect_legacy_event_names(&missing).is_none());
     }
@@ -138,30 +136,19 @@ mod tests {
     fn detect_legacy_event_names_returns_none_for_missing_dir() {
         // Unchanged behaviour: a missing directory is not a fault to warn
         // about — it's the common "no events written yet" case.
-        let dir = TempDir::new().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let missing = dir.path().join("does-not-exist");
         assert!(detect_legacy_event_names(&missing).is_none());
     }
 
-    #[cfg(unix)]
     #[test]
-    fn detect_legacy_event_names_handles_unreadable_directory() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = TempDir::new().unwrap();
-        let unreadable = dir.path().join("locked");
-        std::fs::create_dir(&unreadable).unwrap();
-        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
-
-        // Distinct from the missing-dir case (ErrorKind::NotFound): this is a
-        // permissions fault, which the function now warns about rather than
-        // silently treating identically to "nothing to check." It must still
-        // return a sane value (None) rather than panicking.
-        let result = std::panic::catch_unwind(|| detect_legacy_event_names(&unreadable));
-
-        // Always restore permissions so TempDir's Drop can clean up.
-        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o700)).unwrap();
-
-        assert_eq!(result.unwrap(), None);
+    fn an_events_path_that_cannot_be_listed_is_not_a_legacy_finding() {
+        // Distinct from the missing-dir case (ErrorKind::NotFound): this fault
+        // is warned about rather than treated as "nothing to check". It must
+        // still return a sane value (None) rather than panicking.
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        let not_a_directory = dir.path().join("events");
+        foundry_sdk::files::write(&not_a_directory, "").unwrap();
+        assert_eq!(detect_legacy_event_names(&not_a_directory), None);
     }
 }

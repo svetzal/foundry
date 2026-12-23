@@ -32,7 +32,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt as _;
+#[path = "support/in_process.rs"]
+mod in_process;
+
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -45,24 +47,25 @@ use foundry_sdk::payload::{LoopContext, TaskRunCompletedPayload, TaskVerdict};
 use foundry_sdk::registry::Registry;
 use foundry_sdk::sentinel::SentinelStore;
 use foundryd::{
-    proto::{PauseCampaignRequest, foundry_client::FoundryClient, foundry_server::FoundryServer},
+    proto::PauseCampaignRequest,
     service::{FoundryService, RuntimeContext, StoreConfig},
     trace_store::TraceStore,
     workflow_tracker::WorkflowTracker,
 };
-use tempfile::{NamedTempFile, TempDir};
 use tokio::sync::{Barrier, Notify, broadcast};
-use tokio_stream::wrappers::TcpListenerStream;
 use tonic::Code;
-use tonic::transport::Server;
 
 // ── Test harness ──────────────────────────────────────────────────────────────
 
-fn make_service() -> (FoundryService, NamedTempFile, TempDir) {
+fn make_service() -> (
+    FoundryService,
+    foundry_sdk::test_support::MemoryFile,
+    foundry_sdk::test_support::MemoryDir,
+) {
     let (event_tx, _rx) = broadcast::channel(64);
     let engine = Arc::new(Engine::new().with_event_broadcaster(event_tx.clone()));
 
-    let tmp_traces = tempfile::tempdir().expect("tempdir for traces");
+    let tmp_traces = foundry_sdk::test_support::MemoryDir::new();
     let trace_writer =
         Arc::new(TraceWriter::new(tmp_traces.path().to_str().expect("trace dir must be UTF-8")));
     let trace_store = Arc::new(TraceStore::with_trace_writer(
@@ -75,12 +78,12 @@ fn make_service() -> (FoundryService, NamedTempFile, TempDir) {
         projects: vec![],
     }));
 
-    let tmp_registry = NamedTempFile::new().expect("tempfile for registry");
+    let tmp_registry = foundry_sdk::test_support::MemoryFile::new();
     let registry_path = tmp_registry.path().to_path_buf();
-    let tmp_campaigns = NamedTempFile::new().expect("tempfile for campaigns");
+    let tmp_campaigns = foundry_sdk::test_support::MemoryFile::new();
     let campaigns_path = tmp_campaigns.path().to_path_buf();
     let sentinels = Arc::new(RwLock::new(SentinelStore::default_seed()));
-    let tmp_sentinels = NamedTempFile::new().expect("tempfile for sentinels");
+    let tmp_sentinels = foundry_sdk::test_support::MemoryFile::new();
     let sentinels_path = tmp_sentinels.path().to_path_buf();
     let scheduler_reload = Arc::new(Notify::new());
 
@@ -113,11 +116,11 @@ fn make_service() -> (FoundryService, NamedTempFile, TempDir) {
 /// error on load.
 fn make_service_with_campaigns_path(
     campaigns_path: std::path::PathBuf,
-) -> (FoundryService, TempDir) {
+) -> (FoundryService, foundry_sdk::test_support::MemoryDir) {
     let (event_tx, _rx) = broadcast::channel(64);
     let engine = Arc::new(Engine::new().with_event_broadcaster(event_tx.clone()));
 
-    let tmp_traces = tempfile::tempdir().expect("tempdir for traces");
+    let tmp_traces = foundry_sdk::test_support::MemoryDir::new();
     let trace_writer =
         Arc::new(TraceWriter::new(tmp_traces.path().to_str().expect("trace dir must be UTF-8")));
     let trace_store = Arc::new(TraceStore::with_trace_writer(
@@ -130,10 +133,10 @@ fn make_service_with_campaigns_path(
         projects: vec![],
     }));
 
-    let tmp_registry = NamedTempFile::new().expect("tempfile for registry");
+    let tmp_registry = foundry_sdk::test_support::MemoryFile::new();
     let registry_path = tmp_registry.path().to_path_buf();
     let sentinels = Arc::new(RwLock::new(SentinelStore::default_seed()));
-    let tmp_sentinels = NamedTempFile::new().expect("tempfile for sentinels");
+    let tmp_sentinels = foundry_sdk::test_support::MemoryFile::new();
     let sentinels_path = tmp_sentinels.path().to_path_buf();
     let scheduler_reload = Arc::new(Notify::new());
 
@@ -159,7 +162,7 @@ fn make_service_with_campaigns_path(
     (service, tmp_traces)
 }
 
-fn seed_campaign(tmp: &NamedTempFile, campaign: Campaign) {
+fn seed_campaign(tmp: &foundry_sdk::test_support::MemoryFile, campaign: Campaign) {
     CampaignStore {
         findings: vec![],
         initiatives: vec![],
@@ -170,7 +173,7 @@ fn seed_campaign(tmp: &NamedTempFile, campaign: Campaign) {
     .expect("seed campaign store");
 }
 
-fn seed_campaigns(tmp: &NamedTempFile, campaigns: Vec<Campaign>) {
+fn seed_campaigns(tmp: &foundry_sdk::test_support::MemoryFile, campaigns: Vec<Campaign>) {
     CampaignStore {
         findings: vec![],
         initiatives: vec![],
@@ -238,21 +241,8 @@ fn active_campaign_with_pending_result(name: &str) -> Campaign {
     }
 }
 
-async fn start_server(service: FoundryService) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind ephemeral port");
-    let port = listener.local_addr().expect("local addr").port();
-    let incoming = TcpListenerStream::new(listener);
-
-    tokio::spawn(async move {
-        Server::builder()
-            .add_service(FoundryServer::new(service))
-            .serve_with_incoming(incoming)
-            .await
-            .expect("gRPC server error");
-    });
-    tokio::task::yield_now().await;
-
-    format!("http://127.0.0.1:{port}")
+fn start_server(service: FoundryService) -> String {
+    in_process::serve(service)
 }
 
 // ── Proof 1: Active campaign → response status=paused, correct fields, persisted ─
@@ -270,9 +260,9 @@ async fn start_server(service: FoundryService) -> String {
 async fn generated_client_pause_active_returns_paused_detail_and_persists_state() {
     let (service, tmp_campaigns, _tmp_traces) = make_service();
     seed_campaign(&tmp_campaigns, active_campaign("c"));
-    let addr = start_server(service).await;
+    let addr = start_server(service);
 
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let mut client = in_process::connect(addr);
     let response = client
         .pause_campaign(PauseCampaignRequest {
             name: "c".to_string(),
@@ -334,9 +324,9 @@ async fn generated_client_pause_preserves_pending_run_result_byte_for_byte() {
     .expect("pending_run_result is JSON-serializable");
 
     seed_campaign(&tmp_campaigns, campaign);
-    let addr = start_server(service).await;
+    let addr = start_server(service);
 
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let mut client = in_process::connect(addr);
     let response = client
         .pause_campaign(PauseCampaignRequest {
             name: "c".to_string(),
@@ -386,10 +376,10 @@ async fn generated_client_pause_missing_name_returns_not_found_and_store_unchang
     // genuinely missing.
     seed_campaign(&tmp_campaigns, active_campaign("present"));
 
-    let store_before = std::fs::read(tmp_campaigns.path()).expect("read store before");
-    let addr = start_server(service).await;
+    let store_before = foundry_sdk::files::read(tmp_campaigns.path()).expect("read store before");
+    let addr = start_server(service);
 
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let mut client = in_process::connect(addr);
     let err = client
         .pause_campaign(PauseCampaignRequest {
             name: "absent".to_string(),
@@ -399,7 +389,7 @@ async fn generated_client_pause_missing_name_returns_not_found_and_store_unchang
 
     assert_eq!(err.code(), Code::NotFound, "missing campaign must yield Code::NotFound");
 
-    let store_after = std::fs::read(tmp_campaigns.path()).expect("read store after");
+    let store_after = foundry_sdk::files::read(tmp_campaigns.path()).expect("read store after");
     assert_eq!(
         store_before, store_after,
         "campaign store must be byte-identical after a NOT_FOUND pause rejection"
@@ -419,10 +409,11 @@ async fn generated_client_pause_malformed_store_returns_failed_precondition_and_
     // ── Proof 4: malformed store → Code::FailedPrecondition ─────────────────
     {
         let (service, tmp_campaigns, _tmp_traces) = make_service();
-        std::fs::write(tmp_campaigns.path(), b"{ not valid json }").expect("write malformed store");
-        let addr = start_server(service).await;
+        foundry_sdk::files::write(tmp_campaigns.path(), b"{ not valid json }")
+            .expect("write malformed store");
+        let addr = start_server(service);
 
-        let mut client = FoundryClient::connect(addr).await.expect("connect");
+        let mut client = in_process::connect(addr);
         let err = client
             .pause_campaign(PauseCampaignRequest {
                 name: "any".to_string(),
@@ -442,14 +433,14 @@ async fn generated_client_pause_malformed_store_returns_failed_precondition_and_
     {
         // A directory path causes `lock_exclusive` → `CampaignStore::load` to
         // hit an I/O error when it tries to open the "file".
-        let tmp_dir = tempfile::tempdir().expect("tempdir for unreadable store");
+        let tmp_dir = foundry_sdk::test_support::MemoryDir::new();
         let dir_path = tmp_dir.path().to_path_buf();
         let store_path_string = dir_path.display().to_string();
 
         let (service, _tmp_traces) = make_service_with_campaigns_path(dir_path);
-        let addr = start_server(service).await;
+        let addr = start_server(service);
 
-        let mut client = FoundryClient::connect(addr).await.expect("connect");
+        let mut client = in_process::connect(addr);
         let err = client
             .pause_campaign(PauseCampaignRequest {
                 name: "any".to_string(),
@@ -510,13 +501,12 @@ async fn concurrent_pause_of_two_campaigns_does_not_lose_either_update() {
         ],
     );
 
-    let addr = start_server(service).await;
+    let addr = start_server(service);
 
     // Two independently connected clients — each holds a separate gRPC channel
     // so the server receives two genuinely concurrent incoming streams.
-    let mut client_alpha =
-        FoundryClient::connect(addr.clone()).await.expect("connect client-alpha");
-    let mut client_beta = FoundryClient::connect(addr.clone()).await.expect("connect client-beta");
+    let mut client_alpha = in_process::connect(addr.clone());
+    let mut client_beta = in_process::connect(addr.clone());
 
     // The barrier synchronises the request *start*: neither RPC fires until
     // both futures have arrived, maximising overlap in the server-side
@@ -620,9 +610,9 @@ async fn generated_client_pause_error_messages_do_not_contain_store_path() {
         let (service, tmp_campaigns, _tmp_traces) = make_service();
         seed_campaign(&tmp_campaigns, active_campaign("present"));
         let path_str = tmp_campaigns.path().display().to_string();
-        let addr = start_server(service).await;
+        let addr = start_server(service);
 
-        let mut client = FoundryClient::connect(addr).await.expect("connect");
+        let mut client = in_process::connect(addr);
         let err = client
             .pause_campaign(PauseCampaignRequest {
                 name: "absent".to_string(),
@@ -640,11 +630,12 @@ async fn generated_client_pause_error_messages_do_not_contain_store_path() {
     // ── FailedPrecondition: malformed store ──────────────────────────────────
     {
         let (service, tmp_campaigns, _tmp_traces) = make_service();
-        std::fs::write(tmp_campaigns.path(), b"{ not valid json }").expect("write malformed store");
+        foundry_sdk::files::write(tmp_campaigns.path(), b"{ not valid json }")
+            .expect("write malformed store");
         let path_str = tmp_campaigns.path().display().to_string();
-        let addr = start_server(service).await;
+        let addr = start_server(service);
 
-        let mut client = FoundryClient::connect(addr).await.expect("connect");
+        let mut client = in_process::connect(addr);
         let err = client
             .pause_campaign(PauseCampaignRequest {
                 name: "any".to_string(),
@@ -663,7 +654,7 @@ async fn generated_client_pause_error_messages_do_not_contain_store_path() {
 #[cfg(unix)]
 #[tokio::test]
 async fn generated_client_pause_persist_failure_returns_internal_and_store_unchanged() {
-    let campaigns_dir = tempfile::tempdir().expect("campaigns tempdir");
+    let campaigns_dir = foundry_sdk::test_support::MemoryDir::new();
     let campaigns_path = campaigns_dir.path().join("campaigns.json");
     CampaignStore {
         findings: vec![],
@@ -677,17 +668,13 @@ async fn generated_client_pause_persist_failure_returns_internal_and_store_uncha
         CampaignStore::lock_exclusive(&campaigns_path)
             .expect("create lock file before making directory readonly"),
     );
-    let before = std::fs::read(&campaigns_path).expect("read campaigns before failure");
+    let before = foundry_sdk::files::read(&campaigns_path).expect("read campaigns before failure");
 
-    let mut permissions = std::fs::metadata(campaigns_dir.path())
-        .expect("stat campaigns dir")
-        .permissions();
-    permissions.set_mode(0o555);
-    std::fs::set_permissions(campaigns_dir.path(), permissions).expect("set readonly dir");
+    campaigns_dir.refuse_writes(campaigns_dir.path());
 
     let (service, _tmp_traces) = make_service_with_campaigns_path(campaigns_path.clone());
-    let addr = start_server(service).await;
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let addr = start_server(service);
+    let mut client = in_process::connect(addr);
     let err = client
         .pause_campaign(PauseCampaignRequest {
             name: "c".to_string(),
@@ -695,16 +682,15 @@ async fn generated_client_pause_persist_failure_returns_internal_and_store_uncha
         .await
         .expect_err("persist failure must fail");
 
-    let mut restore = std::fs::metadata(campaigns_dir.path())
-        .expect("stat campaigns dir for restore")
-        .permissions();
-    restore.set_mode(0o755);
-    std::fs::set_permissions(campaigns_dir.path(), restore).expect("restore dir perms");
+    campaigns_dir.accept_writes(campaigns_dir.path());
 
     assert_eq!(err.code(), Code::Internal);
     assert!(err.message().contains("campaign store save failed"));
     assert!(!err.message().contains(&campaigns_path.display().to_string()));
-    assert_eq!(std::fs::read(&campaigns_path).expect("read campaigns after failure"), before);
+    assert_eq!(
+        foundry_sdk::files::read(&campaigns_path).expect("read campaigns after failure"),
+        before
+    );
 
     let stored = CampaignStore::load(&campaigns_path).expect("load store after failure");
     assert_eq!(

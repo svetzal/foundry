@@ -116,9 +116,9 @@ fn non_strategic_iteration_requested() -> Event {
 
 #[tokio::test]
 async fn strategic_loop_runs_one_iteration_then_stops() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("CHARTER.md"), "a".repeat(100)).unwrap();
-    std::fs::write(
+    let dir = foundry_sdk::test_support::MemoryDir::new();
+    foundry_sdk::files::write(dir.path().join("CHARTER.md"), "a".repeat(100)).unwrap();
+    foundry_sdk::files::write(
         dir.path().join(".hone-gates.json"),
         r#"{"gates":[{"name":"fmt","command":"true","required":true}]}"#,
     )
@@ -194,9 +194,9 @@ async fn strategic_loop_runs_one_iteration_then_stops() {
 
 #[tokio::test]
 async fn strategic_loop_stops_at_max_iterations() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("CHARTER.md"), "a".repeat(100)).unwrap();
-    std::fs::write(
+    let dir = foundry_sdk::test_support::MemoryDir::new();
+    foundry_sdk::files::write(dir.path().join("CHARTER.md"), "a".repeat(100)).unwrap();
+    foundry_sdk::files::write(
         dir.path().join(".hone-gates.json"),
         r#"{"gates":[{"name":"fmt","command":"true","required":true}]}"#,
     )
@@ -262,9 +262,9 @@ async fn strategic_loop_stops_at_max_iterations() {
 
 #[tokio::test]
 async fn non_strategic_iteration_still_works() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("CHARTER.md"), "a".repeat(100)).unwrap();
-    std::fs::write(
+    let dir = foundry_sdk::test_support::MemoryDir::new();
+    foundry_sdk::files::write(dir.path().join("CHARTER.md"), "a".repeat(100)).unwrap();
+    foundry_sdk::files::write(
         dir.path().join(".hone-gates.json"),
         r#"{"gates":[{"name":"fmt","command":"true","required":true}]}"#,
     )

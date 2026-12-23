@@ -1,5 +1,115 @@
-//! Helpers for tests that need real files on disk, gated behind the
-//! `test-support` feature.
+//! Helpers for tests, gated behind the `test-support` feature: files that
+//! exist only in memory for the suite that runs on every build, and real
+//! files for the integration suite.
+
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use crate::files::memory;
+
+/// A directory that exists only in memory, for the lifetime of this value.
+///
+/// Everything that reaches files through [`crate::files`] works below
+/// [`path`](Self::path) without touching the disk. A child process cannot see
+/// it: a test that needs a real tool to read the files is an integration test
+/// and needs a real temporary directory.
+#[derive(Debug)]
+pub struct MemoryDir {
+    id: u64,
+    root: PathBuf,
+}
+
+impl MemoryDir {
+    /// A new, empty directory.
+    #[must_use]
+    #[allow(
+        clippy::new_without_default,
+        reason = "creating one mounts it; that should read as an action, not a default value"
+    )]
+    pub fn new() -> Self {
+        let (id, root) = memory::mount();
+        Self { id, root }
+    }
+
+    /// The directory's path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.root
+    }
+
+    /// Keep the directory for the rest of the test process and return its path,
+    /// for a fixture whose owner only has room for a path.
+    #[must_use]
+    pub fn keep(self) -> PathBuf {
+        let root = self.root.clone();
+        std::mem::forget(self);
+        root
+    }
+
+    /// Fail every write directly inside `directory` with a permission error.
+    pub fn refuse_writes(&self, directory: &Path) {
+        if let Some(tree) = memory::mounted(directory) {
+            tree.refuse_writes(directory, true);
+        }
+    }
+
+    /// Undo [`refuse_writes`](Self::refuse_writes).
+    pub fn accept_writes(&self, directory: &Path) {
+        if let Some(tree) = memory::mounted(directory) {
+            tree.refuse_writes(directory, false);
+        }
+    }
+}
+
+/// One empty file that exists only in memory, until the test process ends: a
+/// fixture can hand its path to a service and drop the value.
+#[derive(Debug)]
+pub struct MemoryFile {
+    path: PathBuf,
+}
+
+impl MemoryFile {
+    /// A new, empty file in a directory of its own.
+    #[must_use]
+    #[allow(
+        clippy::new_without_default,
+        reason = "creating one mounts it; that should read as an action, not a default value"
+    )]
+    pub fn new() -> Self {
+        let path = MemoryDir::new().keep().join("file");
+        #[allow(
+            clippy::expect_used,
+            reason = "the directory was mounted empty one line above and refuses nothing"
+        )]
+        crate::files::write(&path, "").expect("a new in-memory directory accepts a file");
+        Self { path }
+    }
+
+    /// The file's path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// Set when the entry at `path` last changed, below a [`MemoryDir`] or on
+/// disk.
+///
+/// # Errors
+///
+/// Fails when nothing is at `path`.
+pub fn set_modified(path: &Path, modified: SystemTime) -> std::io::Result<()> {
+    match memory::mounted(path) {
+        Some(tree) => tree.set_modified(path, modified),
+        None => std::fs::File::open(path)?.set_modified(modified),
+    }
+}
+
+impl Drop for MemoryDir {
+    fn drop(&mut self) {
+        memory::unmount(self.id);
+    }
+}
 
 /// Writes `contents` to `path` and makes it executable (mode `0o755`), so a
 /// test can then run it as a stand-in tool, hook or wrapper.
@@ -54,6 +164,7 @@ mod tests {
     use super::write_executable;
 
     #[test]
+    #[ignore = "integration: a real shell and file system"]
     fn writes_the_contents_verbatim() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tool");
@@ -65,6 +176,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "integration: a real shell and file system"]
     fn makes_the_file_executable() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tool");
@@ -76,6 +188,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "integration: a real shell and file system"]
     fn replaces_an_existing_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tool");
@@ -87,6 +200,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "integration: a real shell and file system"]
     fn the_written_script_runs() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tool with 'quotes'");
@@ -99,6 +213,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "integration: a real shell and file system"]
     fn a_missing_directory_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("absent/tool");

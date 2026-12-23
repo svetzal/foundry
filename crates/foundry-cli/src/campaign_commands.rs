@@ -5,6 +5,7 @@
 //! or mutate `FOUNDRY_CAMPAIGNS_PATH`. Explicit `--offline` remains the only
 //! direct-file recovery path.
 
+use foundry_sdk::files::FileProbe as _;
 use std::path::{Component, Path};
 
 use anyhow::{Context, Result, bail};
@@ -42,7 +43,7 @@ pub async fn add_and_render(
     offline: bool,
     file: &Path,
 ) -> Result<String> {
-    let content = std::fs::read_to_string(file)
+    let content = foundry_sdk::files::read_to_string(file)
         .with_context(|| format!("read campaign definition {}", file.display()))?;
     let campaign: Campaign = serde_json::from_str(&content)
         .with_context(|| format!("parse campaign definition {}", file.display()))?;
@@ -91,7 +92,7 @@ pub async fn edit_and_render(
     file: &Path,
     reason: &str,
 ) -> Result<String> {
-    let content = std::fs::read_to_string(file)
+    let content = foundry_sdk::files::read_to_string(file)
         .with_context(|| format!("read done evidence {}", file.display()))?;
     let evidence: Vec<DoneEvidence> = serde_json::from_str(&content)
         .with_context(|| format!("parse done evidence {}", file.display()))?;
@@ -835,7 +836,7 @@ fn validate_campaign_definition(campaign: &Campaign, registry_path: &Path) -> Re
 }
 
 fn validate_context_paths(campaign: &Campaign, repo_path: &Path) -> Result<()> {
-    let repo = repo_path.canonicalize().with_context(|| {
+    let repo = repo_path.resolved().with_context(|| {
         format!(
             "campaign '{}' project '{}' checkout is unreadable: {}",
             campaign.name,
@@ -867,11 +868,11 @@ fn validate_context_path(campaign: &Campaign, repo: &Path, context_path: &str) -
     }
 
     let candidate = repo.join(relative);
-    if !candidate.exists() {
+    if !candidate.present() {
         bail!("campaign '{}' context path missing: {}", campaign.name, context_path);
     }
 
-    let canonical = candidate.canonicalize().with_context(|| {
+    let canonical = candidate.resolved().with_context(|| {
         format!("campaign '{}' context path is unreadable: {}", campaign.name, context_path)
     })?;
     if !canonical.starts_with(repo) {
@@ -881,7 +882,7 @@ fn validate_context_path(campaign: &Campaign, repo: &Path, context_path: &str) -
             context_path
         );
     }
-    if !canonical.is_file() {
+    if !canonical.is_present_file() {
         bail!("campaign '{}' context path must be a file: {}", campaign.name, context_path);
     }
     Ok(())
@@ -1016,8 +1017,8 @@ mod tests {
     use super::*;
     use foundry_sdk::registry::{ActionFlags, ProjectEntry, Registry, Stack};
 
-    fn write_registry(dir: &tempfile::TempDir, project: &str, repo: &Path) -> std::path::PathBuf {
-        let registry_path = dir.path().join("registry.json");
+    fn write_registry(dir: &std::path::Path, project: &str, repo: &Path) -> std::path::PathBuf {
+        let registry_path = dir.join("registry.json");
         Registry {
             version: 2,
             projects: vec![ProjectEntry {
@@ -1042,21 +1043,21 @@ mod tests {
         registry_path
     }
 
-    fn write_campaign_file(dir: &tempfile::TempDir, body: &str) -> std::path::PathBuf {
-        let path = dir.path().join("campaign.json");
-        std::fs::write(&path, body).unwrap();
+    fn write_campaign_file(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
+        let path = dir.join("campaign.json");
+        foundry_sdk::files::write(&path, body).unwrap();
         path
     }
 
     #[tokio::test]
     async fn offline_pause_sets_status_paused_in_store() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let store = dir.path().join("campaigns.json");
         let repo = dir.path().join("repo");
-        std::fs::create_dir(&repo).unwrap();
-        let registry_path = write_registry(&dir, "p", &repo);
+        foundry_sdk::files::create_dir(&repo).unwrap();
+        let registry_path = write_registry(dir.path(), "p", &repo);
         let file = write_campaign_file(
-            &dir,
+            dir.path(),
             r#"{
                 "name":"c", "project":"p", "mission":"ship",
                 "done_evidence":[{"kind":"review","statement":"shipped"}],
@@ -1076,13 +1077,13 @@ mod tests {
 
     #[tokio::test]
     async fn add_list_show_pause_round_trip() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let store = dir.path().join("campaigns.json");
         let repo = dir.path().join("repo");
-        std::fs::create_dir(&repo).unwrap();
-        let registry_path = write_registry(&dir, "p", &repo);
+        foundry_sdk::files::create_dir(&repo).unwrap();
+        let registry_path = write_registry(dir.path(), "p", &repo);
         let file = write_campaign_file(
-            &dir,
+            dir.path(),
             r#"{
                 "name":"c", "project":"p", "mission":"ship",
                 "done_evidence":[{"kind":"review","statement":"shipped"}],
@@ -1111,13 +1112,13 @@ mod tests {
 
     #[tokio::test]
     async fn offline_complete_records_reason_and_clears_pending_result() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let store = dir.path().join("campaigns.json");
         let repo = dir.path().join("repo");
-        std::fs::create_dir(&repo).unwrap();
-        let registry_path = write_registry(&dir, "p", &repo);
+        foundry_sdk::files::create_dir(&repo).unwrap();
+        let registry_path = write_registry(dir.path(), "p", &repo);
         let file = write_campaign_file(
-            &dir,
+            dir.path(),
             r#"{
                 "name":"c", "project":"p", "mission":"ship",
                 "done_evidence":[{"kind":"review","statement":"shipped"}],
@@ -1162,14 +1163,14 @@ mod tests {
             FollowUp, FollowUpObligation, WorkItem, WorkItemKind, WorkItemSpec, WorkItemStore,
             WorkLane,
         };
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let store = dir.path().join("campaigns.json");
         let ledger = dir.path().join("work-items.json");
         let repo = dir.path().join("repo");
-        std::fs::create_dir(&repo).unwrap();
-        let registry_path = write_registry(&dir, "p", &repo);
+        foundry_sdk::files::create_dir(&repo).unwrap();
+        let registry_path = write_registry(dir.path(), "p", &repo);
         let file = write_campaign_file(
-            &dir,
+            dir.path(),
             r#"{
                 "name":"c", "project":"p", "mission":"ship",
                 "done_evidence":[{"kind":"review","statement":"shipped"}],
@@ -1233,13 +1234,13 @@ mod tests {
     /// `complete` has always rejected a cancelled campaign outright.
     #[tokio::test]
     async fn offline_complete_refuses_a_cancelled_campaign() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let store = dir.path().join("campaigns.json");
         let repo = dir.path().join("repo");
-        std::fs::create_dir(&repo).unwrap();
-        let registry_path = write_registry(&dir, "p", &repo);
+        foundry_sdk::files::create_dir(&repo).unwrap();
+        let registry_path = write_registry(dir.path(), "p", &repo);
         let file = write_campaign_file(
-            &dir,
+            dir.path(),
             r#"{
                 "name":"c", "project":"p", "mission":"ship",
                 "done_evidence":[{"kind":"review","statement":"shipped"}],
@@ -1276,13 +1277,13 @@ mod tests {
 
     #[tokio::test]
     async fn offline_complete_requires_owner_authorization_and_reason() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let store = dir.path().join("campaigns.json");
         let repo = dir.path().join("repo");
-        std::fs::create_dir(&repo).unwrap();
-        let registry_path = write_registry(&dir, "p", &repo);
+        foundry_sdk::files::create_dir(&repo).unwrap();
+        let registry_path = write_registry(dir.path(), "p", &repo);
         let file = write_campaign_file(
-            &dir,
+            dir.path(),
             r#"{
                 "name":"c", "project":"p", "mission":"ship",
                 "done_evidence":[{"kind":"review","statement":"shipped"}],
@@ -1318,7 +1319,7 @@ mod tests {
 
     #[tokio::test]
     async fn exhausted_campaign_requires_and_applies_explicit_added_cycles() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let store_path = dir.path().join("campaigns.json");
         let mut store = CampaignStore::default();
         store
@@ -1370,13 +1371,13 @@ mod tests {
 
     #[tokio::test]
     async fn offline_resume_mutates_store_and_rejects_exhausted_with_zero_add_cycles() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let store = dir.path().join("campaigns.json");
         let repo = dir.path().join("repo");
-        std::fs::create_dir(&repo).unwrap();
-        let registry_path = write_registry(&dir, "p", &repo);
+        foundry_sdk::files::create_dir(&repo).unwrap();
+        let registry_path = write_registry(dir.path(), "p", &repo);
         let file = write_campaign_file(
-            &dir,
+            dir.path(),
             r#"{
                 "name":"c", "project":"p", "mission":"ship",
                 "done_evidence":[{"kind":"review","statement":"shipped"}],
@@ -1408,13 +1409,13 @@ mod tests {
     /// decision and the cycles together when accepted.
     #[tokio::test]
     async fn offline_decide_on_a_spent_budget_requires_and_applies_add_cycles() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let store = dir.path().join("campaigns.json");
         let repo = dir.path().join("repo");
-        std::fs::create_dir(&repo).unwrap();
-        let registry_path = write_registry(&dir, "p", &repo);
+        foundry_sdk::files::create_dir(&repo).unwrap();
+        let registry_path = write_registry(dir.path(), "p", &repo);
         let file = write_campaign_file(
-            &dir,
+            dir.path(),
             r#"{
                 "name":"c", "project":"p", "mission":"ship",
                 "done_evidence":[{"kind":"review","statement":"shipped"}],
@@ -1425,13 +1426,13 @@ mod tests {
             }"#,
         );
         add(&store, &registry_path, "http://127.0.0.1:0", true, &file).await.unwrap();
-        let before = std::fs::read(&store).unwrap();
+        let before = foundry_sdk::files::read(&store).unwrap();
 
         let refused = decide_and_render(&store, "http://127.0.0.1:0", true, "c", "keep going", 0)
             .await
             .unwrap_err();
         assert!(refused.to_string().contains("add_cycles > 0"), "{refused}");
-        assert_eq!(std::fs::read(&store).unwrap(), before, "a refusal records nothing");
+        assert_eq!(foundry_sdk::files::read(&store).unwrap(), before, "a refusal records nothing");
 
         let rendered = decide_and_render(&store, "http://127.0.0.1:0", true, "c", "keep going", 1)
             .await
@@ -1451,13 +1452,13 @@ mod tests {
     /// the same canonical message the daemon has always returned.
     #[tokio::test]
     async fn offline_resume_refuses_a_cancelled_campaign() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let store = dir.path().join("campaigns.json");
         let repo = dir.path().join("repo");
-        std::fs::create_dir(&repo).unwrap();
-        let registry_path = write_registry(&dir, "p", &repo);
+        foundry_sdk::files::create_dir(&repo).unwrap();
+        let registry_path = write_registry(dir.path(), "p", &repo);
         let file = write_campaign_file(
-            &dir,
+            dir.path(),
             r#"{
                 "name":"c", "project":"p", "mission":"ship",
                 "done_evidence":[{"kind":"review","statement":"shipped"}],
@@ -1489,13 +1490,13 @@ mod tests {
     /// rather than fall through to the daemon-required message.
     #[tokio::test]
     async fn offline_advance_refuses_a_cancelled_campaign() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let store = dir.path().join("campaigns.json");
         let repo = dir.path().join("repo");
-        std::fs::create_dir(&repo).unwrap();
-        let registry_path = write_registry(&dir, "p", &repo);
+        foundry_sdk::files::create_dir(&repo).unwrap();
+        let registry_path = write_registry(dir.path(), "p", &repo);
         let file = write_campaign_file(
-            &dir,
+            dir.path(),
             r#"{
                 "name":"c", "project":"p", "mission":"ship",
                 "done_evidence":[{"kind":"review","statement":"shipped"}],
@@ -1519,13 +1520,13 @@ mod tests {
     /// the campaign's own owner options instead.
     #[tokio::test]
     async fn offline_advance_on_a_spent_escalation_names_the_add_cycles_controls() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let store = dir.path().join("campaigns.json");
         let repo = dir.path().join("repo");
-        std::fs::create_dir(&repo).unwrap();
-        let registry_path = write_registry(&dir, "p", &repo);
+        foundry_sdk::files::create_dir(&repo).unwrap();
+        let registry_path = write_registry(dir.path(), "p", &repo);
         let file = write_campaign_file(
-            &dir,
+            dir.path(),
             r#"{
                 "name":"c", "project":"p", "mission":"ship",
                 "done_evidence":[{"kind":"review","statement":"shipped"}],
@@ -1555,13 +1556,13 @@ mod tests {
     /// refused, so the refusal names `resume --add-cycles` instead.
     #[tokio::test]
     async fn offline_advance_on_a_spent_paused_campaign_names_resume_with_add_cycles() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let store = dir.path().join("campaigns.json");
         let repo = dir.path().join("repo");
-        std::fs::create_dir(&repo).unwrap();
-        let registry_path = write_registry(&dir, "p", &repo);
+        foundry_sdk::files::create_dir(&repo).unwrap();
+        let registry_path = write_registry(dir.path(), "p", &repo);
         let file = write_campaign_file(
-            &dir,
+            dir.path(),
             r#"{
                 "name":"c", "project":"p", "mission":"ship",
                 "done_evidence":[{"kind":"review","statement":"shipped"}],
@@ -1585,13 +1586,13 @@ mod tests {
     /// rather than one of the remediation hints meant for a stopped campaign.
     #[tokio::test]
     async fn offline_advance_on_a_staged_campaign_requires_a_daemon() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let store = dir.path().join("campaigns.json");
         let repo = dir.path().join("repo");
-        std::fs::create_dir(&repo).unwrap();
-        let registry_path = write_registry(&dir, "p", &repo);
+        foundry_sdk::files::create_dir(&repo).unwrap();
+        let registry_path = write_registry(dir.path(), "p", &repo);
         let file = write_campaign_file(
-            &dir,
+            dir.path(),
             r#"{
                 "name":"c", "project":"p", "mission":"ship",
                 "done_evidence":[{"kind":"review","statement":"shipped"}],
@@ -1607,13 +1608,13 @@ mod tests {
 
     #[tokio::test]
     async fn add_rejects_unknown_registered_project_distinctly() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let store = dir.path().join("campaigns.json");
         let repo = dir.path().join("repo");
-        std::fs::create_dir(&repo).unwrap();
-        let registry_path = write_registry(&dir, "known-project", &repo);
+        foundry_sdk::files::create_dir(&repo).unwrap();
+        let registry_path = write_registry(dir.path(), "known-project", &repo);
         let file = write_campaign_file(
-            &dir,
+            dir.path(),
             r#"{
                 "name":"c", "project":"missing-project", "mission":"ship",
                 "done_evidence":[{"kind":"review","statement":"shipped"}]
@@ -1628,7 +1629,7 @@ mod tests {
             err.to_string(),
             "campaign 'c' references unknown registered project 'missing-project'"
         );
-        assert!(!store.exists());
+        assert!(!store.present());
     }
 
     #[tokio::test]
@@ -1636,10 +1637,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = dir.path().join("campaigns.json");
         let repo = dir.path().join("repo");
-        std::fs::create_dir(&repo).unwrap();
-        let registry_path = write_registry(&dir, "p", &repo);
+        foundry_sdk::files::create_dir(&repo).unwrap();
+        let registry_path = write_registry(dir.path(), "p", &repo);
         let outside_file = dir.path().join("outside.md");
-        std::fs::write(&outside_file, "outside").unwrap();
+        foundry_sdk::files::write(&outside_file, "outside").unwrap();
         let linked_escape = repo.join("linked-outside.md");
         #[cfg(unix)]
         std::os::unix::fs::symlink(&outside_file, &linked_escape).unwrap();
@@ -1663,7 +1664,7 @@ mod tests {
             "  ]\n",
             "}\n"
         );
-        std::fs::write(&store, original).unwrap();
+        foundry_sdk::files::write(&store, original).unwrap();
 
         let cases = [
             ("missing.md", "campaign 'c' context path missing: missing.md"),
@@ -1683,7 +1684,7 @@ mod tests {
 
         for (context_path, expected_error) in cases {
             let file = write_campaign_file(
-                &dir,
+                dir.path(),
                 &format!(
                     "{{\n  \"name\":\"c\",\n  \"project\":\"p\",\n  \"mission\":\"ship\",\n  \"context_paths\":[\"{context_path}\"],\n  \"done_evidence\":[{{\"kind\":\"review\",\"statement\":\"shipped\"}}]\n}}"
                 ),
@@ -1694,47 +1695,47 @@ mod tests {
                 .unwrap_err();
 
             assert_eq!(err.to_string(), expected_error);
-            assert_eq!(std::fs::read(&store).unwrap(), original.as_bytes());
+            assert_eq!(foundry_sdk::files::read(&store).unwrap(), original.as_bytes());
         }
     }
 
     #[tokio::test]
     async fn large_documents_are_admitted_but_oversized_missions_are_rejected() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let store = dir.path().join("campaigns.json");
         let repo = dir.path().join("repo");
-        std::fs::create_dir(&repo).unwrap();
+        foundry_sdk::files::create_dir(&repo).unwrap();
         let huge = "x".repeat(usize::try_from(MAX_INLINE_CONTEXT_BYTES + 1).unwrap());
-        std::fs::write(repo.join("HUGE.md"), &huge).unwrap();
-        let registry = write_registry(&dir, "p", &repo);
+        foundry_sdk::files::write(repo.join("HUGE.md"), &huge).unwrap();
+        let registry = write_registry(dir.path(), "p", &repo);
         let mut definition = serde_json::json!({"name":"c", "project":"p", "mission":"ship",
             "context_paths":["HUGE.md"], "done_evidence":[{"kind":"review","statement":"shipped"}]});
-        let file = write_campaign_file(&dir, &definition.to_string());
+        let file = write_campaign_file(dir.path(), &definition.to_string());
         add(&store, &registry, "http://127.0.0.1:0", true, &file).await.unwrap();
-        let before = std::fs::read(&store).unwrap();
+        let before = foundry_sdk::files::read(&store).unwrap();
         definition["name"] = serde_json::json!("too-large");
         definition["mission"] = serde_json::json!(huge);
-        let file = write_campaign_file(&dir, &definition.to_string());
+        let file = write_campaign_file(dir.path(), &definition.to_string());
         let error = add(&store, &registry, "http://127.0.0.1:0", true, &file).await.unwrap_err();
         assert!(error.to_string().contains("formation budget"));
-        assert_eq!(std::fs::read(&store).unwrap(), before);
+        assert_eq!(foundry_sdk::files::read(&store).unwrap(), before);
     }
 
     /// Source paths are listed for the agent to read on demand, so they cost
     /// nothing in the prompt and must not count against the inline budget.
     #[tokio::test]
     async fn source_context_does_not_consume_the_inline_budget() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let store = dir.path().join("campaigns.json");
         let repo = dir.path().join("repo");
-        std::fs::create_dir(&repo).unwrap();
+        foundry_sdk::files::create_dir(&repo).unwrap();
         let huge = "x".repeat(usize::try_from(MAX_INLINE_CONTEXT_BYTES * 2).unwrap());
-        std::fs::write(repo.join("big_one.rs"), &huge).unwrap();
-        std::fs::write(repo.join("big_two.rs"), &huge).unwrap();
-        std::fs::write(repo.join("CHARTER.md"), "charter").unwrap();
-        let registry_path = write_registry(&dir, "p", &repo);
+        foundry_sdk::files::write(repo.join("big_one.rs"), &huge).unwrap();
+        foundry_sdk::files::write(repo.join("big_two.rs"), &huge).unwrap();
+        foundry_sdk::files::write(repo.join("CHARTER.md"), "charter").unwrap();
+        let registry_path = write_registry(dir.path(), "p", &repo);
         let file = write_campaign_file(
-            &dir,
+            dir.path(),
             r#"{
                 "name":"c",
                 "project":"p",
@@ -1752,17 +1753,17 @@ mod tests {
 
     #[tokio::test]
     async fn add_persists_when_all_context_paths_are_existing_repository_relative_files() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let store = dir.path().join("campaigns.json");
         let repo = dir.path().join("repo");
         let docs = repo.join("docs");
-        std::fs::create_dir(&repo).unwrap();
-        std::fs::create_dir(&docs).unwrap();
-        std::fs::write(repo.join("CHARTER.md"), "charter").unwrap();
-        std::fs::write(docs.join("context.md"), "context").unwrap();
-        let registry_path = write_registry(&dir, "p", &repo);
+        foundry_sdk::files::create_dir(&repo).unwrap();
+        foundry_sdk::files::create_dir(&docs).unwrap();
+        foundry_sdk::files::write(repo.join("CHARTER.md"), "charter").unwrap();
+        foundry_sdk::files::write(docs.join("context.md"), "context").unwrap();
+        let registry_path = write_registry(dir.path(), "p", &repo);
         let file = write_campaign_file(
-            &dir,
+            dir.path(),
             r#"{
                 "name":"c",
                 "project":"p",
@@ -1815,7 +1816,7 @@ mod tests {
 
     #[tokio::test]
     async fn offline_decide_appends_owner_decision_and_reactivates_campaign() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let store_path = dir.path().join("campaigns.json");
         let mut store = CampaignStore::default();
         store.add(escalated_campaign_for_offline_decide()).unwrap();
@@ -1847,7 +1848,7 @@ mod tests {
     /// decision with cycles is refused with the `resume` command to run.
     #[tokio::test]
     async fn offline_decide_on_a_paused_campaign_records_and_stays_paused() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let store_path = dir.path().join("campaigns.json");
         let mut campaign = escalated_campaign_for_offline_decide();
         campaign.status = CampaignStatus::Paused;
@@ -1874,7 +1875,7 @@ mod tests {
         let campaign = stored.find("c").unwrap();
         assert_eq!(campaign.status, CampaignStatus::Paused);
         assert_eq!(campaign.owner_decisions.len(), 1);
-        let after_first = std::fs::read(&store_path).unwrap();
+        let after_first = foundry_sdk::files::read(&store_path).unwrap();
 
         let retry = offline("Keep the v1 endpoint.", 0).await.unwrap_err();
         assert!(retry.to_string().contains("already records this owner decision"), "{retry}");
@@ -1883,7 +1884,11 @@ mod tests {
             with_cycles.to_string().contains("foundry campaign resume c --add-cycles 1"),
             "{with_cycles}"
         );
-        assert_eq!(std::fs::read(&store_path).unwrap(), after_first, "refusals record nothing");
+        assert_eq!(
+            foundry_sdk::files::read(&store_path).unwrap(),
+            after_first,
+            "refusals record nothing"
+        );
     }
 
     // -- operator origin on `foundry campaign advance` --
@@ -1893,13 +1898,13 @@ mod tests {
     /// pretending they passed.
     #[tokio::test]
     async fn offline_edit_amends_reactivates_and_says_no_probe_ran() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let store = dir.path().join("campaigns.json");
         let mut seeded = CampaignStore::default();
         seeded.campaigns.push(escalated_campaign_for_offline_decide());
         seeded.save(&store).unwrap();
         let file = dir.path().join("gates.json");
-        std::fs::write(
+        foundry_sdk::files::write(
             &file,
             r#"[{"kind":"gate","command":"! rg -n 'Thread.sleep' src/test","required":true}]"#,
         )
@@ -1931,16 +1936,16 @@ mod tests {
     /// The reason and the file are checked before the store is touched.
     #[tokio::test]
     async fn edit_refuses_a_blank_reason_or_unparsable_file_without_touching_the_store() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let store = dir.path().join("campaigns.json");
         let mut seeded = CampaignStore::default();
         seeded.campaigns.push(escalated_campaign_for_offline_decide());
         seeded.save(&store).unwrap();
-        let before = std::fs::read(&store).unwrap();
+        let before = foundry_sdk::files::read(&store).unwrap();
         let good = dir.path().join("gates.json");
-        std::fs::write(&good, r#"[{"kind":"review","statement":"done"}]"#).unwrap();
+        foundry_sdk::files::write(&good, r#"[{"kind":"review","statement":"done"}]"#).unwrap();
         let bad = dir.path().join("bad.json");
-        std::fs::write(&bad, r#"{"kind":"review"}"#).unwrap();
+        foundry_sdk::files::write(&bad, r#"{"kind":"review"}"#).unwrap();
 
         let blank = edit_and_render(&store, "http://127.0.0.1:0", true, "c", &good, " ")
             .await
@@ -1950,7 +1955,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(unparsable.to_string().contains("parse done evidence"), "{unparsable}");
-        assert_eq!(std::fs::read(&store).unwrap(), before);
+        assert_eq!(foundry_sdk::files::read(&store).unwrap(), before);
     }
 
     #[test]

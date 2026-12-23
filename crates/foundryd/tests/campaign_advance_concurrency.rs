@@ -187,7 +187,7 @@ fn active_campaign(name: &str) -> Campaign {
 }
 
 struct Harness {
-    dir: tempfile::TempDir,
+    dir: foundry_sdk::test_support::MemoryDir,
     path: std::path::PathBuf,
     service: Arc<FoundryService>,
     engine: Arc<Engine>,
@@ -216,7 +216,7 @@ impl Harness {
         agent_for: impl FnOnce(&std::path::Path) -> Arc<dyn AgentGateway>,
         ledger: bool,
     ) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let path = dir.path().join("campaigns.json");
         let mut store = CampaignStore::default();
         for name in campaigns {

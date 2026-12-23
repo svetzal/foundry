@@ -3,6 +3,7 @@ use std::path::Path;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::StoreError;
+use crate::store_file;
 
 /// Deserialize `skip` as either a string reason, a boolean (`true` → `"skipped"`), or null.
 fn deserialize_skip<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
@@ -31,6 +32,24 @@ pub struct Registry {
 }
 
 impl Registry {
+    /// Decode the store from the text of its file.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `text` is not valid JSON for this store.
+    pub fn from_json(text: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(text)
+    }
+
+    /// Encode the store as the text of its file.
+    ///
+    /// # Errors
+    ///
+    /// Fails when serialization fails, which it does not for this type.
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
     /// Deserialize a registry from a JSON file at the given path.
     ///
     /// # Errors
@@ -39,20 +58,12 @@ impl Registry {
     /// [`StoreError::Io`] on read failure, and [`StoreError::Parse`] when
     /// the file contains malformed JSON.
     pub fn load(path: &Path) -> Result<Self, StoreError> {
-        if !path.exists() {
-            return Err(StoreError::NotFound {
+        match store_file::read(path)? {
+            Some(text) => Self::from_json(&text).map_err(store_file::json_at(path)),
+            None => Err(StoreError::NotFound {
                 path: path.to_owned(),
-            });
+            }),
         }
-        let content = std::fs::read_to_string(path).map_err(|source| StoreError::Io {
-            path: path.to_owned(),
-            source,
-        })?;
-        let registry = serde_json::from_str(&content).map_err(|source| StoreError::Parse {
-            path: path.to_owned(),
-            source,
-        })?;
-        Ok(registry)
     }
 
     /// Serialize the registry to a JSON file at the given path.
@@ -63,25 +74,7 @@ impl Registry {
     /// write fails, or [`StoreError::Parse`] if serialization fails (extremely
     /// rare in practice).
     pub fn save(&self, path: &Path) -> Result<(), StoreError> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|source| StoreError::Io {
-                path: parent.to_owned(),
-                source,
-            })?;
-        }
-        let content = serde_json::to_string_pretty(self).map_err(|source| StoreError::Parse {
-            path: path.to_owned(),
-            source,
-        })?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, content).map_err(|source| StoreError::Io {
-            path: tmp.clone(),
-            source,
-        })?;
-        std::fs::rename(&tmp, path).map_err(|source| StoreError::Io {
-            path: path.to_owned(),
-            source,
-        })
+        store_file::replace(path, &self.to_json().map_err(store_file::json_at(path))?)
     }
 
     /// Return only the projects that are not marked as skipped.
@@ -635,9 +628,7 @@ impl Registry {
 }
 #[cfg(test)]
 mod tests {
-    use std::io::Write as _;
-
-    use tempfile::NamedTempFile;
+    use crate::files::FileProbe as _;
 
     use super::*;
 
@@ -820,12 +811,12 @@ mod tests {
     }
 
     #[test]
-    fn load_registry_from_tempfile() {
-        let mut file = NamedTempFile::new().unwrap();
-        file.write_all(FULL_REGISTRY_JSON.as_bytes()).unwrap();
-        file.flush().unwrap();
+    fn load_reads_a_registry_from_its_file() {
+        let dir = crate::test_support::MemoryDir::new();
+        let path = dir.path().join("registry.json");
+        crate::files::write(&path, FULL_REGISTRY_JSON).unwrap();
 
-        let registry = Registry::load(file.path()).unwrap();
+        let registry = Registry::load(&path).unwrap();
         assert_eq!(registry.version, 2);
         assert_eq!(registry.projects.len(), 1);
         assert_eq!(registry.projects[0].name, "my-project");
@@ -834,7 +825,7 @@ mod tests {
     #[test]
     fn save_and_load_round_trip() {
         let original: Registry = serde_json::from_str(FULL_REGISTRY_JSON).unwrap();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::MemoryDir::new();
         let path = dir.path().join("registry.json");
 
         original.save(&path).unwrap();
@@ -848,7 +839,7 @@ mod tests {
 
     #[test]
     fn save_creates_parent_directories() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::MemoryDir::new();
         let path = dir.path().join("nested").join("dir").join("registry.json");
 
         let registry = Registry {
@@ -856,12 +847,12 @@ mod tests {
             projects: vec![],
         };
         registry.save(&path).unwrap();
-        assert!(path.exists());
+        assert!(path.present());
     }
 
     #[test]
     fn save_replaces_file_atomically_without_leaving_tmp() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::MemoryDir::new();
         let path = dir.path().join("registry.json");
         let original: Registry = serde_json::from_str(FULL_REGISTRY_JSON).unwrap();
         original.save(&path).unwrap();
@@ -875,7 +866,7 @@ mod tests {
         let loaded = Registry::load(&path).unwrap();
         assert_eq!(loaded.projects.len(), 0);
         assert!(
-            !path.with_extension("json.tmp").exists(),
+            !path.with_extension("json.tmp").present(),
             "atomic save should not leave a temporary registry file behind"
         );
     }
@@ -883,7 +874,7 @@ mod tests {
     #[test]
     fn load_missing_file_returns_not_found() {
         use crate::error::StoreError;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::MemoryDir::new();
         let path = dir.path().join("does-not-exist.json");
         let err = Registry::load(&path).unwrap_err();
         assert!(
@@ -895,9 +886,9 @@ mod tests {
     #[test]
     fn load_malformed_file_returns_parse_error() {
         use crate::error::StoreError;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::MemoryDir::new();
         let path = dir.path().join("registry.json");
-        std::fs::write(&path, "{ not valid json }").unwrap();
+        crate::files::write(&path, "{ not valid json }").unwrap();
         let err = Registry::load(&path).unwrap_err();
         assert!(
             matches!(err, StoreError::Parse { .. }),

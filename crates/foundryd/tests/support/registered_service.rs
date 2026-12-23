@@ -2,21 +2,20 @@
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+#[path = "in_process.rs"]
+pub mod in_process;
+
 use foundry_blocks::trace_writer::TraceWriter;
 use foundry_engine::engine::Engine;
 use foundry_sdk::registry::Registry;
 use foundry_sdk::sentinel::SentinelStore;
-use foundryd::proto::{foundry_client::FoundryClient, foundry_server::FoundryServer};
 use foundryd::service::{FoundryService, RuntimeContext, StoreConfig};
 use foundryd::trace_store::TraceStore;
 use foundryd::workflow_tracker::WorkflowTracker;
 use serde_json::json;
 use tokio::sync::{Notify, broadcast};
-use tokio_stream::wrappers::TcpListenerStream;
 
-pub async fn client(
-    home: &std::path::Path,
-) -> (FoundryClient<tonic::transport::Channel>, tokio::task::JoinHandle<()>) {
+pub fn client(home: &std::path::Path) -> in_process::Client {
     let (event_tx, _receiver) = broadcast::channel(64);
     let writer = Arc::new(TraceWriter::new(home.join("traces").to_str().unwrap()));
     let registry = Arc::new(RwLock::new(sample_registry(home)));
@@ -62,17 +61,7 @@ pub async fn client(
             scheduler_reload: Arc::new(Notify::new()),
         },
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        tonic::transport::Server::builder()
-            .add_service(FoundryServer::new(service))
-            .serve_with_incoming(TcpListenerStream::new(listener))
-            .await
-            .unwrap();
-    });
-    let client = FoundryClient::connect(format!("http://{addr}")).await.unwrap();
-    (client, server)
+    in_process::connect(in_process::serve(service))
 }
 
 /// The daemon's registry: one project, `sample`, checked out at the Foundry home.

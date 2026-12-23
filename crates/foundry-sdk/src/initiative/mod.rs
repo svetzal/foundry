@@ -1050,11 +1050,11 @@ impl CampaignStore {
         let parent = path
             .parent()
             .ok_or_else(|| InitiativeError::Invalid("invalid brief path".into()))?;
-        std::fs::create_dir_all(parent)
+        crate::files::create_dir_all(parent)
             .map_err(|e| InitiativeError::Persistence(format!("create brief directory: {e}")))?;
         let tmp = parent.join(format!(".BRIEF.{}.tmp", uuid::Uuid::new_v4()));
-        std::fs::write(&tmp, content)
-            .and_then(|()| std::fs::rename(&tmp, &path))
+        crate::files::write(&tmp, content)
+            .and_then(|()| crate::files::rename(&tmp, &path))
             .map_err(|e| InitiativeError::Persistence(format!("write initiative brief: {e}")))?;
         let brief = InitiativeBrief {
             path: path.to_string_lossy().into_owned(),
@@ -1069,7 +1069,7 @@ impl CampaignStore {
         let brief = self.require_initiative(name)?.brief.as_ref().ok_or_else(|| {
             InitiativeError::NotFound(format!("initiative '{name}' has no brief"))
         })?;
-        let content = std::fs::read_to_string(&brief.path)
+        let content = crate::files::read_to_string(&brief.path)
             .map_err(|e| InitiativeError::Persistence(format!("read initiative brief: {e}")))?;
         if hex::encode(Sha256::digest(content.as_bytes())) != brief.hash {
             return Err(InitiativeError::Precondition(

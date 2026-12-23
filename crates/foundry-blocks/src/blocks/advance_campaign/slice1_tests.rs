@@ -1,6 +1,6 @@
 #[tokio::test]
 async fn enabled_initiative_accounts_settlement_without_independent_formation() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
     let (path, registry) = initiative_store(dir.path(), 5, 2);
     let mut store = CampaignStore::load(&path).unwrap();
     store.enable_steering("both").unwrap();
@@ -55,7 +55,7 @@ async fn enabled_initiative_accounts_settlement_without_independent_formation() 
 
 #[tokio::test]
 async fn campaign_completion_records_a_named_milestone_with_terminal_event_proof() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
     let (path, registry) = initiative_store(dir.path(), 5, 2);
     let block = advance_block(
         FakeAgentGateway::success_with(r#"{"decision":"done","reason":"Mission verified"}"#),
@@ -83,7 +83,7 @@ async fn campaign_completion_records_a_named_milestone_with_terminal_event_proof
 
 #[tokio::test]
 async fn admitted_pairing_reaches_formation_and_task_below_explicit_member_stages() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
     let (path, registry) = initiative_store(dir.path(), 5, 2);
     let mut store = CampaignStore::load(&path).unwrap();
     store.find_mut("c").unwrap().providers.review = Some(AgentProvider::Claude);
@@ -142,7 +142,7 @@ fn preserved_continuation_keeps_its_admitted_pairing() {
 
 #[tokio::test]
 async fn settled_standalone_task_keeps_member_capacity_until_cleanup_finishes() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
     let (path, registry) = initiative_store(dir.path(), 5, 1);
     let mut store = CampaignStore::load(&path).unwrap();
     let initiative = store.find_initiative_mut("both").unwrap();

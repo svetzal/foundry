@@ -8,7 +8,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::path::{Path, PathBuf};
+use foundry_sdk::files::FileProbe as _;
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -32,7 +33,6 @@ use foundryd::proto::{
 use foundryd::service::{FoundryService, RuntimeContext, StoreConfig};
 use foundryd::trace_store::TraceStore;
 use foundryd::workflow_tracker::WorkflowTracker;
-use tempfile::TempDir;
 use tokio::sync::{Notify, broadcast};
 use tonic::{Code, Request};
 
@@ -80,11 +80,11 @@ struct Fixture {
     ledger: PathBuf,
     pacing: PacingPaths,
     events_dir: PathBuf,
-    _root: TempDir,
+    _root: foundry_sdk::test_support::MemoryDir,
 }
 
 fn fixture(items: Vec<WorkItem>) -> Fixture {
-    let root = tempfile::tempdir().expect("tempdir");
+    let root = foundry_sdk::test_support::MemoryDir::new();
     let ledger = root.path().join("work-items.json");
     WorkItemStore { version: 1, items }.save(&ledger).expect("seed ledger");
     let events_dir = root.path().join("events");
@@ -150,10 +150,10 @@ impl Fixture {
     }
 
     fn logged(&self) -> String {
-        std::fs::read_dir(&self.events_dir)
+        foundry_sdk::files::read_dir(&self.events_dir)
             .map(|entries| {
                 entries
-                    .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+                    .map(|entry| foundry_sdk::files::read_to_string(entry.unwrap().path()).unwrap())
                     .collect()
             })
             .unwrap_or_default()
@@ -336,7 +336,7 @@ async fn pause_and_resume_persist_the_lanes_and_record_the_events() {
     assert_eq!(paused.paused_lanes, vec!["interactive", "campaign"]);
     let on_disk = PauseState::load(&f.pacing.state).unwrap();
     assert_eq!(on_disk.paused, vec![WorkLane::Interactive, WorkLane::Campaign]);
-    assert!(!f.pacing.state.with_extension("json.tmp").exists(), "saved through a rename");
+    assert!(!f.pacing.state.with_extension("json.tmp").present(), "saved through a rename");
 
     let events = f.broadcast();
     assert_eq!(events.len(), 1);
@@ -371,18 +371,17 @@ async fn an_unknown_lane_is_refused_before_anything_is_written() {
     let f = fixture(vec![]);
     let status = f.service.pause_pacing(pause(&["nightly"])).await.unwrap_err();
     assert_eq!(status.code(), Code::InvalidArgument);
-    assert!(!f.pacing.state.exists(), "nothing was saved");
+    assert!(!f.pacing.state.present(), "nothing was saved");
 }
 
 #[tokio::test]
 async fn get_pacing_reads_the_limits_the_lanes_and_every_item_with_its_reason() {
-    std::fs::create_dir_all(Path::new(&std::env::temp_dir())).unwrap();
     let mut waiting = queued("wi_wait", "alpha");
     waiting.reason = "repository busy: wi_run".to_string();
     let mut held = queued("wi_held", "beta");
     held.hold();
     let f = fixture(vec![settled("wi_run", WorkItemState::Running), waiting, held]);
-    std::fs::write(&f.pacing.limits, r#"{"max_running": 3}"#).unwrap();
+    foundry_sdk::files::write(&f.pacing.limits, r#"{"max_running": 3}"#).unwrap();
     f.service.pause_pacing(pause(&["maintenance"])).await.unwrap();
 
     let status = f

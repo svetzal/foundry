@@ -248,7 +248,7 @@ mod tests {
 
     #[tokio::test]
     async fn summarizes_successful_maintain() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success_with(
             "HEADLINE: Update dependencies to latest versions\nSUMMARY: Updated cargo deps.",
         );
@@ -274,7 +274,7 @@ mod tests {
 
     #[tokio::test]
     async fn summarizes_successful_iterate() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent =
             FakeAgentGateway::success_with("HEADLINE: Fix linting\nSUMMARY: Fixed lint issues.");
         let registry =
@@ -291,7 +291,7 @@ mod tests {
 
     #[tokio::test]
     async fn agent_failure_uses_fallback_headline() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::failure("agent error");
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());

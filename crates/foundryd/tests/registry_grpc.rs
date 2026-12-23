@@ -9,7 +9,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt as _;
+#[path = "support/in_process.rs"]
+mod in_process;
+
+use foundry_sdk::files::FileProbe as _;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -20,17 +23,13 @@ use foundry_sdk::sentinel::SentinelStore;
 use foundryd::{
     proto::{
         RegistryAddRequest, RegistryEditRequest, RegistryListRequest, RegistryRemoveRequest,
-        RegistryShowRequest, foundry_client::FoundryClient, foundry_server::Foundry,
-        foundry_server::FoundryServer,
+        RegistryShowRequest, foundry_server::Foundry,
     },
     service::{FoundryService, RuntimeContext, StoreConfig},
     trace_store::TraceStore,
     workflow_tracker::WorkflowTracker,
 };
-use tempfile::{NamedTempFile, TempDir};
 use tokio::sync::{Notify, broadcast};
-use tokio_stream::wrappers::TcpListenerStream;
-use tonic::transport::Server;
 use tonic::{Code, Request};
 
 /// Construct a minimal `FoundryService` with temporary backing files.
@@ -38,18 +37,28 @@ use tonic::{Code, Request};
 /// Returns the service, a temp file holding the registry JSON, and a temp
 /// directory for trace files.  The caller must keep all three alive for the
 /// duration of the test.
-fn make_service() -> (FoundryService, NamedTempFile, TempDir) {
+fn make_service() -> (
+    FoundryService,
+    foundry_sdk::test_support::MemoryFile,
+    foundry_sdk::test_support::MemoryDir,
+) {
     make_service_with(Registry {
         version: 2,
         projects: vec![],
     })
 }
 
-fn make_service_with(registry_data: Registry) -> (FoundryService, NamedTempFile, TempDir) {
+fn make_service_with(
+    registry_data: Registry,
+) -> (
+    FoundryService,
+    foundry_sdk::test_support::MemoryFile,
+    foundry_sdk::test_support::MemoryDir,
+) {
     let (event_tx, _rx) = broadcast::channel(64);
     let engine = Arc::new(Engine::new().with_event_broadcaster(event_tx.clone()));
 
-    let tmp_traces = tempfile::tempdir().expect("tempdir for traces");
+    let tmp_traces = foundry_sdk::test_support::MemoryDir::new();
     let trace_writer =
         Arc::new(TraceWriter::new(tmp_traces.path().to_str().expect("trace dir must be UTF-8")));
     let trace_store = Arc::new(TraceStore::with_trace_writer(
@@ -59,13 +68,13 @@ fn make_service_with(registry_data: Registry) -> (FoundryService, NamedTempFile,
     let workflow_tracker = Arc::new(WorkflowTracker::new());
     let registry = Arc::new(RwLock::new(registry_data));
 
-    let tmp_registry = NamedTempFile::new().expect("tempfile for registry");
+    let tmp_registry = foundry_sdk::test_support::MemoryFile::new();
     let registry_path = tmp_registry.path().to_path_buf();
-    let tmp_campaigns = NamedTempFile::new().expect("tempfile for campaigns");
+    let tmp_campaigns = foundry_sdk::test_support::MemoryFile::new();
     let campaigns_path = tmp_campaigns.path().to_path_buf();
 
     let sentinels = Arc::new(RwLock::new(SentinelStore::default_seed()));
-    let tmp_sentinels = NamedTempFile::new().expect("tempfile for sentinels");
+    let tmp_sentinels = foundry_sdk::test_support::MemoryFile::new();
     let sentinels_path = tmp_sentinels.path().to_path_buf();
     let scheduler_reload = Arc::new(Notify::new());
 
@@ -94,11 +103,11 @@ fn make_service_with(registry_data: Registry) -> (FoundryService, NamedTempFile,
 fn make_service_with_registry_path(
     registry_data: Registry,
     registry_path: std::path::PathBuf,
-) -> (FoundryService, TempDir) {
+) -> (FoundryService, foundry_sdk::test_support::MemoryDir) {
     let (event_tx, _rx) = broadcast::channel(64);
     let engine = Arc::new(Engine::new().with_event_broadcaster(event_tx.clone()));
 
-    let tmp_traces = tempfile::tempdir().expect("tempdir for traces");
+    let tmp_traces = foundry_sdk::test_support::MemoryDir::new();
     let trace_writer =
         Arc::new(TraceWriter::new(tmp_traces.path().to_str().expect("trace dir must be UTF-8")));
     let trace_store = Arc::new(TraceStore::with_trace_writer(
@@ -108,11 +117,11 @@ fn make_service_with_registry_path(
     let workflow_tracker = Arc::new(WorkflowTracker::new());
     let registry = Arc::new(RwLock::new(registry_data));
 
-    let tmp_campaigns = NamedTempFile::new().expect("tempfile for campaigns");
+    let tmp_campaigns = foundry_sdk::test_support::MemoryFile::new();
     let campaigns_path = tmp_campaigns.path().to_path_buf();
 
     let sentinels = Arc::new(RwLock::new(SentinelStore::default_seed()));
-    let tmp_sentinels = NamedTempFile::new().expect("tempfile for sentinels");
+    let tmp_sentinels = foundry_sdk::test_support::MemoryFile::new();
     let sentinels_path = tmp_sentinels.path().to_path_buf();
     let scheduler_reload = Arc::new(Notify::new());
 
@@ -142,8 +151,8 @@ fn make_service_with_registry_path(
 ///
 /// Returns an empty registry if the file does not yet exist or cannot be
 /// parsed — this keeps test assertions clean when verifying "nothing on disk".
-fn read_registry(tmp: &NamedTempFile) -> Registry {
-    if tmp.path().exists() {
+fn read_registry(tmp: &foundry_sdk::test_support::MemoryFile) -> Registry {
+    if tmp.path().present() {
         Registry::load(tmp.path()).unwrap_or(Registry {
             version: 2,
             projects: vec![],
@@ -239,27 +248,18 @@ fn fully_populated_registry_entry(name: &str) -> foundry_sdk::registry::ProjectE
 #[cfg(unix)]
 fn make_persist_failure_registry_fixture(
     registry: &Registry,
-) -> (TempDir, std::path::PathBuf, Vec<u8>) {
-    let tempdir = tempfile::tempdir().expect("tempdir");
+) -> (foundry_sdk::test_support::MemoryDir, std::path::PathBuf, Vec<u8>) {
+    let tempdir = foundry_sdk::test_support::MemoryDir::new();
     let registry_path = tempdir.path().join("registry.json");
     registry.save(&registry_path).expect("save seeded registry");
-    let before = std::fs::read(&registry_path).expect("read seeded registry");
-    let mut permissions = std::fs::metadata(tempdir.path())
-        .expect("stat registry directory")
-        .permissions();
-    permissions.set_mode(0o555);
-    std::fs::set_permissions(tempdir.path(), permissions).expect("set registry directory readonly");
+    let before = foundry_sdk::files::read(&registry_path).expect("read seeded registry");
+    tempdir.refuse_writes(tempdir.path());
     (tempdir, registry_path, before)
 }
 
 #[cfg(unix)]
-fn restore_persist_failure_fixture_permissions(tempdir: &TempDir) {
-    let mut permissions = std::fs::metadata(tempdir.path())
-        .expect("stat registry directory")
-        .permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(tempdir.path(), permissions)
-        .expect("restore registry directory permissions");
+fn restore_persist_failure_fixture_permissions(tempdir: &foundry_sdk::test_support::MemoryDir) {
+    tempdir.accept_writes(tempdir.path());
 }
 
 fn assert_project_proto_matches_entry(
@@ -347,21 +347,8 @@ fn edit_branch_request(name: &str, branch: &str) -> RegistryEditRequest {
     }
 }
 
-async fn start_server(service: FoundryService) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind ephemeral port");
-    let port = listener.local_addr().expect("local addr").port();
-    let incoming = TcpListenerStream::new(listener);
-
-    tokio::spawn(async move {
-        Server::builder()
-            .add_service(FoundryServer::new(service))
-            .serve_with_incoming(incoming)
-            .await
-            .expect("gRPC server error");
-    });
-    tokio::task::yield_now().await;
-
-    format!("http://127.0.0.1:{port}")
+fn start_server(service: FoundryService) -> String {
+    in_process::serve(service)
 }
 
 // ---------------------------------------------------------------------------
@@ -602,9 +589,9 @@ async fn generated_client_list_and_show_round_trip_exact_fields() {
         version: 2,
         projects: vec![entry.clone()],
     });
-    let addr = start_server(service).await;
+    let addr = start_server(service);
 
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let mut client = in_process::connect(addr);
     let list = client
         .registry_list(RegistryListRequest {})
         .await
@@ -636,9 +623,9 @@ async fn generated_client_registry_add_persist_failure_returns_internal_without_
         make_persist_failure_registry_fixture(&seeded_registry);
     let (service, _tmp_traces) =
         make_service_with_registry_path(seeded_registry, registry_path.clone());
-    let addr = start_server(service).await;
+    let addr = start_server(service);
 
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let mut client = in_process::connect(addr);
     let err = client
         .registry_add(add_request("alpha"))
         .await
@@ -660,7 +647,7 @@ async fn generated_client_registry_add_persist_failure_returns_internal_without_
         "failed add must not mutate daemon-owned in-memory registry state"
     );
     assert_eq!(
-        std::fs::read(&registry_path).expect("read registry after failed add"),
+        foundry_sdk::files::read(&registry_path).expect("read registry after failed add"),
         registry_before,
         "failed add must leave daemon-owned registry bytes unchanged"
     );
@@ -676,9 +663,9 @@ async fn generated_client_registry_edit_persist_failure_returns_internal_without
         make_persist_failure_registry_fixture(&seeded_registry);
     let (service, _tmp_traces) =
         make_service_with_registry_path(seeded_registry, registry_path.clone());
-    let addr = start_server(service).await;
+    let addr = start_server(service);
 
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let mut client = in_process::connect(addr);
     let err = client
         .registry_edit(edit_branch_request("alpha", "develop"))
         .await
@@ -704,7 +691,7 @@ async fn generated_client_registry_edit_persist_failure_returns_internal_without
         "failed edit must leave daemon-owned in-memory registry state unchanged"
     );
     assert_eq!(
-        std::fs::read(&registry_path).expect("read registry after failed edit"),
+        foundry_sdk::files::read(&registry_path).expect("read registry after failed edit"),
         registry_before,
         "failed edit must leave daemon-owned registry bytes unchanged"
     );
@@ -720,9 +707,9 @@ async fn generated_client_registry_remove_persist_failure_returns_internal_witho
         make_persist_failure_registry_fixture(&seeded_registry);
     let (service, _tmp_traces) =
         make_service_with_registry_path(seeded_registry, registry_path.clone());
-    let addr = start_server(service).await;
+    let addr = start_server(service);
 
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let mut client = in_process::connect(addr);
     let err = client
         .registry_remove(RegistryRemoveRequest {
             name: "alpha".to_string(),
@@ -750,7 +737,7 @@ async fn generated_client_registry_remove_persist_failure_returns_internal_witho
         "failed remove must leave daemon-owned in-memory registry state unchanged"
     );
     assert_eq!(
-        std::fs::read(&registry_path).expect("read registry after failed remove"),
+        foundry_sdk::files::read(&registry_path).expect("read registry after failed remove"),
         registry_before,
         "failed remove must leave daemon-owned registry bytes unchanged"
     );
@@ -761,9 +748,9 @@ async fn generated_client_registry_remove_persist_failure_returns_internal_witho
 #[tokio::test]
 async fn generated_client_registry_edit_missing_project_returns_exact_not_found_status() {
     let (service, _tmp_registry, _tmp_traces) = make_service();
-    let addr = start_server(service).await;
+    let addr = start_server(service);
 
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let mut client = in_process::connect(addr);
     let err = client
         .registry_edit(edit_branch_request("ghost", "develop"))
         .await
@@ -776,9 +763,9 @@ async fn generated_client_registry_edit_missing_project_returns_exact_not_found_
 #[tokio::test]
 async fn generated_client_registry_remove_missing_project_returns_exact_not_found_status() {
     let (service, _tmp_registry, _tmp_traces) = make_service();
-    let addr = start_server(service).await;
+    let addr = start_server(service);
 
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let mut client = in_process::connect(addr);
     let err = client
         .registry_remove(RegistryRemoveRequest {
             name: "ghost".to_string(),
@@ -793,9 +780,9 @@ async fn generated_client_registry_remove_missing_project_returns_exact_not_foun
 #[tokio::test]
 async fn generated_client_registry_show_missing_project_returns_exact_not_found_status() {
     let (service, _tmp_registry, _tmp_traces) = make_service();
-    let addr = start_server(service).await;
+    let addr = start_server(service);
 
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let mut client = in_process::connect(addr);
     let err = client
         .registry_show(RegistryShowRequest {
             name: "ghost".to_string(),
@@ -810,9 +797,9 @@ async fn generated_client_registry_show_missing_project_returns_exact_not_found_
 #[tokio::test]
 async fn generated_client_registry_add_conflicting_install_returns_exact_invalid_argument_status() {
     let (service, _tmp_registry, _tmp_traces) = make_service();
-    let addr = start_server(service).await;
+    let addr = start_server(service);
 
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let mut client = in_process::connect(addr);
     let err = client
         .registry_add(RegistryAddRequest {
             install_command: "./install.sh".to_string(),
@@ -830,9 +817,9 @@ async fn generated_client_registry_add_conflicting_install_returns_exact_invalid
 async fn generated_client_registry_edit_invalid_stack_returns_exact_invalid_argument_status() {
     let seeded_registry = seeded_registry("alpha");
     let (service, _tmp_registry, _tmp_traces) = make_service_with(seeded_registry);
-    let addr = start_server(service).await;
+    let addr = start_server(service);
 
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let mut client = in_process::connect(addr);
     let err = client
         .registry_edit(RegistryEditRequest {
             stack: "cobol".to_string(),
@@ -850,9 +837,9 @@ async fn generated_client_registry_edit_conflicting_install_returns_exact_invali
 {
     let seeded_registry = seeded_registry("alpha");
     let (service, _tmp_registry, _tmp_traces) = make_service_with(seeded_registry);
-    let addr = start_server(service).await;
+    let addr = start_server(service);
 
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let mut client = in_process::connect(addr);
     let err = client
         .registry_edit(RegistryEditRequest {
             install_command: "./install.sh".to_string(),

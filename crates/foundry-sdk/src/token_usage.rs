@@ -130,7 +130,7 @@ pub fn parse_transcript(
     path: &Path,
     model_hint: Option<&str>,
 ) -> std::io::Result<Option<SessionUsage>> {
-    let content = std::fs::read_to_string(path)?;
+    let content = crate::files::read_to_string(path)?;
     Ok(parse_transcript_str(&content, model_hint))
 }
 

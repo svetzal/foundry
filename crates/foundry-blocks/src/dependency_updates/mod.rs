@@ -30,6 +30,7 @@ pub mod requirement;
 mod swiftpm;
 pub mod version;
 
+use foundry_sdk::files::FileProbe as _;
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::Path;
@@ -119,7 +120,7 @@ pub(crate) fn unclassified(ecosystem: Ecosystem, manifest: &str, reason: String)
 }
 
 pub(crate) fn read_text(path: &Path) -> Result<String, String> {
-    std::fs::read_to_string(path).map_err(|e| {
+    foundry_sdk::files::read_to_string(path).map_err(|e| {
         let name = path
             .file_name()
             .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().to_string());
@@ -150,7 +151,7 @@ pub fn discover(root: &Path, stack: &Stack) -> Vec<Scope> {
             .filter(|r| !r.is_empty())
             .unwrap_or_else(|| ".".to_string());
         let at_root = rel == ".";
-        let has = |f: &str| dir.join(f).is_file();
+        let has = |f: &str| dir.join(f).is_present_file();
         if has("Cargo.toml") && (at_root || has("Cargo.lock")) {
             scopes.extend(cargo::scopes(&dir, &rel));
         }
@@ -182,7 +183,7 @@ pub fn discover(root: &Path, stack: &Stack) -> Vec<Scope> {
             scopes.extend(swiftpm::scopes(&dir, &rel));
         }
     }
-    if root.join("mix.exs").is_file() || !crate::scanner::mix_projects(root).is_empty() {
+    if root.join("mix.exs").is_present_file() || !crate::scanner::mix_projects(root).is_empty() {
         scopes.extend(hex::scopes(root));
     }
     if *stack == Stack::Kotlin && !scopes.iter().any(|s| s.ecosystem == Ecosystem::Maven) {
@@ -334,7 +335,7 @@ pub async fn classify(
         }
     };
 
-    let marked = std::fs::read_to_string(root.join(".gitattributes"))
+    let marked = foundry_sdk::files::read_to_string(root.join(".gitattributes"))
         .map(|t| gitattributes_vendored(&t))
         .unwrap_or_default();
     let (vendored, scopes): (Vec<Scope>, Vec<Scope>) = discover(root, stack)
@@ -916,12 +917,12 @@ mod tests {
 
     fn write(root: &Path, rel: &str, text: &str) {
         let path = root.join(rel);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, text).unwrap();
+        foundry_sdk::files::create_dir_all(path.parent().unwrap()).unwrap();
+        foundry_sdk::files::write(path, text).unwrap();
     }
 
-    fn cargo_repo() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
+    fn cargo_repo() -> foundry_sdk::test_support::MemoryDir {
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         write(
             dir.path(),
             "Cargo.toml",
@@ -1007,7 +1008,7 @@ mod tests {
 
     #[tokio::test]
     async fn vendored_mix_projects_are_left_out_and_listed() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         mix_project(dir.path(), "apps/bedrock");
         mix_project(dir.path(), "vendor/roost");
         let source = FakeVersionSource::with(&[("jason", &["1.4.4", "1.4.5"])]);
@@ -1090,7 +1091,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_stack_without_a_classifier_says_so() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         write(dir.path(), "CMakeLists.txt", "project(x)");
         let source = FakeVersionSource::with(&[]);
         let c = classify(
@@ -1109,7 +1110,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_kotlin_project_without_a_catalog_is_unclassified() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         write(dir.path(), "build.gradle.kts", "plugins {}");
         let source = FakeVersionSource::with(&[]);
         let c = classify(
@@ -1222,7 +1223,7 @@ mod tests {
 
     #[test]
     fn subdirectory_lockfiles_are_scopes_and_vendored_or_build_trees_are_not() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         write(
             dir.path(),
             "apps/cli/Cargo.toml",

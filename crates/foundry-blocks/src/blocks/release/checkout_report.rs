@@ -213,6 +213,7 @@ async fn unpushed_commits(dir: &Path, shell: &dyn ShellGateway) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use foundry_sdk::files::FileProbe as _;
 
     fn state(dirty: &[&str], unpushed: Option<u32>) -> CheckoutState {
         CheckoutState {
@@ -318,19 +319,19 @@ mod tests {
         git(root.path(), &["config", "user.email", "test@example.com"]);
         git(root.path(), &["config", "user.name", "Test"]);
         let project = root.path().join("mojentic-ex");
-        std::fs::create_dir(&project).unwrap();
-        std::fs::write(project.join("mix.exs"), "@version \"2.1.0\"\n").unwrap();
+        foundry_sdk::files::create_dir(&project).unwrap();
+        foundry_sdk::files::write(project.join("mix.exs"), "@version \"2.1.0\"\n").unwrap();
         git(root.path(), &["add", "-A"]);
         git(root.path(), &["commit", "-q", "-m", "init"]);
         let shell = crate::gateway::ProcessShellGateway;
 
         let checkout = probe(&project, &shell).await.expect("inside a work tree");
         let before = snapshot(&project, &shell).await.expect("git status runs");
-        std::fs::write(project.join("mix.exs"), "@version \"3.0.0\"\n").unwrap();
-        std::fs::write(project.join("CHANGELOG.md"), "## [3.0.0]\n").unwrap();
+        foundry_sdk::files::write(project.join("mix.exs"), "@version \"3.0.0\"\n").unwrap();
+        foundry_sdk::files::write(project.join("CHANGELOG.md"), "## [3.0.0]\n").unwrap();
         let after = snapshot(&project, &shell).await.expect("git status runs");
 
-        assert_eq!(checkout.canonicalize().unwrap(), root.path().canonicalize().unwrap());
+        assert_eq!(checkout.resolved().unwrap(), root.path().resolved().unwrap());
         assert!(before.dirty.is_empty(), "{before:?}");
         assert_eq!(before.unpushed, None, "no upstream to count against");
         assert_eq!(

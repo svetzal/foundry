@@ -326,6 +326,7 @@ fn render_project_findings(out: &mut String, proj: &ProjectSupplyChainScan) {
 
 #[cfg(test)]
 mod tests {
+    use foundry_sdk::files::FileProbe as _;
     use foundry_sdk::payload::{ProjectSupplyChainScan, SupplyChainFinding, SuppressedFinding};
 
     use super::*;
@@ -609,7 +610,7 @@ mod tests {
 
     #[tokio::test]
     async fn dry_run_skips_file_write() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let block = WriteSupplyChainDigest::new(dir.path());
         let p = payload(vec![project_with_findings(
             "alpha",
@@ -619,12 +620,12 @@ mod tests {
         let out: SupplyChainScanCompletedPayload = result.events[0].parse_payload().unwrap();
         assert!(out.success);
         assert!(out.digest_path.is_none());
-        assert!(!today_path(dir.path()).exists(), "dry-run must not write the file");
+        assert!(!today_path(dir.path()).present(), "dry-run must not write the file");
     }
 
     #[tokio::test]
     async fn full_throttle_writes_dated_file() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let block = WriteSupplyChainDigest::new(dir.path());
         let p = payload(vec![project_with_findings(
             "alpha",
@@ -636,16 +637,16 @@ mod tests {
         assert_eq!(out.finding_count, 1);
         let expected = today_path(dir.path());
         assert_eq!(out.digest_path.as_deref(), Some(expected.to_string_lossy().as_ref()));
-        let contents = std::fs::read_to_string(&expected).unwrap();
+        let contents = foundry_sdk::files::read_to_string(&expected).unwrap();
         assert!(contents.contains("# Supply-Chain Advisory Scan — "));
         assert!(contents.contains("`CVE-2026-1234`"));
     }
 
     #[tokio::test]
     async fn unwritable_dir_emits_failure() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let blocker = dir.path().join("blocker");
-        std::fs::write(&blocker, b"i am a file").unwrap();
+        foundry_sdk::files::write(&blocker, b"i am a file").unwrap();
         let unwritable = blocker.join("nested");
         let block = WriteSupplyChainDigest::new(&unwritable);
         let p = payload(vec![project_with_findings("alpha", vec![finding("CVE-1")])]);

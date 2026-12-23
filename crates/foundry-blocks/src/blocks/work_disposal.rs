@@ -23,6 +23,7 @@
 //! Only refs under `refs/heads/foundry-task/` and worktrees under the Foundry
 //! worktrees root are touched. A failure never fails the settlement: it is
 //! logged and recorded on the item as what was left.
+use foundry_sdk::files::FileProbe as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
@@ -285,14 +286,14 @@ pub(super) async fn remove_worktree(
     worktree: &Path,
     worktrees_root: &Path,
 ) -> Result<()> {
-    let root = std::fs::canonicalize(worktrees_root)
+    let root = foundry_sdk::files::canonicalize(worktrees_root)
         .map_err(|error| anyhow::anyhow!("worktrees root {}: {error}", worktrees_root.display()))?;
-    let resolved = match std::fs::canonicalize(worktree) {
+    let resolved = match foundry_sdk::files::canonicalize(worktree) {
         Ok(resolved) => resolved,
         // An absent directory is resolved through its parent, so a registration
         // git still holds for it is removed too.
         Err(_) => match (worktree.parent(), worktree.file_name()) {
-            (Some(parent), Some(name)) => match std::fs::canonicalize(parent) {
+            (Some(parent), Some(name)) => match foundry_sdk::files::canonicalize(parent) {
                 Ok(parent) => parent.join(name),
                 Err(_) => return Ok(()),
             },
@@ -310,7 +311,7 @@ pub(super) async fn remove_worktree(
         .split('\0')
         .filter_map(|line| line.strip_prefix("worktree "))
         .any(|path| {
-            std::fs::canonicalize(path)
+            foundry_sdk::files::canonicalize(path)
                 .map_or_else(|_| Path::new(path) == resolved, |p| p == resolved)
         });
     let text = resolved.to_string_lossy().to_string();
@@ -318,9 +319,9 @@ pub(super) async fn remove_worktree(
         // Owner removal: disposal of a settled item's worktree.
         git(checkout, &["worktree", "remove", "--force", &text]).await?;
     }
-    if resolved.exists() {
+    if resolved.present() {
         let target = resolved.clone();
-        tokio::task::spawn_blocking(move || std::fs::remove_dir_all(target)).await??;
+        tokio::task::spawn_blocking(move || foundry_sdk::files::remove_dir_all(target)).await??;
     }
     Ok(())
 }
@@ -475,7 +476,7 @@ async fn common_directory(project: &ProjectEntry) -> Result<PathBuf> {
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )
     .await?;
-    Ok(std::fs::canonicalize(directory)?)
+    Ok(foundry_sdk::files::canonicalize(directory)?)
 }
 
 /// Registered projects that share `project`'s repository: the same registry
@@ -663,7 +664,7 @@ mod tests {
     {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("checkout");
-        std::fs::create_dir(&path).unwrap();
+        foundry_sdk::files::create_dir(&path).unwrap();
         git(&path, &["init", "-b", "main"]).await.unwrap();
         git(&path, &["config", "user.name", "Test"]).await.unwrap();
         git(&path, &["config", "user.email", "test@example.com"]).await.unwrap();
@@ -713,7 +714,7 @@ mod tests {
     /// The Foundry worktrees root of a fixture's ledger.
     fn worktrees_root(ledger: &Path) -> PathBuf {
         let root = ledger.parent().unwrap().join("worktrees");
-        std::fs::create_dir_all(&root).unwrap();
+        foundry_sdk::files::create_dir_all(&root).unwrap();
         root
     }
 
@@ -812,7 +813,7 @@ mod tests {
         let item_id = item.id.clone();
         let writer = tokio::spawn(async move {
             tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                while !origin.join("cleanup-ready").exists() {
+                while !origin.join("cleanup-ready").present() {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
             })
@@ -827,7 +828,7 @@ mod tests {
             let current = store.items.iter_mut().find(|item| item.id == item_id).unwrap();
             current.reason = "concurrent ledger update".into();
             store.save(&writer_ledger).unwrap();
-            std::fs::write(origin.join("cleanup-release"), "release").unwrap();
+            foundry_sdk::files::write(origin.join("cleanup-release"), "release").unwrap();
         });
         cleanup(&ledger, Some(&registry), &mut item).await;
         writer.await.unwrap();
@@ -881,7 +882,7 @@ mod tests {
         save(&ledger, &item);
         cleanup(&ledger, Some(&registry), &mut item).await;
         assert!(!item.disposition.as_ref().unwrap().branch_cleanup[0].deleted);
-        std::fs::write(worktree.join("new"), "unlanded").unwrap();
+        foundry_sdk::files::write(worktree.join("new"), "unlanded").unwrap();
         git(&worktree, &["add", "new"]).await.unwrap();
         git(&worktree, &["commit", "-m", "unlanded"]).await.unwrap();
         // Test fixture owns the worktree it created.
@@ -1111,7 +1112,7 @@ mod tests {
     /// checkout on `main`.
     async fn commit_on(path: &Path, branch: &str, start: &str, file: &str) {
         git(path, &["checkout", "-q", "-b", branch, start]).await.unwrap();
-        std::fs::write(path.join(file), file).unwrap();
+        foundry_sdk::files::write(path.join(file), file).unwrap();
         git(path, &["add", file]).await.unwrap();
         git(path, &["commit", "-q", "-m", file]).await.unwrap();
         git(path, &["checkout", "-q", "main"]).await.unwrap();
@@ -1121,11 +1122,11 @@ mod tests {
     /// with an untracked file so only a forced removal takes it.
     async fn foundry_worktree(ledger: &Path, checkout: &Path, branch: &str) -> PathBuf {
         let worktree = worktrees_root(ledger).join("test").join(branch.replace('/', "-"));
-        std::fs::create_dir_all(worktree.parent().unwrap()).unwrap();
+        foundry_sdk::files::create_dir_all(worktree.parent().unwrap()).unwrap();
         git(checkout, &["worktree", "add", "-q", worktree.to_str().unwrap(), branch])
             .await
             .unwrap();
-        std::fs::write(worktree.join("scratch.txt"), "left by the agent").unwrap();
+        foundry_sdk::files::write(worktree.join("scratch.txt"), "left by the agent").unwrap();
         worktree
     }
 
@@ -1176,7 +1177,7 @@ mod tests {
 
         cleanup(&ledger, Some(&registry), &mut item).await;
 
-        assert!(!worktree.exists(), "the landed worktree is removed");
+        assert!(!worktree.present(), "the landed worktree is removed");
         assert!(!git(path, &["worktree", "list"]).await.unwrap().contains("foundry-task/owned"));
         assert!(!local(path, "foundry-task/owned").await);
         let d = item.disposition.as_ref().unwrap();
@@ -1224,7 +1225,7 @@ mod tests {
 
         cleanup(&ledger, Some(&registry), &mut item).await;
 
-        assert!(!worktree.exists());
+        assert!(!worktree.present());
         assert!(!local(path, "foundry-task/cancelled").await);
         assert!(!on_origin(path, "foundry-task/cancelled").await);
         assert!(local(path, "feature/kept").await, "a non-Foundry branch is never touched");
@@ -1256,7 +1257,7 @@ mod tests {
 
         cleanup(&ledger, Some(&registry), &mut item).await;
 
-        assert!(outside.exists());
+        assert!(outside.present());
         let d = item.disposition.as_ref().unwrap();
         assert_eq!(d.worktree_removed, Some(false));
         assert!(
@@ -1406,7 +1407,7 @@ mod tests {
         .await;
 
         assert_eq!(item, before);
-        assert!(worktree.exists());
+        assert!(worktree.present());
         assert!(local(path, "foundry-task/owned").await);
     }
 
@@ -1451,7 +1452,7 @@ mod tests {
         let result = block.execute(&trigger).await.unwrap();
 
         assert!(result.success);
-        assert!(!worktree.exists());
+        assert!(!worktree.present());
         assert!(!local(path, "foundry-task/preserved").await);
         assert!(!on_origin(path, "foundry-task/preserved").await);
         assert_eq!(result.events.len(), 1);

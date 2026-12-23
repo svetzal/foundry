@@ -307,11 +307,12 @@ async fn untracked_diff(shell: &dyn ShellGateway, dir: &Path) -> String {
         .filter(|name| !name.is_empty())
         .filter_map(|name| {
             let path = dir.join(name);
-            let small = std::fs::metadata(&path)
+            let small = foundry_sdk::files::metadata(&path)
                 .is_ok_and(|m| m.is_file() && m.len() <= MAX_UNTRACKED_BYTES);
             // Best-effort: an unreadable or non-UTF-8 file cannot hold a
             // suppression entry the parsers recognise.
-            let contents = small.then(|| std::fs::read_to_string(&path).ok()).flatten()?;
+            let contents =
+                small.then(|| foundry_sdk::files::read_to_string(&path).ok()).flatten()?;
             Some((name.to_string(), contents))
         })
         .collect();
@@ -369,7 +370,7 @@ pub(crate) async fn run_suppressions(
     let mut found = added_suppressions(&diff);
     let package_json = project_path.join("package.json");
     if diff.contains("package.json")
-        && let Ok(after) = std::fs::read_to_string(&package_json)
+        && let Ok(after) = foundry_sdk::files::read_to_string(&package_json)
     {
         let spec = format!("{base}:package.json");
         let before = git_output(shell, project_path, &["show", &spec]).await;
@@ -408,7 +409,7 @@ mod tests {
     async fn an_untracked_suppression_file_is_caught() {
         let repo = crate::blocks::test_helpers::git_repo::repo();
         let head = crate::blocks::test_helpers::git_repo::git(&repo.work, &["rev-parse", "HEAD"]);
-        std::fs::write(
+        foundry_sdk::files::write(
             repo.work.join(".supply-chain-allow.json"),
             "[{\"cve\": \"CVE-2026-64941\", \"reason\": \"no fix\"}]\n",
         )
@@ -519,14 +520,14 @@ diff --git a/mix.exs b/mix.exs
 
         let repo = repo();
         let head = git(&repo.work, &["rev-parse", "HEAD"]);
-        std::fs::create_dir_all(repo.work.join("evidence/cycle-9")).unwrap();
+        foundry_sdk::files::create_dir_all(repo.work.join("evidence/cycle-9")).unwrap();
         commit(
             &repo.work,
             "evidence/cycle-9/controller.stdout.log",
             &quoted_rejection(),
             "evidence: cycle 9",
         );
-        std::fs::write(
+        foundry_sdk::files::write(
             repo.work.join("BRIEF.md"),
             "Never add --ignore-vuln or cargo audit --ignore.\n",
         )

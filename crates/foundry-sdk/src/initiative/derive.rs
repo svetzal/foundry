@@ -66,27 +66,55 @@ pub async fn derive(
     Ok(initiative)
 }
 
+/// Where a repository may commit its intent projection, in the order Foundry
+/// prefers them.
+const PROJECTION_PATHS: [&str; 3] = [
+    ".et/projection.json",
+    ".alloy/projections/et.json",
+    ".alloy/projections/epilogue.json",
+];
+
+/// The projection `git show HEAD:<path>` printed, or `None` when the commit
+/// holds no such file.
+fn committed_projection(
+    path: &str,
+    found: bool,
+    stdout: &[u8],
+) -> Result<Option<IntentProjection>, InitiativeError> {
+    if !found {
+        return Ok(None);
+    }
+    serde_json::from_slice(stdout).map(Some).map_err(|e| {
+        InitiativeError::Invalid(format!("invalid committed intent projection '{path}': {e}"))
+    })
+}
+
+/// The entities `et list <kind>` printed. `failure` is its exit status when it
+/// did not succeed.
+fn listed_entities<T: serde::de::DeserializeOwned>(
+    kind: &str,
+    failure: Option<&str>,
+    stdout: &[u8],
+) -> Result<Vec<T>, InitiativeError> {
+    if let Some(status) = failure {
+        return Err(InitiativeError::Persistence(format!("et list {kind} failed ({status})")));
+    }
+    serde_json::from_slice(stdout)
+        .map_err(|e| InitiativeError::Invalid(format!("invalid et {kind} JSON: {e}")))
+}
+
 /// Read current intent without changing Tracker state or exposing its credentials.
 pub async fn read_projection(repo: &Path) -> Result<IntentProjection, InitiativeError> {
     let mut projection = None;
-    for path in [
-        ".et/projection.json",
-        ".alloy/projections/et.json",
-        ".alloy/projections/epilogue.json",
-    ] {
+    for path in PROJECTION_PATHS {
         let output = Command::new("git")
             .args(["show", &format!("HEAD:{path}")])
             .current_dir(repo)
             .output()
             .await
             .map_err(|e| InitiativeError::Persistence(format!("inspect intent projection: {e}")))?;
-        if output.status.success() {
-            projection =
-                Some(serde_json::from_slice::<IntentProjection>(&output.stdout).map_err(|e| {
-                    InitiativeError::Invalid(format!(
-                        "invalid committed intent projection '{path}': {e}"
-                    ))
-                })?);
+        projection = committed_projection(path, output.status.success(), &output.stdout)?;
+        if projection.is_some() {
             break;
         }
     }
@@ -111,14 +139,8 @@ async fn read_entities<T: serde::de::DeserializeOwned>(
         .output()
         .await
         .map_err(|e| InitiativeError::Persistence(format!("read et {kind}: {e}")))?;
-    if !output.status.success() {
-        return Err(InitiativeError::Persistence(format!(
-            "et list {kind} failed ({})",
-            output.status
-        )));
-    }
-    serde_json::from_slice(&output.stdout)
-        .map_err(|e| InitiativeError::Invalid(format!("invalid et {kind} JSON: {e}")))
+    let failure = (!output.status.success()).then(|| output.status.to_string());
+    listed_entities(kind, failure.as_deref(), &output.stdout)
 }
 
 fn parse_reference(from: &str) -> Result<Vec<&str>, InitiativeError> {
@@ -315,6 +337,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "integration: real git"]
     async fn committed_projection_is_used_even_without_et_configuration() {
         let repo = tempfile::tempdir().unwrap();
         for args in [
@@ -333,8 +356,8 @@ mod tests {
                     .success()
             );
         }
-        std::fs::create_dir(repo.path().join(".et")).unwrap();
-        std::fs::write(
+        crate::files::create_dir(repo.path().join(".et")).unwrap();
+        crate::files::write(
             repo.path().join(".et/projection.json"),
             serde_json::to_vec(&projection()).unwrap(),
         )
@@ -360,7 +383,8 @@ mod tests {
                 .success()
         );
         // An uncommitted edit must not alter the committed source of intent.
-        std::fs::write(repo.path().join(".et/projection.json"), "invalid working tree").unwrap();
+        crate::files::write(repo.path().join(".et/projection.json"), "invalid working tree")
+            .unwrap();
         assert_eq!(
             derive(repo.path(), "et:goal:outcome", vec!["p".into()])
                 .await
@@ -368,6 +392,40 @@ mod tests {
                 .members
                 .len(),
             3
+        );
+    }
+
+    #[test]
+    fn a_commit_without_the_file_has_no_projection_and_the_next_path_is_tried() {
+        assert!(
+            committed_projection(PROJECTION_PATHS[0], false, b"fatal: no path")
+                .unwrap()
+                .is_none()
+        );
+        let text = serde_json::to_vec(&projection()).unwrap();
+        let found = committed_projection(PROJECTION_PATHS[1], true, &text).unwrap().unwrap();
+        assert_eq!(serde_json::to_vec(&found).unwrap(), text);
+    }
+
+    #[test]
+    fn a_malformed_committed_projection_is_an_error_naming_its_path() {
+        let error = committed_projection(".et/projection.json", true, b"not json").unwrap_err();
+        assert!(
+            matches!(&error, InitiativeError::Invalid(text) if text.contains(".et/projection.json"))
+        );
+    }
+
+    #[test]
+    fn a_failed_et_listing_is_an_error_and_never_an_empty_list() {
+        let failed = listed_entities::<serde_json::Value>("goals", Some("exit status: 2"), b"[]");
+        assert!(matches!(
+            failed,
+            Err(InitiativeError::Persistence(text)) if text == "et list goals failed (exit status: 2)"
+        ));
+        assert!(listed_entities::<serde_json::Value>("goals", None, b"{").is_err());
+        assert_eq!(
+            listed_entities::<serde_json::Value>("goals", None, b"[]").unwrap(),
+            Vec::<serde_json::Value>::new()
         );
     }
 }

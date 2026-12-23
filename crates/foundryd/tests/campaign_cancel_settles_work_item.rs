@@ -17,6 +17,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/in_process.rs"]
+mod in_process;
+
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
@@ -38,18 +41,12 @@ use foundry_sdk::work_item::{
     WorkItem, WorkItemKind, WorkItemSpec, WorkItemState, WorkItemStore, WorkLane,
 };
 use foundryd::{
-    proto::{
-        CancelCampaignRequest, EmitRequest, GetWorkItemRequest, foundry_client::FoundryClient,
-        foundry_server::FoundryServer,
-    },
+    proto::{CancelCampaignRequest, EmitRequest, GetWorkItemRequest},
     service::{FoundryService, RuntimeContext, StoreConfig},
     trace_store::TraceStore,
     workflow_tracker::WorkflowTracker,
 };
-use tempfile::TempDir;
 use tokio::sync::{Notify, broadcast};
-use tokio_stream::wrappers::TcpListenerStream;
-use tonic::transport::Server;
 
 const CAMPAIGN: &str = "cancel-ledger-campaign";
 const PROJECT: &str = "cancel-ledger-project";
@@ -96,7 +93,7 @@ struct Harness {
     work_items_path: PathBuf,
     campaigns_path: PathBuf,
     /// Held so the temporary directory outlives the test.
-    _tmp: TempDir,
+    _tmp: foundry_sdk::test_support::MemoryDir,
 }
 
 fn registry_with_project(path: &Path) -> Arc<RwLock<Registry>> {
@@ -128,7 +125,7 @@ fn registry_with_project(path: &Path) -> Arc<RwLock<Registry>> {
 /// campaign, so disposal issues no commands at all, and a fake makes that
 /// assertable rather than merely likely.
 fn make_harness(work_items_path: Option<PathBuf>) -> Harness {
-    let tmp = tempfile::tempdir().expect("tempdir");
+    let tmp = foundry_sdk::test_support::MemoryDir::new();
     let events_dir = tmp.path().join("events");
     let campaigns_path = tmp.path().join("campaigns.json");
     let work_items_path = work_items_path.unwrap_or_else(|| tmp.path().join("work-items.json"));
@@ -262,18 +259,8 @@ fn cancel(terminate_now: bool, discard_work: bool) -> CancelCampaignRequest {
     }
 }
 
-async fn start_server(service: FoundryService) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let port = listener.local_addr().expect("local addr").port();
-    tokio::spawn(async move {
-        Server::builder()
-            .add_service(FoundryServer::new(service))
-            .serve_with_incoming(TcpListenerStream::new(listener))
-            .await
-            .expect("gRPC server error");
-    });
-    tokio::task::yield_now().await;
-    format!("http://127.0.0.1:{port}")
+fn start_server(service: FoundryService) -> String {
+    in_process::serve(service)
 }
 
 async fn wait_for<F: Fn() -> bool>(label: &str, condition: F) -> bool {
@@ -320,7 +307,7 @@ async fn wait_for_cancelled_events(rx: &mut broadcast::Receiver<Event>) -> Vec<E
 /// Force the ledger-visible/event-not-yet-broadcast window that failed in CI.
 #[tokio::test(start_paused = true)]
 async fn cancellation_observation_waits_for_delayed_broadcast_after_settlement() {
-    let tmp = tempfile::tempdir().expect("tempdir");
+    let tmp = foundry_sdk::test_support::MemoryDir::new();
     let ledger = tmp.path().join("work-items.json");
     let id = seed_running_cycle(&ledger, TRACE);
     let mut store = WorkItemStore::load(&ledger).expect("load ledger");
@@ -378,8 +365,8 @@ async fn cancel_now_settles_the_aborted_cycles_item_cancelled_and_records_the_ev
     let ledger = harness.work_items_path.clone();
     let events_dir = harness.events_dir.clone();
 
-    let addr = start_server(harness.service).await;
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let addr = start_server(harness.service);
+    let mut client = in_process::connect(addr);
     client.emit(campaign_root(TRACE)).await.expect("emit the campaign root");
 
     let response = client
@@ -444,10 +431,10 @@ async fn cancel_now_settles_the_aborted_cycles_item_cancelled_and_records_the_ev
 }
 
 fn logged(events_dir: &Path) -> String {
-    std::fs::read_dir(events_dir)
+    foundry_sdk::files::read_dir(events_dir)
         .map(|entries| {
             entries
-                .filter_map(|entry| std::fs::read_to_string(entry.ok()?.path()).ok())
+                .filter_map(|entry| foundry_sdk::files::read_to_string(entry.ok()?.path()).ok())
                 .collect::<String>()
         })
         .unwrap_or_default()
@@ -462,8 +449,8 @@ async fn cancel_now_with_discard_work_settles_the_item_too() {
     let item_id = seed_running_cycle(&harness.work_items_path, TRACE);
     let ledger = harness.work_items_path.clone();
 
-    let addr = start_server(harness.service).await;
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let addr = start_server(harness.service);
+    let mut client = in_process::connect(addr);
     client.emit(campaign_root(TRACE)).await.expect("emit the campaign root");
     client
         .cancel_campaign(cancel(true, true))
@@ -491,15 +478,19 @@ async fn a_graceful_cancel_changes_no_item_and_records_no_cancellation() {
     seed_campaign(&harness.campaigns_path, CampaignStatus::Active);
     let item_id = seed_running_cycle(&harness.work_items_path, TRACE);
     let ledger = harness.work_items_path.clone();
-    let before = std::fs::read(&ledger).unwrap();
+    let before = foundry_sdk::files::read(&ledger).unwrap();
 
-    let addr = start_server(harness.service).await;
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let addr = start_server(harness.service);
+    let mut client = in_process::connect(addr);
     client.emit(campaign_root(TRACE)).await.expect("emit the campaign root");
     client.cancel_campaign(cancel(false, false)).await.expect("cancel must succeed");
 
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(std::fs::read(&ledger).unwrap(), before, "the ledger file is byte-identical");
+    assert_eq!(
+        foundry_sdk::files::read(&ledger).unwrap(),
+        before,
+        "the ledger file is byte-identical"
+    );
     assert_eq!(item_state(&ledger, &item_id), WorkItemState::Running);
     assert!(
         cancelled_events(&mut harness.events).is_empty(),
@@ -549,8 +540,8 @@ async fn a_cancellation_also_cancels_the_campaigns_queued_cycles() {
         let queued_id = seed_queued_cycle(&harness.work_items_path);
         let ledger = harness.work_items_path.clone();
 
-        let addr = start_server(harness.service).await;
-        let mut client = FoundryClient::connect(addr).await.expect("connect");
+        let addr = start_server(harness.service);
+        let mut client = in_process::connect(addr);
         client.emit(campaign_root(TRACE)).await.expect("emit the campaign root");
         client
             .cancel_campaign(cancel(terminate_now, false))
@@ -594,10 +585,10 @@ async fn a_cancellation_whose_trace_matches_no_running_item_changes_nothing() {
     seed_campaign(&harness.campaigns_path, CampaignStatus::Active);
     let item_id = seed_running_cycle(&harness.work_items_path, &"d".repeat(32));
     let ledger = harness.work_items_path.clone();
-    let before = std::fs::read(&ledger).unwrap();
+    let before = foundry_sdk::files::read(&ledger).unwrap();
 
-    let addr = start_server(harness.service).await;
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let addr = start_server(harness.service);
+    let mut client = in_process::connect(addr);
     client.emit(campaign_root(TRACE)).await.expect("emit the campaign root");
     client
         .cancel_campaign(cancel(true, false))
@@ -605,7 +596,11 @@ async fn a_cancellation_whose_trace_matches_no_running_item_changes_nothing() {
         .expect("cancel --now must succeed");
 
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(std::fs::read(&ledger).unwrap(), before, "the ledger file is byte-identical");
+    assert_eq!(
+        foundry_sdk::files::read(&ledger).unwrap(),
+        before,
+        "the ledger file is byte-identical"
+    );
     assert_eq!(item_state(&ledger, &item_id), WorkItemState::Running);
     assert!(
         cancelled_events(&mut harness.events).is_empty(),
@@ -622,10 +617,10 @@ async fn an_already_cancelled_campaign_changes_no_item() {
     seed_campaign(&harness.campaigns_path, CampaignStatus::Cancelled);
     let item_id = seed_running_cycle(&harness.work_items_path, TRACE);
     let ledger = harness.work_items_path.clone();
-    let before = std::fs::read(&ledger).unwrap();
+    let before = foundry_sdk::files::read(&ledger).unwrap();
 
-    let addr = start_server(harness.service).await;
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let addr = start_server(harness.service);
+    let mut client = in_process::connect(addr);
     let response = client
         .cancel_campaign(cancel(true, false))
         .await
@@ -635,7 +630,11 @@ async fn an_already_cancelled_campaign_changes_no_item() {
     assert!(response.event_id.is_empty(), "a no-op emits no terminal event");
 
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(std::fs::read(&ledger).unwrap(), before, "the ledger file is byte-identical");
+    assert_eq!(
+        foundry_sdk::files::read(&ledger).unwrap(),
+        before,
+        "the ledger file is byte-identical"
+    );
     assert_eq!(item_state(&ledger, &item_id), WorkItemState::Running);
     assert!(
         cancelled_events(&mut harness.events).is_empty(),
@@ -649,17 +648,17 @@ async fn an_already_cancelled_campaign_changes_no_item() {
 /// `CampaignCancelled`.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unwritable_ledger_never_fails_the_cancellation() {
-    let unwritable = tempfile::tempdir().expect("tempdir");
+    let unwritable = foundry_sdk::test_support::MemoryDir::new();
     // A directory where the ledger file should be: neither readable as JSON nor
     // replaceable by a rename.
     let path = unwritable.path().join("work-items.json");
-    std::fs::create_dir(&path).expect("create the blocking directory");
+    foundry_sdk::files::create_dir(&path).expect("create the blocking directory");
 
     let mut harness = make_harness(Some(path));
     seed_campaign(&harness.campaigns_path, CampaignStatus::Active);
 
-    let addr = start_server(harness.service).await;
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let addr = start_server(harness.service);
+    let mut client = in_process::connect(addr);
     client.emit(campaign_root(TRACE)).await.expect("emit the campaign root");
 
     let response = client
@@ -708,8 +707,8 @@ async fn a_withdrawn_cycle_releases_its_initiative_reservation() {
     store.save(&harness.campaigns_path).unwrap();
     let campaigns = harness.campaigns_path.clone();
 
-    let addr = start_server(harness.service).await;
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let addr = start_server(harness.service);
+    let mut client = in_process::connect(addr);
     client.cancel_campaign(cancel(false, false)).await.expect("cancel must succeed");
 
     let store = CampaignStore::load(&campaigns).unwrap();

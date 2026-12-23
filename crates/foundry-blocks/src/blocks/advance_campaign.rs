@@ -1,3 +1,4 @@
+use foundry_sdk::files::FileProbe as _;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -92,14 +93,14 @@ impl FormationLocks {
 
 /// Keep normative files available without copying them into every decision.
 fn read_context_files(repo: &Path, paths: &[String]) -> anyhow::Result<String> {
-    let repo = repo.canonicalize()?;
+    let repo = repo.resolved()?;
     let mut lines = Vec::new();
     for relative in paths {
-        let path = repo.join(relative).canonicalize()?;
+        let path = repo.join(relative).resolved()?;
         if !path.starts_with(&repo) {
             anyhow::bail!("campaign context path escapes project: {relative}");
         }
-        let bytes = std::fs::metadata(&path)?.len();
+        let bytes = foundry_sdk::files::metadata(&path)?.len();
         lines.push(format!(
             "- {relative} ({bytes} bytes; read relevant contract sections before deciding)"
         ));
@@ -3187,7 +3188,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejected_model_records_environment_recovery_once() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let (store_path, registry) = staged_active_campaign(dir.path());
         let message = "The 'configured-model' model is not supported when using Codex with a ChatGPT account.";
         let agent = FakeAgentGateway::always(AgentResponse::failure_with_metadata(
@@ -3307,7 +3308,7 @@ mod tests {
 
     #[tokio::test]
     async fn blocked_on_decision_escalates_without_asking_agent() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let store_path = dir.path().join("campaigns.json");
         let mut store = CampaignStore::default();
         store
@@ -3405,7 +3406,7 @@ mod tests {
 
     #[tokio::test]
     async fn paused_campaign_records_run_without_escalating_or_advancing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let store_path = dir.path().join("campaigns.json");
         let mut store = CampaignStore::default();
         store
@@ -3496,7 +3497,7 @@ mod tests {
     /// into the store and the ops digest.
     #[tokio::test]
     async fn cancelled_campaign_records_run_without_advancing_or_completing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let store_path = dir.path().join("campaigns.json");
         let mut store = CampaignStore::default();
         store
@@ -3579,7 +3580,7 @@ mod tests {
 
     #[tokio::test]
     async fn paused_campaign_does_not_count_complete_result_that_did_not_land() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let store_path = dir.path().join("campaigns.json");
         let mut store = CampaignStore::default();
         store
@@ -3702,7 +3703,7 @@ mod tests {
     /// accumulated commits already satisfy.
     #[tokio::test]
     async fn decision_prompt_carries_accumulated_work_from_the_preserved_branch() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let store_path = dir.path().join("campaigns.json");
         let mut store = CampaignStore::default();
         store.add(campaign_for_accumulation_test()).unwrap();
@@ -3810,7 +3811,7 @@ mod tests {
 
     #[tokio::test]
     async fn decision_prompt_states_no_carry_forward_without_a_preserved_ref() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let store_path = dir.path().join("campaigns.json");
         let mut store = CampaignStore::default();
         store.add(campaign_for_accumulation_test()).unwrap();
@@ -3851,7 +3852,7 @@ mod tests {
 
     #[tokio::test]
     async fn resumed_campaign_forms_from_pending_result_and_landed_commit_ref() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let store_path = dir.path().join("campaigns.json");
         let pending = TaskRunCompletedPayload {
             project: "p".to_string(),
@@ -3933,9 +3934,9 @@ mod tests {
 
     #[tokio::test]
     async fn recorded_owner_decision_appears_in_next_formation_prompt() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let store_path = dir.path().join("campaigns.json");
-        std::fs::write(dir.path().join("CHARTER.md"), "charter").unwrap();
+        foundry_sdk::files::write(dir.path().join("CHARTER.md"), "charter").unwrap();
         let mut store = CampaignStore::default();
         store
             .add(Campaign {
@@ -4042,7 +4043,7 @@ mod tests {
     /// cycle of history, the agent had no way to see that.
     #[tokio::test]
     async fn decision_prompt_carries_every_objective_this_campaign_has_cut() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let store_path = dir.path().join("campaigns.json");
         let mut campaign = campaign_for_accumulation_test();
         campaign.objective_history = vec![
@@ -4100,7 +4101,7 @@ mod tests {
 
     #[tokio::test]
     async fn first_formation_states_that_nothing_has_been_cut_yet() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let (store_path, registry) = staged_active_campaign(dir.path());
         let agent = FakeAgentGateway::success_with(
             "```json\n{\"decision\":\"advance\",\"objective\":\"Cut the first slice.\",\"reason\":\"nothing built yet\"}\n```",
@@ -4121,7 +4122,7 @@ mod tests {
     /// formation can see both halves.
     #[tokio::test]
     async fn a_dispatched_objective_and_its_verdict_reach_the_following_formation() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let (store_path, registry) = staged_active_campaign(dir.path());
         let agent = FakeAgentGateway::sequence(vec![
             AgentResponse::success(
@@ -4186,7 +4187,7 @@ mod tests {
     /// eight of them would crowd out the repository state the decision needs.
     #[tokio::test]
     async fn a_long_objective_is_condensed_to_one_line_in_the_history() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let store_path = dir.path().join("campaigns.json");
         let mut campaign = campaign_for_accumulation_test();
         campaign.objective_history = vec![CampaignCycle {
@@ -4224,7 +4225,7 @@ mod tests {
     /// decision agent actually saw could only be guessed at from its prose.
     #[tokio::test]
     async fn advance_completed_records_the_prompt_provider_and_done_gates() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let store_path = dir.path().join("campaigns.json");
         let mut campaign = campaign_for_accumulation_test();
         campaign.agent_provider = Some("codex".to_string());
@@ -4297,14 +4298,15 @@ mod tests {
     /// checkout, so a path is all it needs — and it reads the part it wants.
     #[tokio::test]
     async fn all_context_is_listed_without_copying_document_bodies() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let repo = dir.path();
-        std::fs::write(repo.join("CHARTER.md"), "BINDING-CHARTER-WORDING").unwrap();
-        std::fs::write(repo.join("big.rs"), "fn f() { /* SOURCE-BODY */ }").unwrap();
-        std::fs::write(repo.join("AGENTS.md"), "AGENT-GUIDANCE-BODY").unwrap();
-        std::fs::write(repo.join("api.proto"), "PROTO-BODY").unwrap();
-        std::fs::create_dir_all(repo.join("book/src/guide")).unwrap();
-        std::fs::write(repo.join("book/src/guide/api.md"), "REFERENCE-GUIDE-BODY").unwrap();
+        foundry_sdk::files::write(repo.join("CHARTER.md"), "BINDING-CHARTER-WORDING").unwrap();
+        foundry_sdk::files::write(repo.join("big.rs"), "fn f() { /* SOURCE-BODY */ }").unwrap();
+        foundry_sdk::files::write(repo.join("AGENTS.md"), "AGENT-GUIDANCE-BODY").unwrap();
+        foundry_sdk::files::write(repo.join("api.proto"), "PROTO-BODY").unwrap();
+        foundry_sdk::files::create_dir_all(repo.join("book/src/guide")).unwrap();
+        foundry_sdk::files::write(repo.join("book/src/guide/api.md"), "REFERENCE-GUIDE-BODY")
+            .unwrap();
         let store_path = repo.join("campaigns.json");
         let mut campaign = campaign_for_accumulation_test();
         campaign.context_paths = [
@@ -4365,7 +4367,7 @@ mod tests {
     /// final cycle.
     #[tokio::test]
     async fn formation_is_told_not_to_restate_done_gates_as_task_evidence() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let store_path = dir.path().join("campaigns.json");
         let mut campaign = campaign_for_accumulation_test();
         campaign.done_evidence.push(DoneEvidence::Gate {
@@ -4417,7 +4419,7 @@ mod tests {
     /// from and that a command it cannot run here is no reason to escalate.
     #[tokio::test]
     async fn decision_prompt_says_the_sandbox_cannot_build_and_where_test_evidence_comes_from() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let store_path = dir.path().join("campaigns.json");
         let mut store = CampaignStore::default();
         store.add(campaign_for_accumulation_test()).unwrap();
@@ -4459,7 +4461,7 @@ mod tests {
     /// looking at.
     #[tokio::test]
     async fn a_dispatched_task_names_the_cycle_it_belongs_to() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let store_path = dir.path().join("campaigns.json");
         let mut store = CampaignStore::default();
         // Seeded at 2 completed, so this dispatch is cycle 3.
@@ -4547,7 +4549,7 @@ mod tests {
     /// nothing downstream able to recover it.
     #[tokio::test]
     async fn a_manual_advance_forwards_its_operator_origin_to_the_dispatched_cycle() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let block = origin_forwarding_block(dir.path());
 
         let result = block
@@ -4572,7 +4574,7 @@ mod tests {
     /// from "a note that says nothing".
     #[tokio::test]
     async fn a_manual_advance_without_an_origin_dispatches_no_operator_origin_key() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let block = origin_forwarding_block(dir.path());
 
         let result =
@@ -4593,7 +4595,7 @@ mod tests {
     /// carry — a preview that silently omits it misreports what the run does.
     #[test]
     fn a_dry_run_advance_previews_the_operator_origin_it_would_dispatch() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let block = origin_forwarding_block(dir.path());
 
         let with_origin = block.dry_run_events(&advance_trigger_with_origin(
@@ -4626,7 +4628,7 @@ mod tests {
     /// must not imply otherwise.
     #[tokio::test]
     async fn a_forced_decision_records_no_formation() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let store_path = dir.path().join("campaigns.json");
         let mut campaign = campaign_for_accumulation_test();
         campaign.authorized_by = None;
@@ -4851,7 +4853,7 @@ mod tests {
     /// the second, and the cycle is counted once, for the outcome applied.
     #[tokio::test]
     async fn an_edit_during_formation_reforms_without_counting_the_run_twice() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let (block, agent, store_path) =
             reforming_block(dir.path(), |campaign| campaign.mission = "edited".to_string());
         let mut landed = run_result_with(TaskVerdict::Complete);
@@ -4884,7 +4886,7 @@ mod tests {
     /// decision stored once.
     #[tokio::test]
     async fn a_decision_recorded_on_an_active_campaign_during_formation_survives_and_reforms() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let (block, agent, store_path) = reforming_block(dir.path(), |campaign| {
             campaign
                 .record_owner_decision(
@@ -4915,7 +4917,7 @@ mod tests {
     /// budget mid-formation gets the budget escalation, not a dispatch.
     #[tokio::test]
     async fn a_budget_cut_during_formation_is_enforced_on_the_reform() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let (block, agent, store_path) =
             reforming_block(dir.path(), |campaign| campaign.budget.max_cycles = 2);
 
@@ -4972,7 +4974,7 @@ mod tests {
     /// single transport failure, both times right after a landed cycle.
     #[tokio::test(start_paused = true)]
     async fn transient_decision_agent_failure_is_retried_instead_of_ending_the_campaign() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let (store_path, registry) = staged_active_campaign(dir.path());
         let agent = FakeAgentGateway::sequence(vec![
             AgentResponse::failure(""),
@@ -5002,7 +5004,7 @@ mod tests {
     /// what had failed. Every attempt now appears in the escalation.
     #[tokio::test(start_paused = true)]
     async fn exhausted_decision_agent_retries_record_recovery_with_every_attempt() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let (store_path, registry) = staged_active_campaign(dir.path());
         let agent = FakeAgentGateway::failure("");
         let block =
@@ -5030,7 +5032,7 @@ mod tests {
     /// invocations — the answer will be malformed again.
     #[tokio::test(start_paused = true)]
     async fn malformed_decision_records_recovery_without_burning_retries() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let (store_path, registry) = staged_active_campaign(dir.path());
         let agent = FakeAgentGateway::success_with("I think we should keep going.");
         let block =
@@ -5053,7 +5055,7 @@ mod tests {
     /// outside its own work.
     #[tokio::test(start_paused = true)]
     async fn open_provider_circuit_breaker_records_recovery_without_retrying() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let (store_path, registry) = staged_active_campaign(dir.path());
         let agent = FakeAgentGateway::always(AgentResponse::terminal_failure(
             AgentProvider::Claude,
@@ -5095,7 +5097,7 @@ mod tests {
     /// The same breaker text also arrives as the executor's typed verdict.
     #[tokio::test(start_paused = true)]
     async fn runner_error_records_recovery_and_keeps_preserved_work() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let (store_path, registry) = staged_active_campaign(dir.path());
         let agent = FakeAgentGateway::success();
         let block =
@@ -5198,7 +5200,7 @@ mod tests {
     /// recorded, so nobody has to act.
     #[tokio::test(start_paused = true)]
     async fn a_provider_refused_cycle_is_redispatched_without_forming_or_spending_budget() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let (store_path, registry) = campaign_at_its_last_cycle(dir.path(), 0);
         let agent = FakeAgentGateway::success();
         let block =
@@ -5247,7 +5249,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_outage_past_every_redispatch_records_runner_unavailable_and_its_recheck_dispatches()
     {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let (store_path, registry) =
             campaign_at_its_last_cycle(dir.path(), super::PROVIDER_REDISPATCH_DELAYS.len());
         let agent = FakeAgentGateway::success();
@@ -5310,7 +5312,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn runner_error_unrelated_to_provider_records_recovery() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let (store_path, registry) = staged_active_campaign(dir.path());
         let block = advance_block(
             FakeAgentGateway::success(),
@@ -5352,7 +5354,7 @@ mod tests {
     /// refused base.
     #[tokio::test(start_paused = true)]
     async fn a_refused_continuation_reaches_formation_and_the_next_cycle_starts_from_trunk() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let (store_path, registry) = staged_active_campaign(dir.path());
         let agent = FakeAgentGateway::success_with(
             "```json\n{\"decision\":\"advance\",\"objective\":\"Reapply the preserved slice onto trunk.\",\"reason\":\"refused continuation\"}\n```",
@@ -5517,7 +5519,7 @@ mod tests {
     /// why, not shown the closed ref as the base it continues from.
     #[tokio::test]
     async fn an_owner_closed_preserved_item_no_longer_carries_forward() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let (store_path, registry, item_id) = campaign_awaiting_owner_advance(dir.path(), |item| {
             close_by_owner(item, "cherry-picked onto main by hand");
         });
@@ -5542,7 +5544,7 @@ mod tests {
     /// item `landed`. The next cycle starts from trunk.
     #[tokio::test]
     async fn a_preserved_item_superseded_on_trunk_no_longer_carries_forward() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let (store_path, registry, item_id) = campaign_awaiting_owner_advance(dir.path(), |item| {
             item.settle_landed("superseded by 9f3c2e1", foundry_sdk::time::UtcDateTime::now());
         });
@@ -5563,7 +5565,7 @@ mod tests {
     /// Control: an item still `preserved` carries its work forward as before.
     #[tokio::test]
     async fn a_still_preserved_item_keeps_carrying_forward() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let (store_path, registry, _) = campaign_awaiting_owner_advance(dir.path(), |_| {});
         let agent = advance_decision_agent();
         let shell = FakeShellGateway::success();
@@ -5581,11 +5583,11 @@ mod tests {
     /// continues from the ref as it always has.
     #[tokio::test]
     async fn an_unreadable_ledger_keeps_continuing_from_the_preserved_ref() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let (store_path, registry, _) = campaign_awaiting_owner_advance(dir.path(), |item| {
             close_by_owner(item, "cherry-picked onto main by hand");
         });
-        std::fs::write(ledger_path_beside(&store_path), "{ not json").unwrap();
+        foundry_sdk::files::write(ledger_path_beside(&store_path), "{ not json").unwrap();
         let agent = advance_decision_agent();
         let block = advance_block(agent.clone(), FakeShellGateway::success(), registry, store_path);
 
@@ -5683,7 +5685,7 @@ mod tests {
     /// cycle bought nothing and what to do next.
     #[tokio::test]
     async fn an_exhausted_budget_after_a_refused_continuation_names_the_stale_ref() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let store_path = dir.path().join("campaigns.json");
         let mut store = CampaignStore::default();
         store
@@ -5794,7 +5796,7 @@ mod tests {
 
     #[test]
     fn simulate_returns_no_events_when_payload_unparseable() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let store_path = dir.path().join("campaigns.json");
         let registry =
             super::super::test_helpers::registry_with_project("p", dir.path().to_str().unwrap());
@@ -5819,9 +5821,9 @@ mod tests {
 
     #[test]
     fn simulate_returns_no_events_when_store_corrupt() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let store_path = dir.path().join("campaigns.json");
-        std::fs::write(&store_path, "not valid json{{{").unwrap();
+        foundry_sdk::files::write(&store_path, "not valid json{{{").unwrap();
         let registry =
             super::super::test_helpers::registry_with_project("p", dir.path().to_str().unwrap());
         let block = advance_block(
@@ -5851,7 +5853,7 @@ mod tests {
     }
     #[tokio::test]
     async fn exhausted_defect_invokes_neither_agent_nor_gates() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let (store_path, registry) = staged_active_campaign(dir.path());
         let mut store = CampaignStore::load(&store_path).unwrap();
         let campaign = &mut store.campaigns[0];
@@ -5886,7 +5888,7 @@ mod tests {
 
     #[tokio::test]
     async fn prompt_budget_rejects_before_agent_invocation() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let (store_path, registry) = staged_active_campaign(dir.path());
         let mut store = CampaignStore::load(&store_path).unwrap();
         store.campaigns[0].budget.stages.formation_prompt_bytes = 128;
@@ -5916,7 +5918,7 @@ mod tests {
     /// stream must not stop every later advance at the formation budget.
     #[tokio::test]
     async fn an_oversized_stored_summary_still_forms_within_the_default_budget() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let (store_path, registry) = staged_active_campaign(dir.path());
         let agent = FakeAgentGateway::success_with(
             "```json\n{\"decision\":\"advance\",\"objective\":\"Land the preserved work.\",\"reason\":\"push lost its connection\"}\n```",
@@ -5974,7 +5976,7 @@ mod tests {
 
     #[tokio::test]
     async fn exhausted_campaign_retains_result_through_extension_and_resume() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let (store_path, registry) = staged_active_campaign(dir.path());
         let mut store = CampaignStore::load(&store_path).unwrap();
         store.campaigns[0].cycles_completed = 1;

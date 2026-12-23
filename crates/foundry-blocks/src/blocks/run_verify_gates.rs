@@ -267,8 +267,8 @@ mod tests {
 
     #[tokio::test]
     async fn passes_when_all_gates_succeed() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(
             dir.path().join(".hone-gates.json"),
             r#"{"gates":[{"name":"fmt","command":"cargo fmt --check","required":true}]}"#,
         )
@@ -291,8 +291,8 @@ mod tests {
 
     #[tokio::test]
     async fn fails_when_gate_fails() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(
             dir.path().join(".hone-gates.json"),
             r#"{"gates":[{"name":"test","command":"cargo test","required":true}]}"#,
         )
@@ -346,8 +346,8 @@ mod tests {
 
     #[tokio::test]
     async fn includes_retry_count_from_payload() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(
             dir.path().join(".hone-gates.json"),
             r#"{"gates":[{"name":"fmt","command":"cargo fmt --check","required":true}]}"#,
         )
@@ -366,7 +366,7 @@ mod tests {
 
     #[tokio::test]
     async fn no_gates_file_emits_success() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         // No .hone-gates.json written
 
         let shell = FakeShellGateway::success();
@@ -383,9 +383,9 @@ mod tests {
 
     #[tokio::test]
     async fn upstream_failure_short_circuits_to_failed_verification() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         // Even with a gate file present, we should not run gates if upstream failed
-        std::fs::write(
+        foundry_sdk::files::write(
             dir.path().join(".hone-gates.json"),
             r#"{"gates":[{"name":"fmt","command":"cargo fmt --check","required":true}]}"#,
         )
@@ -418,8 +418,8 @@ mod tests {
 
     #[tokio::test]
     async fn terminal_upstream_failure_propagates_failure_metadata() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(
             dir.path().join(".hone-gates.json"),
             r#"{"gates":[{"name":"fmt","command":"cargo fmt --check","required":true}]}"#,
         )
@@ -444,7 +444,7 @@ mod tests {
     /// failed afterwards (iterate's silent no-op) carries none.
     #[tokio::test]
     async fn a_failed_session_is_forwarded_and_a_silent_no_op_is_not() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());
         let block = RunVerifyGates::with_shell(FakeShellGateway::success(), registry);
@@ -486,8 +486,8 @@ mod tests {
 
     #[tokio::test]
     async fn upstream_success_runs_gates_normally() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(
             dir.path().join(".hone-gates.json"),
             r#"{"gates":[{"name":"fmt","command":"cargo fmt --check","required":true}]}"#,
         )

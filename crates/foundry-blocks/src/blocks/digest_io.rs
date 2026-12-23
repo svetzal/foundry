@@ -8,7 +8,6 @@
 //! to the module-local `write()` function.
 
 use std::fmt::Write as _;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use foundry_sdk::event::EventType;
@@ -18,17 +17,13 @@ use foundry_sdk::throttle::Throttle;
 /// Atomically write `content` to `target`: create `dir` if absent, write to a
 /// sibling `.{name}.tmp` file, fsync, then rename into place.
 pub(crate) fn write_atomic(dir: &Path, target: &Path, content: &str) -> anyhow::Result<()> {
-    std::fs::create_dir_all(dir)?;
+    foundry_sdk::files::create_dir_all(dir)?;
     let mut tmp = target.to_path_buf();
     let file_name = target.file_name().and_then(|n| n.to_str()).unwrap_or("digest.md");
     tmp.set_file_name(format!(".{file_name}.tmp"));
 
-    {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(content.as_bytes())?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, target)?;
+    foundry_sdk::files::write_synced(&tmp, content)?;
+    foundry_sdk::files::rename(&tmp, target)?;
     Ok(())
 }
 
@@ -149,6 +144,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use foundry_sdk::files::FileProbe as _;
 
     #[test]
     fn plural_returns_empty_for_singular_and_s_for_plural() {
@@ -183,36 +179,36 @@ mod tests {
 
     #[test]
     fn write_atomic_creates_dir_writes_content_and_leaves_no_tmp() {
-        let base = tempfile::tempdir().unwrap();
+        let base = foundry_sdk::test_support::MemoryDir::new();
         let dir = base.path().join("sub");
         let target = dir.join("2026-06-14.md");
 
         write_atomic(&dir, &target, "hello world").unwrap();
 
-        assert!(target.exists(), "target file must exist after write");
-        let content = std::fs::read_to_string(&target).unwrap();
+        assert!(target.present(), "target file must exist after write");
+        let content = foundry_sdk::files::read_to_string(&target).unwrap();
         assert_eq!(content, "hello world");
 
         let tmp = dir.join(".2026-06-14.md.tmp");
-        assert!(!tmp.exists(), "tmp file must not remain after rename");
+        assert!(!tmp.present(), "tmp file must not remain after rename");
     }
 
     #[test]
     fn write_atomic_overwrites_existing_target() {
-        let base = tempfile::tempdir().unwrap();
+        let base = foundry_sdk::test_support::MemoryDir::new();
         let dir = base.path().to_path_buf();
         let target = dir.join("digest.md");
-        std::fs::write(&target, b"old").unwrap();
+        foundry_sdk::files::write(&target, b"old").unwrap();
 
         write_atomic(&dir, &target, "new").unwrap();
 
-        let content = std::fs::read_to_string(&target).unwrap();
+        let content = foundry_sdk::files::read_to_string(&target).unwrap();
         assert_eq!(content, "new");
     }
 
     #[test]
     fn today_dated_path_returns_consistent_date_and_path() {
-        let base = tempfile::tempdir().unwrap();
+        let base = foundry_sdk::test_support::MemoryDir::new();
         let dir = base.path();
         let (date, path) = today_dated_path(dir);
         assert!(path.ends_with(format!("{date}.md")), "path must use the returned date string");
@@ -222,7 +218,7 @@ mod tests {
 
     #[test]
     fn write_digest_and_emit_full_throttle_writes_file() {
-        let base = tempfile::tempdir().unwrap();
+        let base = foundry_sdk::test_support::MemoryDir::new();
         let dir = base.path();
         let (date, expected_path) = today_dated_path(dir);
         let rendered = format!("# Test Digest — {date}\n");
@@ -242,13 +238,13 @@ mod tests {
         .unwrap();
 
         assert!(result.success);
-        assert!(expected_path.exists(), "file must be written on full throttle");
-        assert_eq!(std::fs::read_to_string(&expected_path).unwrap(), rendered);
+        assert!(expected_path.present(), "file must be written on full throttle");
+        assert_eq!(foundry_sdk::files::read_to_string(&expected_path).unwrap(), rendered);
     }
 
     #[test]
     fn write_digest_and_emit_dry_run_skips_write() {
-        let base = tempfile::tempdir().unwrap();
+        let base = foundry_sdk::test_support::MemoryDir::new();
         let dir = base.path();
         let (date, expected_path) = today_dated_path(dir);
         let rendered = format!("# Test Digest — {date}\n");
@@ -268,14 +264,14 @@ mod tests {
         .unwrap();
 
         assert!(result.success, "dry-run must still report success");
-        assert!(!expected_path.exists(), "dry-run must not write the file");
+        assert!(!expected_path.present(), "dry-run must not write the file");
     }
 
     #[test]
     fn write_digest_and_emit_unwritable_dir_emits_failure() {
-        let base = tempfile::tempdir().unwrap();
+        let base = foundry_sdk::test_support::MemoryDir::new();
         let blocker = base.path().join("blocker");
-        std::fs::write(&blocker, b"i am a file").unwrap();
+        foundry_sdk::files::write(&blocker, b"i am a file").unwrap();
         let unwritable = blocker.join("nested");
 
         let result = write_digest_and_emit(

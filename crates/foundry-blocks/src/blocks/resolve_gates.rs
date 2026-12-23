@@ -229,8 +229,8 @@ mod tests {
 
     #[tokio::test]
     async fn resolves_gates_from_file_on_charter_check_completed() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(
             dir.path().join(".hone-gates.json"),
             r#"{"gates":[{"name":"fmt","command":"cargo fmt --check","required":true}]}"#,
         )
@@ -259,8 +259,8 @@ mod tests {
 
     #[tokio::test]
     async fn charter_check_failed_emits_terminal_failure() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(
             dir.path().join(".hone-gates.json"),
             r#"{"gates":[{"name":"fmt","command":"cargo fmt --check","required":true}]}"#,
         )
@@ -286,8 +286,8 @@ mod tests {
 
     #[tokio::test]
     async fn malformed_charter_check_payload_is_distinguishable_from_genuine_failure() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(
             dir.path().join(".hone-gates.json"),
             r#"{"gates":[{"name":"fmt","command":"cargo fmt --check","required":true}]}"#,
         )
@@ -321,7 +321,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_gates_file_emits_empty_gates() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());
         let block = ResolveGates::new(registry);
@@ -353,8 +353,8 @@ mod tests {
 
     #[tokio::test]
     async fn validation_requested_resolves_gates_with_validate_workflow() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(
             dir.path().join(".hone-gates.json"),
             r#"{"gates":[{"name":"fmt","command":"cargo fmt --check","required":true}]}"#,
         )
@@ -383,8 +383,8 @@ mod tests {
 
     #[tokio::test]
     async fn forwards_actions_from_trigger_payload() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(".hone-gates.json"), r#"{"gates":[]}"#).unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(dir.path().join(".hone-gates.json"), r#"{"gates":[]}"#).unwrap();
 
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());

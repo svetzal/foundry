@@ -140,8 +140,8 @@ async fn happy_path_maintain_chain() {
 
 #[tokio::test]
 async fn retry_loop_on_gate_failure_then_success() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(
+    let dir = foundry_sdk::test_support::MemoryDir::new();
+    foundry_sdk::files::write(
         dir.path().join(".hone-gates.json"),
         r#"{"gates":[{"name":"test","command":"cargo test","required":true}]}"#,
     )
@@ -224,8 +224,8 @@ async fn retry_loop_on_gate_failure_then_success() {
 
 #[tokio::test]
 async fn retries_exhausted_emits_failure() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(
+    let dir = foundry_sdk::test_support::MemoryDir::new();
+    foundry_sdk::files::write(
         dir.path().join(".hone-gates.json"),
         r#"{"gates":[{"name":"test","command":"cargo test","required":true}]}"#,
     )
@@ -273,7 +273,7 @@ async fn retries_exhausted_emits_failure() {
 
 #[tokio::test]
 async fn no_gates_file_still_completes() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
     // No .hone-gates.json written
 
     let registry =
@@ -302,8 +302,8 @@ async fn no_gates_file_still_completes() {
 async fn maintain_clean_tree_remains_successful() {
     // Maintain must NOT apply the iterate silent-no-op override.
     // Even when git status is empty (no changes), maintain succeeds if gates pass.
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(
+    let dir = foundry_sdk::test_support::MemoryDir::new();
+    foundry_sdk::files::write(
         dir.path().join(".hone-gates.json"),
         r#"{"gates":[{"name":"fmt","command":"cargo fmt --check","required":true}]}"#,
     )

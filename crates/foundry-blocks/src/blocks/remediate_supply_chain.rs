@@ -791,9 +791,9 @@ mod tests {
 
     /// A project dir with a single required gate so verification has something
     /// to run.
-    fn project_dir_with_gate() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
+    fn project_dir_with_gate() -> foundry_sdk::test_support::MemoryDir {
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(
             dir.path().join(".hone-gates.json"),
             r#"{"gates":[{"name":"test","command":"cargo test","required":true}]}"#,
         )
@@ -1005,7 +1005,7 @@ mod tests {
     #[tokio::test]
     async fn swift_full_update_that_clears_the_finding_commits_package_resolved() {
         let dir = project_dir_with_gate();
-        std::fs::write(dir.path().join("Package.resolved"), "{}").unwrap();
+        foundry_sdk::files::write(dir.path().join("Package.resolved"), "{}").unwrap();
         let shell = ScriptedGateShell::new(&[true]);
         let block = RemediateSupplyChain::with_enabled(
             shell.clone(),
@@ -1034,7 +1034,7 @@ mod tests {
     #[tokio::test]
     async fn swift_finding_left_by_full_update_is_an_explicit_apply_failure() {
         let dir = project_dir_with_gate();
-        std::fs::write(dir.path().join("Package.resolved"), "{}").unwrap();
+        foundry_sdk::files::write(dir.path().join("Package.resolved"), "{}").unwrap();
         let fix = finding("CVE-2022-24667", Some("1.19.2"));
         let shell = ScriptedGateShell::new(&[true]);
         let block = RemediateSupplyChain::with_scanner(
@@ -1201,8 +1201,9 @@ mod tests {
     #[tokio::test]
     async fn typescript_full_update_commits_manifest_and_lockfile() {
         let dir = project_dir_with_gate();
-        std::fs::write(dir.path().join("package.json"), "{\"name\":\"demo\"}\n").unwrap();
-        std::fs::write(dir.path().join("package-lock.json"), "{}\n").unwrap();
+        foundry_sdk::files::write(dir.path().join("package.json"), "{\"name\":\"demo\"}\n")
+            .unwrap();
+        foundry_sdk::files::write(dir.path().join("package-lock.json"), "{}\n").unwrap();
         let shell = ScriptedGateShell::new(&[true]);
         let entry = entry_for_stack("alpha", dir.path().to_str().unwrap(), Stack::TypeScript);
         let block =
@@ -1225,12 +1226,12 @@ mod tests {
     #[tokio::test]
     async fn typescript_override_rewrite_verifies_and_commits_manifest_and_lockfile() {
         let dir = project_dir_with_gate();
-        std::fs::write(
+        foundry_sdk::files::write(
             dir.path().join("package.json"),
             "{\n  \"overrides\": { \"esbuild\": \"^0.28.0\" }\n}\n",
         )
         .unwrap();
-        std::fs::write(dir.path().join("bun.lock"), "").unwrap();
+        foundry_sdk::files::write(dir.path().join("bun.lock"), "").unwrap();
         let shell = FakeShellGateway::success();
         let entry = entry_for_stack("alpha", dir.path().to_str().unwrap(), Stack::TypeScript);
         let mut fix = finding("GHSA-esbuild", Some("0.28.1"));
@@ -1262,12 +1263,12 @@ mod tests {
     #[tokio::test]
     async fn python_requirement_rewrite_verifies_and_commits_manifest_and_lockfile() {
         let dir = project_dir_with_gate();
-        std::fs::write(
+        foundry_sdk::files::write(
             dir.path().join("pyproject.toml"),
             "[project]\ndependencies = [\"chromadb>=1.5.9\"]\n",
         )
         .unwrap();
-        std::fs::write(dir.path().join("uv.lock"), "").unwrap();
+        foundry_sdk::files::write(dir.path().join("uv.lock"), "").unwrap();
         let shell = FakeShellGateway::success();
         let entry = entry_for_stack("alpha", dir.path().to_str().unwrap(), Stack::Python);
         let mut fix = finding("PYSEC-1", Some("1.6.1"));
@@ -1536,7 +1537,7 @@ mod tests {
     #[tokio::test]
     async fn no_gates_means_no_unverified_mutation() {
         // Project dir with no .hone-gates.json → cannot verify → skip.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let shell = FakeShellGateway::success();
         let block = RemediateSupplyChain::with_enabled(
             shell.clone(),
@@ -1747,7 +1748,7 @@ mod tests {
             Box<dyn std::future::Future<Output = anyhow::Result<CommandResult>> + Send + 'a>,
         > {
             if command == "cargo" && args == ["update"] {
-                std::fs::write(working_dir.join("Cargo.lock"), &self.lock).unwrap();
+                foundry_sdk::files::write(working_dir.join("Cargo.lock"), &self.lock).unwrap();
             }
             self.inner.run(working_dir, command, args, env, timeout)
         }
@@ -1762,12 +1763,12 @@ mod tests {
     #[tokio::test]
     async fn a_full_update_that_takes_a_major_is_reverted() {
         let dir = project_dir_with_gate();
-        std::fs::write(
+        foundry_sdk::files::write(
             dir.path().join("Cargo.toml"),
             "[package]\nname='app'\n[dependencies]\nrand='>=0.8'\n",
         )
         .unwrap();
-        std::fs::write(dir.path().join("Cargo.lock"), lock_with("0.8.5")).unwrap();
+        foundry_sdk::files::write(dir.path().join("Cargo.lock"), lock_with("0.8.5")).unwrap();
         let inner = ScriptedGateShell::new(&[true]);
         let shell = Arc::new(RewritingShell {
             inner: Arc::clone(&inner),
@@ -1806,7 +1807,7 @@ mod tests {
     #[tokio::test]
     async fn applying_a_fix_past_a_hold_says_it_overrides_the_hold() {
         let dir = project_dir_with_gate();
-        std::fs::write(
+        foundry_sdk::files::write(
             dir.path().join(".dependency-holds.json"),
             r#"{"version":1,"holds":[{"package":"vulnerable-crate","max":"1.1","reason":"pinned by vendor"}]}"#,
         )

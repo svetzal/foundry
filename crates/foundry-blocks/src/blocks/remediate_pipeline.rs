@@ -1,3 +1,4 @@
+use foundry_sdk::files::FileProbe as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -168,7 +169,7 @@ async fn run_remediation(
 
     // Verify AGENTS.md exists -- required by Claude Code for agentic automation.
     let agents_md = project_path.join("AGENTS.md");
-    if !agents_md.exists() {
+    if !agents_md.present() {
         tracing::warn!(path = %agents_md.display(), "AGENTS.md not found, skipping pipeline remediation");
         return Ok(TaskBlockResult::failure(format!(
             "AGENTS.md not found at {}; cannot invoke Claude CLI",
@@ -384,7 +385,7 @@ mod tests {
         // The audit job fails; the agent silences it instead of upgrading.
         let agent = Arc::new(test_helpers::ActingAgent {
             act: |dir: &std::path::Path| {
-                std::fs::write(
+                foundry_sdk::files::write(
                     dir.join("deny.toml"),
                     "[advisories]\nignore = [\"RUSTSEC-2026-0001\"]\n",
                 )

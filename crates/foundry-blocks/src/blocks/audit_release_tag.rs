@@ -639,7 +639,7 @@ mod tests {
 
     #[tokio::test]
     async fn tag_scan_no_tags_falls_back_to_payload() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = test_helpers::registry_with_entry(audited_project_entry(
             "test-project",
             dir.path().to_str().unwrap(),
@@ -687,7 +687,7 @@ mod tests {
 
     #[tokio::test]
     async fn tag_scan_with_vulnerabilities_emits_vulnerable_true() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = test_helpers::registry_with_entry(audited_project_entry(
             "test-project",
             dir.path().to_str().unwrap(),
@@ -790,7 +790,7 @@ mod tests {
 
     #[tokio::test]
     async fn tag_scan_cleanup_failures_are_logged_but_do_not_fail_the_audit() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = test_helpers::registry_with_entry(audited_project_entry(
             "test-project",
             dir.path().to_str().unwrap(),
@@ -859,7 +859,7 @@ mod tests {
 
     #[tokio::test]
     async fn records_scan_error_when_tag_listing_fails() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = test_helpers::registry_with_entry(audited_project_entry(
             "test-project",
             dir.path().to_str().unwrap(),
@@ -931,7 +931,7 @@ mod tests {
 
     #[tokio::test]
     async fn project_changes_pushed_known_clean_project_emits_clean_audit() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = test_helpers::registry_with_entry(audited_project_entry(
             "test-project",
             dir.path().to_str().unwrap(),
@@ -956,7 +956,7 @@ mod tests {
 
     #[tokio::test]
     async fn project_changes_pushed_scanner_error_emits_scan_error() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = test_helpers::registry_with_entry(audited_project_entry(
             "test-project",
             dir.path().to_str().unwrap(),
@@ -1033,7 +1033,7 @@ mod tests {
 
     #[tokio::test]
     async fn post_push_scanner_failure_is_not_ok() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = test_helpers::registry_with_entry(audited_project_entry(
             "coach_phoenix",
             dir.path().to_str().unwrap(),
@@ -1058,8 +1058,8 @@ mod tests {
     async fn post_push_audit_accepts_allowlisted_advisory_by_alias() {
         // researcher-cli and zk-chat on 2026-09-25: flagged vulnerable for
         // PYSEC-2026-311 although the allowlist accepted its CVE alias.
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(
             dir.path().join(".supply-chain-allow.json"),
             r#"{"version": 1, "allowed": [{"cve": "CVE-2026-45829", "reason": "chromadb path not exposed", "expires": "2099-12-24"}]}"#,
         )
@@ -1105,8 +1105,8 @@ mod tests {
 
     #[tokio::test]
     async fn post_push_audit_resurfaces_a_lapsed_acceptance() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(
             dir.path().join(".supply-chain-allow.json"),
             r#"{"version": 1, "allowed": [{"cve": "CVE-2026-45829", "reason": "r", "expires": "2020-01-01"}]}"#,
         )
@@ -1144,7 +1144,7 @@ mod tests {
 
     #[tokio::test]
     async fn tag_scan_checkout_failure_does_not_scan_and_reports_scan_error() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = test_helpers::registry_with_entry(audited_project_entry(
             "test-project",
             dir.path().to_str().unwrap(),
@@ -1232,7 +1232,7 @@ mod tests {
 
     #[tokio::test]
     async fn tag_scan_scanner_error_falls_back_to_payload_with_scan_error() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = test_helpers::registry_with_entry(audited_project_entry(
             "test-project",
             dir.path().to_str().unwrap(),
@@ -1308,7 +1308,7 @@ mod tests {
 
     #[tokio::test]
     async fn tag_scan_scanner_gateway_failure_falls_back_to_payload_with_scan_error() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = test_helpers::registry_with_entry(audited_project_entry(
             "test-project",
             dir.path().to_str().unwrap(),

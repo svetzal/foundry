@@ -5,6 +5,7 @@
 //! and `vendor/roost` side by side). They are found the way the audit finds
 //! them, so the classifier and the audit always cover the same projects.
 
+use foundry_sdk::files::FileProbe as _;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -15,7 +16,7 @@ use super::{Declared, Scope, read_text, unclassified};
 /// One scope per Mix project in the repository.
 pub(super) fn scopes(root: &Path) -> Vec<Scope> {
     let mut dirs = crate::scanner::mix_projects(root);
-    if dirs.is_empty() && root.join("mix.exs").is_file() {
+    if dirs.is_empty() && root.join("mix.exs").is_present_file() {
         dirs.push(root.to_path_buf());
     }
     dirs.iter()

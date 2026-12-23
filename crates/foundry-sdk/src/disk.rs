@@ -11,6 +11,7 @@
 //! gigabytes left from tripping on percentage alone. Set either to `0` to turn
 //! the check off.
 
+use crate::files::FileProbe as _;
 use std::path::{Path, PathBuf};
 
 /// Default absolute free-space floor, in gigabytes.
@@ -100,29 +101,19 @@ impl DiskSpace {
 /// Returns the I/O error when no ancestor can be measured.
 pub fn measure(path: &Path) -> std::io::Result<DiskSpace> {
     let mut probe = path;
-    while !probe.exists() {
+    while !probe.present() {
         match probe.parent() {
             Some(parent) => probe = parent,
             None => break,
         }
     }
+    let space = crate::files::space(probe)?;
     Ok(DiskSpace {
         path: path.to_path_buf(),
-        available: fs2::available_space(probe)?,
-        total: fs2::total_space(probe)?,
-        device: device_of(probe),
+        available: space.available,
+        total: space.total,
+        device: space.device,
     })
-}
-
-#[cfg(unix)]
-fn device_of(path: &Path) -> Option<u64> {
-    use std::os::unix::fs::MetadataExt as _;
-    std::fs::metadata(path).ok().map(|m| m.dev())
-}
-
-#[cfg(not(unix))]
-fn device_of(_path: &Path) -> Option<u64> {
-    None
 }
 
 /// Every low filesystem among `paths`, one entry per filesystem.
@@ -209,14 +200,14 @@ mod tests {
 
     #[test]
     fn measuring_a_missing_path_uses_its_nearest_ancestor() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::MemoryDir::new();
         let space = measure(&dir.path().join("not/yet/created")).unwrap();
         assert!(space.total > 0);
     }
 
     #[test]
     fn ensure_room_passes_or_names_the_low_filesystem() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::MemoryDir::new();
         let paths = vec![dir.path().to_path_buf()];
         assert!(
             ensure_room(

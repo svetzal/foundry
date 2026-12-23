@@ -264,7 +264,7 @@ mod tests {
 
     #[tokio::test]
     async fn finding_not_in_allowlist_is_reported_live() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = registry_with(vec![test_helpers::project_entry(
             "alpha",
             dir.path().to_str().unwrap(),
@@ -297,8 +297,8 @@ mod tests {
 
     #[tokio::test]
     async fn active_allowlist_entry_suppresses_finding() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(
             dir.path().join(".supply-chain-allow.json"),
             r#"{"version":1,"allowed":[{"cve":"CVE-2026-1234","reason":"dev only","expires":"2099-01-01"}]}"#,
         )
@@ -326,8 +326,8 @@ mod tests {
 
     #[tokio::test]
     async fn allowlist_entry_matches_a_scanner_alias() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(
             dir.path().join(".supply-chain-allow.json"),
             r#"{"version":1,"allowed":[{"cve":"CVE-2026-45829","reason":"not exposed","expires":"2099-01-01"}]}"#,
         )
@@ -358,8 +358,8 @@ mod tests {
 
     #[tokio::test]
     async fn expired_allowlist_entry_resurfaces_as_live_and_lapsed() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(
             dir.path().join(".supply-chain-allow.json"),
             r#"{"version":1,"allowed":[{"cve":"CVE-2026-1234","reason":"was dev only","expires":"2020-01-01"}]}"#,
         )
@@ -387,7 +387,7 @@ mod tests {
 
     #[tokio::test]
     async fn scanner_error_is_reported_not_failed() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = registry_with(vec![test_helpers::project_entry(
             "alpha",
             dir.path().to_str().unwrap(),
@@ -410,7 +410,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_project_with_nothing_to_audit_is_marked_so_in_the_scan() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = registry_with(vec![test_helpers::project_entry(
             "cloudformation-ort",
             dir.path().to_str().unwrap(),
@@ -435,7 +435,7 @@ mod tests {
 
     #[tokio::test]
     async fn gateway_error_is_recorded_not_lost() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = registry_with(vec![test_helpers::project_entry(
             "alpha",
             dir.path().to_str().unwrap(),
@@ -462,7 +462,7 @@ mod tests {
 
     #[tokio::test]
     async fn unidentified_advisories_are_skipped() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = registry_with(vec![test_helpers::project_entry(
             "alpha",
             dir.path().to_str().unwrap(),

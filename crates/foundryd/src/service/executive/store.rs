@@ -90,7 +90,7 @@ impl Executive {
     }
 
     async fn read(&self) -> Result<Journal, Status> {
-        match tokio::fs::read(&self.path).await {
+        match foundry_sdk::files::nonblocking::read(&self.path).await {
             Ok(bytes) => {
                 serde_json::from_slice(&bytes).map_err(|e| Status::data_loss(e.to_string()))
             }
@@ -141,14 +141,14 @@ impl Executive {
             let bytes =
                 serde_json::to_vec(&journal).map_err(|e| Status::internal(e.to_string()))?;
             if let Some(parent) = self.path.parent() {
-                tokio::fs::create_dir_all(parent)
+                foundry_sdk::files::nonblocking::create_dir_all(parent)
                     .await
                     .map_err(|e| Status::internal(e.to_string()))?;
             }
-            tokio::fs::write(&temp, bytes)
+            foundry_sdk::files::nonblocking::write(&temp, bytes)
                 .await
                 .map_err(|e| Status::internal(e.to_string()))?;
-            tokio::fs::rename(&temp, &self.path)
+            foundry_sdk::files::nonblocking::rename(&temp, &self.path)
                 .await
                 .map_err(|e| Status::internal(e.to_string()))?;
         }

@@ -16,6 +16,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/in_process.rs"]
+mod in_process;
+
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -30,29 +33,23 @@ use foundry_sdk::registry::{ActionFlags, ProjectEntry, Registry, Stack};
 use foundry_sdk::sentinel::SentinelStore;
 use foundry_sdk::task_block::TaskBlock;
 use foundryd::{
-    proto::{
-        AdvanceCampaignRequest, GetWorkItemRequest, foundry_client::FoundryClient,
-        foundry_server::FoundryServer,
-    },
+    proto::{AdvanceCampaignRequest, GetWorkItemRequest},
     service::{FoundryService, RuntimeContext, StoreConfig},
     trace_store::TraceStore,
     workflow_tracker::WorkflowTracker,
 };
-use tempfile::{NamedTempFile, TempDir};
 use tokio::sync::{Notify, broadcast};
-use tokio_stream::wrappers::TcpListenerStream;
-use tonic::transport::Server;
 
 struct Harness {
     service: FoundryService,
-    campaigns: NamedTempFile,
-    work_items_dir: TempDir,
+    campaigns: foundry_sdk::test_support::MemoryFile,
+    work_items_dir: foundry_sdk::test_support::MemoryDir,
     registry: Arc<RwLock<Registry>>,
     events: broadcast::Receiver<Event>,
-    _traces: TempDir,
+    _traces: foundry_sdk::test_support::MemoryDir,
     /// The registered project's checkout. Formation reads it, so it has to
     /// exist for the real block to get past the registry lookup.
-    _project: TempDir,
+    _project: foundry_sdk::test_support::MemoryDir,
 }
 
 /// The pacing files kept beside a test ledger.
@@ -86,13 +83,13 @@ fn admit_cycle(path: &std::path::Path, registry: Arc<RwLock<Registry>>, cycle: &
 fn make_harness() -> Harness {
     let (event_tx, events) = broadcast::channel(64);
     let engine = Arc::new(Engine::new().with_event_broadcaster(event_tx.clone()));
-    let traces = tempfile::tempdir().expect("tempdir for traces");
+    let traces = foundry_sdk::test_support::MemoryDir::new();
     let trace_writer = Arc::new(TraceWriter::new(traces.path().to_str().unwrap()));
     let trace_store = Arc::new(TraceStore::with_trace_writer(
         Duration::from_secs(60),
         Arc::clone(&trace_writer),
     ));
-    let project = tempfile::tempdir().expect("tempdir for the project checkout");
+    let project = foundry_sdk::test_support::MemoryDir::new();
     let registry = Arc::new(RwLock::new(Registry {
         version: 2,
         projects: vec![ProjectEntry {
@@ -112,11 +109,11 @@ fn make_harness() -> Harness {
             update_policy: None,
         }],
     }));
-    let campaigns = NamedTempFile::new().expect("tempfile for campaigns");
+    let campaigns = foundry_sdk::test_support::MemoryFile::new();
     // A path inside a fresh directory rather than an empty file: the ledger
     // creates its own store, and an empty file is not a valid one.
-    let work_items_dir = tempfile::tempdir().expect("tempdir for work items");
-    let sentinels_file = NamedTempFile::new().expect("tempfile for sentinels");
+    let work_items_dir = foundry_sdk::test_support::MemoryDir::new();
+    let sentinels_file = foundry_sdk::test_support::MemoryFile::new();
 
     let ctx = RuntimeContext {
         engine,
@@ -130,7 +127,7 @@ fn make_harness() -> Harness {
         work_items_path: work_items_dir.path().join("work-items.json"),
         events_dir: std::path::PathBuf::new(),
         campaigns_path: campaigns.path().to_path_buf(),
-        registry_path: NamedTempFile::new().expect("tempfile for registry").path().to_path_buf(),
+        registry_path: foundry_sdk::test_support::MemoryFile::new().path().to_path_buf(),
         sentinels: Arc::new(RwLock::new(SentinelStore::default_seed())),
         sentinels_path: sentinels_file.path().to_path_buf(),
         scheduler_reload: Arc::new(Notify::new()),
@@ -178,18 +175,8 @@ fn active_campaign() -> Campaign {
     }
 }
 
-async fn start_server(service: FoundryService) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let port = listener.local_addr().expect("local addr").port();
-    tokio::spawn(async move {
-        Server::builder()
-            .add_service(FoundryServer::new(service))
-            .serve_with_incoming(TcpListenerStream::new(listener))
-            .await
-            .expect("gRPC server error");
-    });
-    tokio::task::yield_now().await;
-    format!("http://127.0.0.1:{port}")
+fn start_server(service: FoundryService) -> String {
+    in_process::serve(service)
 }
 
 /// Wait for the `CampaignAdvanceRequested` the RPC dispatched.
@@ -233,7 +220,7 @@ async fn advance_the_campaign(
         .expect("the advance must dispatch the next cycle")
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_advance_with_an_origin_carries_it_to_the_cycle_and_into_the_ledger() {
     let harness = make_harness();
     CampaignStore {
@@ -248,9 +235,9 @@ async fn an_advance_with_an_origin_carries_it_to_the_cycle_and_into_the_ledger()
     let campaigns_path = harness.campaigns.path().to_path_buf();
     let registry = Arc::clone(&harness.registry);
     let mut events = harness.events.resubscribe();
-    let addr = start_server(harness.service).await;
+    let addr = start_server(harness.service);
 
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let mut client = in_process::connect(addr);
     client
         .advance_campaign(AdvanceCampaignRequest {
             name: "tidy-cli".to_string(),
@@ -301,7 +288,7 @@ async fn an_advance_with_an_origin_carries_it_to_the_cycle_and_into_the_ledger()
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_advance_without_an_origin_dispatches_exactly_as_before() {
     let harness = make_harness();
     CampaignStore {
@@ -317,9 +304,9 @@ async fn an_advance_without_an_origin_dispatches_exactly_as_before() {
     let registry = Arc::clone(&harness.registry);
     let registry_for_ledger = Arc::clone(&harness.registry);
     let mut events = harness.events.resubscribe();
-    let addr = start_server(harness.service).await;
+    let addr = start_server(harness.service);
 
-    let mut client = FoundryClient::connect(addr).await.expect("connect");
+    let mut client = in_process::connect(addr);
     client
         .advance_campaign(AdvanceCampaignRequest {
             name: "tidy-cli".to_string(),

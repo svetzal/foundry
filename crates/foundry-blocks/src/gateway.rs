@@ -45,6 +45,7 @@ impl Sleeper for TokioSleeper {
 // CLI-backed agent provider implementations. Per-provider variation lives in
 // `CliAgentAdapter` impls in this module and the `codex` submodule.
 pub(crate) mod engine;
+pub(crate) use engine::RunFiles;
 use engine::{CliAgentAdapter, CliAgentGateway, Interpreted, Invocation, SessionContext};
 mod claude_boundary;
 
@@ -317,7 +318,7 @@ fn bounded_claude_prompt(request: &AgentRequest) -> Result<String> {
     };
     // Agent frontmatter can start MCP processes before tool permissions apply.
     // Copy only its persona body into the prompt for a bounded invocation.
-    let body = std::fs::read_to_string(path)
+    let body = foundry_sdk::files::read_to_string(path)
         .with_context(|| format!("cannot read bounded Claude persona {}", path.display()))?;
     let persona = strip_frontmatter(&body);
     Ok(format!("{persona}\n\n---\n\n{}", request.prompt))
@@ -633,7 +634,7 @@ pub(crate) fn emit_session_ended(
 }
 
 async fn extract_result_text_from_log(log_path: &Path) -> std::io::Result<Option<String>> {
-    let log = tokio::fs::read_to_string(log_path).await?;
+    let log = foundry_sdk::files::nonblocking::read_to_string(log_path).await?;
     for line in log.lines().rev() {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(line)
             && v.get("type").and_then(serde_json::Value::as_str) == Some("result")
@@ -647,7 +648,7 @@ async fn extract_result_text_from_log(log_path: &Path) -> std::io::Result<Option
 
 /// The text of the last error result record in a Claude session log, if any.
 async fn read_claude_error_result(log_path: &Path) -> std::io::Result<Option<String>> {
-    let log = tokio::fs::read_to_string(log_path).await?;
+    let log = foundry_sdk::files::nonblocking::read_to_string(log_path).await?;
     Ok(log.lines().rev().find_map(|line| {
         let value = serde_json::from_str::<serde_json::Value>(line).ok()?;
         (value.get("type").and_then(serde_json::Value::as_str) == Some("result")
@@ -662,7 +663,7 @@ async fn read_claude_terminal_failure(
     log_path: &Path,
     session_id: &str,
 ) -> std::io::Result<Option<AgentFailureMetadata>> {
-    let log = tokio::fs::read_to_string(log_path).await?;
+    let log = foundry_sdk::files::nonblocking::read_to_string(log_path).await?;
     Ok(log
         .lines()
         .rev()
@@ -678,7 +679,7 @@ mod claude_agent_gateway_streaming_tests {
     use std::pin::Pin;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
-    use tokio::io::AsyncWriteExt;
+
     use tokio::sync::broadcast;
 
     /// Test fake: returns canned outcome and writes a canned transcript to `log_path`.
@@ -699,19 +700,17 @@ mod claude_agent_gateway_streaming_tests {
             let mut template = self.outcome_template.clone();
             Box::pin(async move {
                 if let Some(parent) = log_path.parent() {
-                    tokio::fs::create_dir_all(parent).await?;
+                    foundry_sdk::files::nonblocking::create_dir_all(parent).await?;
                 }
-                let mut file = tokio::fs::File::create(log_path).await?;
-                let mut bytes: u64 = 0;
+                let mut written = String::new();
                 let mut lines = Vec::new();
                 for line in transcript {
-                    let s = format!("{line}\n");
-                    file.write_all(s.as_bytes()).await?;
-                    bytes += s.len() as u64;
+                    written.push_str(&line);
+                    written.push('\n');
                     lines.push(StreamedLine { raw: line });
                 }
-                file.flush().await?;
-                template.bytes_written = bytes;
+                foundry_sdk::files::nonblocking::write(log_path, &written).await?;
+                template.bytes_written = written.len() as u64;
                 template.lines = lines;
                 Ok(template)
             })
@@ -790,7 +789,7 @@ mod claude_agent_gateway_streaming_tests {
         assert_eq!(ended.payload["exit_code"], 0);
         assert!(ended.payload["bytes_written"].as_u64().unwrap() > 0);
 
-        let written = tokio::fs::read_to_string(log_path).await.unwrap();
+        let written = foundry_sdk::files::nonblocking::read_to_string(log_path).await.unwrap();
         let mut expected = String::new();
         for line in &transcript {
             expected.push_str(line);
@@ -1085,9 +1084,9 @@ mod claude_agent_gateway_streaming_tests {
                 let stdin = run.stdin.map(<[u8]>::to_vec);
                 Box::pin(async move {
                     if let Some(parent) = log_path.parent() {
-                        tokio::fs::create_dir_all(parent).await?;
+                        foundry_sdk::files::nonblocking::create_dir_all(parent).await?;
                     }
-                    tokio::fs::File::create(log_path).await?;
+                    foundry_sdk::files::nonblocking::write(log_path, "").await?;
                     *recorded.lock().unwrap() = captured;
                     *stdin_seen.lock().unwrap() = stdin;
                     Ok(AgentStreamOutcome {
@@ -1235,9 +1234,9 @@ mod claude_json_recovery_tests {
             .to_string();
             Box::pin(async move {
                 if let Some(parent) = log_path.parent() {
-                    tokio::fs::create_dir_all(parent).await?;
+                    foundry_sdk::files::nonblocking::create_dir_all(parent).await?;
                 }
-                tokio::fs::write(log_path, format!("{line}\n")).await?;
+                foundry_sdk::files::nonblocking::write(log_path, format!("{line}\n")).await?;
                 Ok(AgentStreamOutcome {
                     exit_code: 0,
                     success: true,
@@ -1587,7 +1586,7 @@ mod claude_foreground_tests {
             *self.env.lock().expect("env") = run.env.map(<[_]>::to_vec).unwrap_or_default();
             let log_path = run.log_path.to_path_buf();
             Box::pin(async move {
-                tokio::fs::write(&log_path, "").await?;
+                foundry_sdk::files::nonblocking::write(&log_path, "").await?;
                 Ok(test_support::ok_outcome())
             })
         }
@@ -1651,11 +1650,11 @@ pub(crate) mod test_support {
                 .map(PathBuf::from);
             Box::pin(async move {
                 if let Some(parent) = log_path.parent() {
-                    tokio::fs::create_dir_all(parent).await?;
+                    foundry_sdk::files::nonblocking::create_dir_all(parent).await?;
                 }
-                tokio::fs::write(log_path, transcript.join("\n")).await?;
+                foundry_sdk::files::nonblocking::write(log_path, transcript.join("\n")).await?;
                 if let (Some(p), Some(msg)) = (out_path, last_message) {
-                    tokio::fs::write(&p, msg).await?;
+                    foundry_sdk::files::nonblocking::write(&p, msg).await?;
                 }
                 outcome.lines = transcript.into_iter().map(|raw| StreamedLine { raw }).collect();
                 Ok(outcome)
@@ -1674,9 +1673,9 @@ pub(crate) mod test_support {
     }
 
     pub(crate) fn tmp_dir(prefix: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!("{}-{}", prefix, uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&p).unwrap();
-        p
+        let dir = foundry_sdk::test_support::MemoryDir::new().keep().join(prefix);
+        foundry_sdk::files::create_dir_all(&dir).unwrap();
+        dir
     }
 }
 

@@ -602,7 +602,6 @@ mod tests {
 
     use foundry_sdk::event::{Event, EventType};
     use foundry_sdk::registry::{ActionFlags, ProjectEntry, Registry};
-    use tempfile::TempDir;
 
     use foundry_sdk::task_block::TaskBlock;
 
@@ -804,7 +803,7 @@ mod tests {
 
     #[tokio::test]
     async fn clean_tree_emits_no_events() {
-        let dir = TempDir::new().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = registry_for("my-project", dir.path().to_str().unwrap(), true);
         let shell = clean_sequence();
         let block = CommitAndPush::with_gateways(registry, shell);
@@ -823,7 +822,7 @@ mod tests {
 
     #[tokio::test]
     async fn dirty_tree_commits_and_pushes_when_enabled() {
-        let dir = TempDir::new().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = registry_for("my-project", dir.path().to_str().unwrap(), true);
         let shell = dirty_sequence();
         let block = CommitAndPush::with_gateways(registry, shell);
@@ -839,7 +838,7 @@ mod tests {
     #[tokio::test]
     async fn push_hooks_receive_project_timeout_or_long_command_default() {
         for configured in [None, Some(1800)] {
-            let dir = TempDir::new().unwrap();
+            let dir = foundry_sdk::test_support::MemoryDir::new();
             let mut entry = test_helpers::project_entry("my-project", dir.path().to_str().unwrap());
             entry.timeout_secs = configured;
             entry.actions.push = true;
@@ -879,9 +878,9 @@ mod tests {
     }
 
     /// A project dir with one required gate, so rebased commits can be verified.
-    fn dir_with_gate() -> TempDir {
-        let dir = TempDir::new().unwrap();
-        std::fs::write(
+    fn dir_with_gate() -> foundry_sdk::test_support::MemoryDir {
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(
             dir.path().join(".hone-gates.json"),
             r#"{"gates":[{"name":"test","command":"cargo test","required":true}]}"#,
         )
@@ -929,7 +928,7 @@ mod tests {
 
     #[tokio::test]
     async fn remote_moved_and_rebase_conflicts_records_push_rejected_diverged() {
-        let dir = TempDir::new().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = registry_for("my-project", dir.path().to_str().unwrap(), true);
         let shell = staged_sequence(vec![
             ok(" M file.txt\n"),
@@ -957,7 +956,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_pre_push_fetch_records_remote_unavailable() {
-        let dir = TempDir::new().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = registry_for("my-project", dir.path().to_str().unwrap(), true);
         let shell = staged_sequence(vec![
             ok(" M file.txt\n"),
@@ -977,7 +976,7 @@ mod tests {
 
     #[tokio::test]
     async fn dirty_tree_commits_but_skips_push_when_disabled() {
-        let dir = TempDir::new().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = registry_for("my-project", dir.path().to_str().unwrap(), false);
         // Only three calls needed: status, add, commit (no push).
         let shell = staged_sequence(vec![
@@ -1016,7 +1015,7 @@ mod tests {
     async fn agent_committed_work_is_pushed_even_though_nothing_is_left_to_commit() {
         // The bug: the maintain agent commits its own changes, the tree is
         // clean, and the commits were never pushed.
-        let dir = TempDir::new().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = registry_for("my-project", dir.path().to_str().unwrap(), true);
         let shell = FakeShellGateway::sequence(vec![
             ok(""),                    // status: clean — the agent already committed
@@ -1039,7 +1038,7 @@ mod tests {
 
     #[tokio::test]
     async fn stranded_commits_are_pushed_on_a_run_that_reports_no_changes() {
-        let dir = TempDir::new().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = registry_for("my-project", dir.path().to_str().unwrap(), true);
         let shell = FakeShellGateway::sequence(vec![
             ok(""),
@@ -1086,7 +1085,7 @@ mod tests {
 
     #[tokio::test]
     async fn rebased_commits_without_gates_are_not_pushed() {
-        let dir = TempDir::new().unwrap(); // no .hone-gates.json
+        let dir = foundry_sdk::test_support::MemoryDir::new(); // no .hone-gates.json
         let registry = registry_for("my-project", dir.path().to_str().unwrap(), true);
         let shell = staged_sequence(vec![
             ok(" M file.txt\n"),
@@ -1110,7 +1109,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejected_push_is_recorded_and_never_forced() {
-        let dir = TempDir::new().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = registry_for("my-project", dir.path().to_str().unwrap(), true);
         let shell = staged_sequence(vec![
             ok(" M file.txt\n"),
@@ -1138,7 +1137,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_run_keeps_its_commits_local() {
-        let dir = TempDir::new().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = registry_for("my-project", dir.path().to_str().unwrap(), true);
         let shell = FakeShellGateway::sequence(vec![
             ok(""),       // status: clean (the agent committed)
@@ -1171,7 +1170,7 @@ mod tests {
     async fn real_git_pushes_commits_an_agent_already_made() {
         // End to end against real git: a bare remote, a clone, an agent-style
         // commit, and a clean tree when the block runs.
-        let tmp = TempDir::new().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
         let remote = tmp.path().join("remote.git");
         let work = tmp.path().join("work");
         let run = crate::blocks::test_helpers::git_repo::git;
@@ -1180,12 +1179,12 @@ mod tests {
         run(&work, &["config", "user.email", "test@example.com"]);
         run(&work, &["config", "user.name", "Test"]);
         run(&work, &["checkout", "-b", "main"]);
-        std::fs::write(work.join("README.md"), "init").unwrap();
+        foundry_sdk::files::write(work.join("README.md"), "init").unwrap();
         run(&work, &["add", "-A"]);
         run(&work, &["commit", "-m", "init"]);
         run(&work, &["push", "-u", "origin", "main"]);
         // The agent's own commit:
-        std::fs::write(work.join("Cargo.lock"), "bumped").unwrap();
+        foundry_sdk::files::write(work.join("Cargo.lock"), "bumped").unwrap();
         run(&work, &["add", "-A"]);
         run(&work, &["commit", "-m", "Update thiserror"]);
 
@@ -1213,7 +1212,7 @@ mod tests {
     /// there, so a project can clean up what an earlier run committed.
     #[tokio::test]
     async fn real_git_maintenance_commit_never_stages_dot_foundry() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
         let remote = tmp.path().join("remote.git");
         let work = tmp.path().join("work");
         let run = crate::blocks::test_helpers::git_repo::git;
@@ -1222,20 +1221,26 @@ mod tests {
         run(&work, &["config", "user.email", "test@example.com"]);
         run(&work, &["config", "user.name", "Test"]);
         run(&work, &["checkout", "-b", "main"]);
-        std::fs::write(work.join("Cargo.lock"), "old").unwrap();
-        std::fs::create_dir_all(work.join(".foundry/logs")).unwrap();
-        std::fs::write(work.join(".foundry/logs/committed-earlier.stdout.log"), "old log").unwrap();
-        std::fs::write(work.join(".foundry/proof.json"), "{}").unwrap();
+        foundry_sdk::files::write(work.join("Cargo.lock"), "old").unwrap();
+        foundry_sdk::files::create_dir_all(work.join(".foundry/logs")).unwrap();
+        foundry_sdk::files::write(
+            work.join(".foundry/logs/committed-earlier.stdout.log"),
+            "old log",
+        )
+        .unwrap();
+        foundry_sdk::files::write(work.join(".foundry/proof.json"), "{}").unwrap();
         run(&work, &["add", "-A"]);
         run(&work, &["commit", "-m", "init with legacy .foundry content"]);
         run(&work, &["push", "-u", "origin", "main"]);
 
         // The maintenance agent's leftovers.
-        std::fs::write(work.join("Cargo.lock"), "bumped").unwrap();
-        std::fs::write(work.join(".foundry/logs/4242-1.stdout.log"), "cargo update").unwrap();
-        std::fs::write(work.join(".foundry/logs/4242-1.stderr.log"), "").unwrap();
-        std::fs::write(work.join(".foundry/proof.json"), "{\"edited\":true}").unwrap();
-        std::fs::remove_file(work.join(".foundry/logs/committed-earlier.stdout.log")).unwrap();
+        foundry_sdk::files::write(work.join("Cargo.lock"), "bumped").unwrap();
+        foundry_sdk::files::write(work.join(".foundry/logs/4242-1.stdout.log"), "cargo update")
+            .unwrap();
+        foundry_sdk::files::write(work.join(".foundry/logs/4242-1.stderr.log"), "").unwrap();
+        foundry_sdk::files::write(work.join(".foundry/proof.json"), "{\"edited\":true}").unwrap();
+        foundry_sdk::files::remove_file(work.join(".foundry/logs/committed-earlier.stdout.log"))
+            .unwrap();
 
         let registry = registry_for("my-project", work.to_str().unwrap(), true);
         let block = CommitAndPush::with_gateways(
@@ -1264,18 +1269,18 @@ mod tests {
     /// the run is a successful no-op.
     #[tokio::test]
     async fn real_git_only_dot_foundry_changes_make_no_commit() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
         let work = tmp.path().join("work");
         let run = crate::blocks::test_helpers::git_repo::git;
         run(tmp.path(), &["init", "-b", "main", work.to_str().unwrap()]);
         run(&work, &["config", "user.email", "test@example.com"]);
         run(&work, &["config", "user.name", "Test"]);
-        std::fs::write(work.join("README.md"), "init").unwrap();
+        foundry_sdk::files::write(work.join("README.md"), "init").unwrap();
         run(&work, &["add", "-A"]);
         run(&work, &["commit", "-m", "init"]);
         let head = run(&work, &["rev-parse", "HEAD"]);
-        std::fs::create_dir_all(work.join(".foundry/logs")).unwrap();
-        std::fs::write(work.join(".foundry/logs/1.stdout.log"), "output").unwrap();
+        foundry_sdk::files::create_dir_all(work.join(".foundry/logs")).unwrap();
+        foundry_sdk::files::write(work.join(".foundry/logs/1.stdout.log"), "output").unwrap();
 
         let registry = registry_for("my-project", work.to_str().unwrap(), false);
         let block = CommitAndPush::with_gateways(
@@ -1335,7 +1340,7 @@ mod tests {
 
     #[tokio::test]
     async fn inner_iteration_completed_commits_with_strategic_message() {
-        let dir = TempDir::new().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = registry_for("my-project", dir.path().to_str().unwrap(), false);
         let shell = staged_sequence(vec![
             CommandResult {
@@ -1394,7 +1399,7 @@ mod tests {
 
     #[tokio::test]
     async fn remediation_trigger_uses_remediation_commit_message() {
-        let dir = TempDir::new().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = registry_for("my-project", dir.path().to_str().unwrap(), false);
         // status=dirty, add, commit (no push)
         let shell = staged_sequence(vec![
@@ -1430,7 +1435,7 @@ mod tests {
 
     #[tokio::test]
     async fn iterate_trigger_uses_iterate_commit_message() {
-        let dir = TempDir::new().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = registry_for("my-project", dir.path().to_str().unwrap(), false);
         let shell = staged_sequence(vec![
             CommandResult {
@@ -1464,7 +1469,7 @@ mod tests {
 
     #[tokio::test]
     async fn maintain_trigger_uses_maintenance_commit_message() {
-        let dir = TempDir::new().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = registry_for("my-project", dir.path().to_str().unwrap(), false);
         let shell = staged_sequence(vec![
             CommandResult {
@@ -1498,7 +1503,7 @@ mod tests {
 
     #[tokio::test]
     async fn commit_nothing_to_commit_is_success_not_error() {
-        let dir = TempDir::new().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = registry_for("my-project", dir.path().to_str().unwrap(), false);
         // status=dirty (something shows up), add=ok, commit fails with "nothing to commit"
         let shell = staged_sequence(vec![
@@ -1553,7 +1558,7 @@ mod tests {
         crate::shell::run(dir, "git", &["config", "user.name", "Test"], None, None)
             .await
             .unwrap();
-        std::fs::write(dir.join("README.md"), "init").unwrap();
+        foundry_sdk::files::write(dir.join("README.md"), "init").unwrap();
         crate::shell::run(dir, "git", &["add", "-A"], None, None).await.unwrap();
         crate::shell::run(dir, "git", &["commit", "-m", "init"], None, None)
             .await
@@ -1562,9 +1567,9 @@ mod tests {
 
     #[tokio::test]
     async fn real_git_dirty_tree_commits_with_correct_message() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
         init_git_repo_real(tmp.path()).await;
-        std::fs::write(tmp.path().join("change.txt"), "change").unwrap();
+        foundry_sdk::files::write(tmp.path().join("change.txt"), "change").unwrap();
 
         let registry = registry_for("my-project", tmp.path().to_str().unwrap(), false);
         let block = CommitAndPush::new(registry);
@@ -1709,7 +1714,7 @@ mod tests {
 
     #[test]
     fn dry_run_omits_push_for_failed_run() {
-        let dir = TempDir::new().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = registry_for("my-project", dir.path().to_str().unwrap(), true);
         let block = CommitAndPush::new(registry);
         let trigger = test_event!(EventType::ProjectMaintenanceCompleted, "my-project", {
@@ -1723,7 +1728,7 @@ mod tests {
 
     #[test]
     fn dry_run_omits_push_when_push_disabled() {
-        let dir = TempDir::new().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = registry_for("my-project", dir.path().to_str().unwrap(), false); // push=false
         let block = CommitAndPush::new(registry);
         let trigger = make_trigger("my-project", "CVE-2026-0001");

@@ -19,8 +19,8 @@ mod tests {
 
     #[test]
     fn reads_valid_gates_file() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(
             dir.path().join(".hone-gates.json"),
             r#"{"gates":[{"name":"fmt","command":"cargo fmt --check","required":true},{"name":"test","command":"cargo test","required":false,"timeout":120}]}"#,
         )
@@ -40,15 +40,15 @@ mod tests {
 
     #[test]
     fn missing_file_returns_empty_vec() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let gates = read_gates(dir.path()).unwrap();
         assert!(gates.is_empty());
     }
 
     #[test]
     fn malformed_json_returns_error() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(".hone-gates.json"), "not json at all").unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(dir.path().join(".hone-gates.json"), "not json at all").unwrap();
 
         let err = read_gates(dir.path()).unwrap_err();
         assert!(format!("{err:#}").contains("malformed JSON"), "unexpected error: {err:#}");
@@ -56,8 +56,8 @@ mod tests {
 
     #[test]
     fn empty_gates_array() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(".hone-gates.json"), r#"{"gates":[]}"#).unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(dir.path().join(".hone-gates.json"), r#"{"gates":[]}"#).unwrap();
 
         let gates = read_gates(dir.path()).unwrap();
         assert!(gates.is_empty());

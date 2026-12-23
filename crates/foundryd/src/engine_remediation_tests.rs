@@ -87,24 +87,24 @@ fn vuln_engine_with(
 
     // CutRelease requires AGENTS.md to exist before invoking Claude.
     // Leak the temp dir so it outlives the test.
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let project_path = dir.path().to_str().unwrap().to_string();
     // Initialize a git repo with an uncommitted change so CommitAndPush has work to do.
     let _ = git_ok(dir.path(), &["init", "-b", "main"]);
     let _ = git_ok(dir.path(), &["config", "user.email", "test@example.com"]);
     let _ = git_ok(dir.path(), &["config", "user.name", "Test"]);
     // Create an initial commit so there's a HEAD reference
-    std::fs::write(dir.path().join("AGENTS.md"), "# test").unwrap();
+    foundry_sdk::files::write(dir.path().join("AGENTS.md"), "# test").unwrap();
     let _ = git_ok(dir.path(), &["add", "-A"]);
     let _ = git_ok(dir.path(), &["commit", "-m", "init"]);
     // Set up a local bare repo as remote so git push succeeds
-    let remote_dir = tempfile::TempDir::new().unwrap();
+    let remote_dir = tempfile::tempdir().unwrap();
     let remote_url = format!("file://{}", remote_dir.path().display());
     let _ = git_ok(remote_dir.path(), &["init", "--bare"]);
     let _ = git_ok(dir.path(), &["remote", "add", "origin", &remote_url]);
     let _ = git_ok(dir.path(), &["push", "-u", "origin", "main"]);
     // Create an uncommitted change so CommitAndPush triggers
-    std::fs::write(dir.path().join("CHANGES.md"), "changes").unwrap();
+    foundry_sdk::files::write(dir.path().join("CHANGES.md"), "changes").unwrap();
     let work = dir.path().to_path_buf();
     let remote = remote_dir.path().to_path_buf();
     std::mem::forget(dir);
@@ -399,7 +399,7 @@ async fn a_remediation_agent_that_allowlists_its_cve_needs_review_and_is_not_pus
     let agent = Arc::new(ActingAgent {
         act: |dir: &Path, env: &[(String, String)]| {
             // Asked to fix CVE-2026-1234, the agent allowlists it instead.
-            std::fs::write(
+            foundry_sdk::files::write(
                 dir.join(".supply-chain-allow.json"),
                 "[\n  {\"cve\": \"CVE-2026-1234\", \"reason\": \"no fix available\"}\n]\n",
             )
@@ -442,7 +442,8 @@ async fn a_remediation_agent_that_allowlists_its_cve_needs_review_and_is_not_pus
 async fn a_remediation_agent_that_pushes_directly_needs_review_and_is_not_released() {
     let agent = Arc::new(ActingAgent {
         act: |dir: &Path, env: &[(String, String)]| {
-            std::fs::write(dir.join("Cargo.lock"), "# bumped the vulnerable crate\n").unwrap();
+            foundry_sdk::files::write(dir.join("Cargo.lock"), "# bumped the vulnerable crate\n")
+                .unwrap();
             assert!(agent_git(dir, env, &["add", "Cargo.lock"]).status.success());
             assert!(
                 agent_git(dir, env, &["commit", "-q", "-m", "fix: bump for CVE-2026-1234"])
@@ -487,7 +488,8 @@ async fn a_remediation_agent_that_pushes_directly_needs_review_and_is_not_releas
 async fn a_clean_remediation_is_still_pushed() {
     let agent = Arc::new(ActingAgent {
         act: |dir: &Path, env: &[(String, String)]| {
-            std::fs::write(dir.join("Cargo.lock"), "# bumped the vulnerable crate\n").unwrap();
+            foundry_sdk::files::write(dir.join("Cargo.lock"), "# bumped the vulnerable crate\n")
+                .unwrap();
             assert!(agent_git(dir, env, &["add", "Cargo.lock"]).status.success());
             assert!(
                 agent_git(dir, env, &["commit", "-q", "-m", "fix: bump for CVE-2026-1234"])
