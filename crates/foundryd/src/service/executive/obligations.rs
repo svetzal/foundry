@@ -3,6 +3,7 @@
 //! One obligation is one thing to settle: a chain of work items under its
 //! root, a project whose maintenance is failing, or a campaign's escalation.
 use super::{
+    care::Care,
     maintenance::{GateFailure, RunFailure},
     policy::ExecutivePolicy,
     wording,
@@ -11,6 +12,7 @@ use crate::service::work_item_ops::is_staged;
 use foundry_sdk::{
     campaign::{CampaignStatus, CampaignStore, EXECUTIVE_AUTHORITY},
     registry::{ProjectEntry, Registry},
+    sentinel::SentinelStore,
     time::UtcDateTime,
     work_item::{FollowUpObligation, WorkItem, WorkItemKind, WorkItemState, WorkItemStore},
     work_source::WorkSourceKind,
@@ -21,8 +23,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// attempt replaces it instead of adding to it.
 pub(super) const GUIDANCE: &str = "\n\nGUIDANCE FROM FOUNDRY'S EXECUTIVE:\n";
 
-/// Failed nights without a gate result before the owner is asked.
-const UNEXPLAINED_RUNS: usize = 3;
+/// Runs in a row that did not settle something before Foundry stops waiting
+/// for the next one.
+pub(super) const UNEXPLAINED_RUNS: usize = 3;
 /// Projects that fail one nightly together, without a gate result, are one
 /// fault on the host. The fleet observation reports it.
 const FLEET: usize = 3;
@@ -31,10 +34,12 @@ pub(super) struct Facts<'a> {
     pub ledger: &'a WorkItemStore,
     pub campaigns: &'a CampaignStore,
     pub registry: &'a Registry,
+    pub sentinels: &'a SentinelStore,
     pub policy: &'a ExecutivePolicy,
     /// Why failed maintenance runs failed, by work item id. A run is absent
     /// while its trace is still being stored.
     pub runs: &'a BTreeMap<String, RunFailure>,
+    pub now: UtcDateTime,
 }
 
 /// What would settle an obligation.
@@ -58,6 +63,30 @@ pub(super) enum Need {
         campaign: String,
         escalated_at: Option<UtcDateTime>,
     },
+    /// Start the next cycle of a live campaign that has stopped.
+    Advance { campaign: String },
+    /// No rule settles this. Only the owner may say what happens to it.
+    Ask(Ask),
+}
+
+/// A question about work Foundry has no rule for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Ask {
+    pub question: String,
+    /// What went wrong, as the ledger recorded it.
+    pub why: String,
+    /// What closing it means, as the owner reads it.
+    pub close: String,
+    pub act: Option<Act>,
+}
+
+/// What Foundry can do about it when the owner says so.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Act {
+    /// Run the workflow of this failed item again.
+    Repeat { item: String, name: String },
+    /// Queue this item without the dependencies that can never land.
+    Release { item: String },
 }
 
 #[derive(Clone, Debug)]
@@ -77,16 +106,37 @@ pub(super) struct Obligation {
     pub busy: bool,
     /// Why the last attempt stopped.
     pub stopped: Option<String>,
+    /// Why the owner is asked before Foundry tries anything.
+    pub ask_first: Option<String>,
     pub need: Need,
+}
+
+impl Obligation {
+    /// Whether nothing happens here before the owner has answered.
+    pub(super) fn asks_first(&self) -> bool {
+        self.ask_first.is_some() || matches!(self.need, Need::Ask(_))
+    }
+}
+
+/// Why an item needs no more work.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Moot {
+    /// A later good run did the same work.
+    Overtaken,
+    /// Nothing is owed any more. The text is the reason its closing records.
+    Closed(String),
 }
 
 #[derive(Default)]
 pub(super) struct Sensed {
     /// Oldest first.
     pub obligations: Vec<Obligation>,
-    /// The executive's own stopped maintenance repairs, made moot by a run
-    /// that has passed since.
-    pub leftovers: Vec<String>,
+    /// Stopped items that need no more work, to settle without a repair.
+    pub leftovers: BTreeMap<String, Moot>,
+    /// Stopped items that no obligation covers, with who holds each and why.
+    pub held: BTreeMap<String, Care>,
+    /// Items that wait for another stopped item, by the item they wait for.
+    pub behind: BTreeMap<String, String>,
 }
 
 /// Whether the executive started `item` under its standing authority.
@@ -123,7 +173,7 @@ fn parents(item: &WorkItem) -> impl Iterator<Item = &str> {
 }
 
 /// Group task work into chains of continuations, each oldest first.
-fn chains(ledger: &WorkItemStore) -> Vec<Vec<&WorkItem>> {
+pub(super) fn chains(ledger: &WorkItemStore) -> Vec<Vec<&WorkItem>> {
     let work: Vec<&WorkItem> = ledger
         .items
         .iter()
@@ -231,7 +281,7 @@ fn ids(items: &[&WorkItem]) -> Vec<String> {
 }
 
 /// What a chain owes through its `owed` open items, if anything.
-fn chain_obligation(chain: &[&WorkItem], owed: &[&WorkItem]) -> Option<Obligation> {
+pub(super) fn chain_obligation(chain: &[&WorkItem], owed: &[&WorkItem]) -> Option<Obligation> {
     let root = chain.first()?;
     let need = continuation(owed)?;
     Some(Obligation {
@@ -244,6 +294,7 @@ fn chain_obligation(chain: &[&WorkItem], owed: &[&WorkItem]) -> Option<Obligatio
         open: ids(owed),
         busy: chain.iter().any(|item| is_active(item)),
         stopped: stopped_reason(owed),
+        ask_first: None,
         need,
     })
 }
@@ -256,14 +307,14 @@ struct Failing<'a> {
 }
 
 impl Facts<'_> {
-    fn healable(&self, project: &str) -> Option<&ProjectEntry> {
+    pub(super) fn healable(&self, project: &str) -> Option<&ProjectEntry> {
         self.registry
             .find_project(project)
             .filter(|entry| entry.skip.is_none() && self.policy.heals(project))
     }
 
     /// Whether a live campaign or initiative will act on this chain itself.
-    fn is_steered(&self, chain: &[&WorkItem]) -> bool {
+    pub(super) fn is_steered(&self, chain: &[&WorkItem]) -> bool {
         chain.iter().any(|item| {
             let campaign = item
                 .campaign_name()
@@ -280,7 +331,7 @@ impl Facts<'_> {
     }
 
     /// Finished maintenance runs of `project` that could change it, newest first.
-    fn finished_runs(&self, project: &str) -> Vec<&WorkItem> {
+    pub(super) fn finished_runs(&self, project: &str) -> Vec<&WorkItem> {
         let mut runs: Vec<_> = self
             .ledger
             .items
@@ -322,7 +373,7 @@ impl Facts<'_> {
 
     /// Whether `run` is one of several projects the same nightly failed
     /// without a gate result.
-    fn is_fleet_failure(&self, run: &WorkItem) -> bool {
+    pub(super) fn is_fleet_failure(&self, run: &WorkItem) -> bool {
         let night =
             |item: &WorkItem| item.started_root.as_ref().and_then(|root| root.gather_id.clone());
         let Some(this) = night(run) else {
@@ -348,9 +399,21 @@ impl Facts<'_> {
     fn maintenance_need(&self, project: &str, failing: &Failing<'_>) -> Option<Need> {
         let maintains = self.healable(project)?.actions.maintain;
         let newest = failing.runs.first()?;
-        let gates = match self.runs.get(&newest.id)? {
-            // The next run maintains the project first and may repair this.
-            RunFailure::WithoutMaintenance(_) if maintains => return None,
+        // The next run may still settle these: it tries again, and it
+        // maintains the project first where that is enabled.
+        let hopeful = |failure: &RunFailure| match failure {
+            RunFailure::NoGate => true,
+            RunFailure::WithoutMaintenance(_) => maintains,
+            RunFailure::AfterMaintenance(_) => false,
+        };
+        let failure = self.runs.get(&newest.id)?;
+        let recurring = failing.runs.get(..UNEXPLAINED_RUNS).is_some_and(|nights| {
+            nights.iter().all(|run| self.runs.get(&run.id).is_some_and(hopeful))
+        });
+        if hopeful(failure) && !recurring {
+            return None;
+        }
+        let gates = match failure {
             RunFailure::AfterMaintenance(gates) | RunFailure::WithoutMaintenance(gates) => {
                 Some(gates)
             }
@@ -362,10 +425,7 @@ impl Facts<'_> {
                 gates: gates.clone(),
             });
         }
-        let nights = failing.runs.get(..UNEXPLAINED_RUNS)?;
-        let unexplained =
-            nights.iter().all(|run| self.runs.get(&run.id) == Some(&RunFailure::NoGate));
-        (unexplained && !self.is_fleet_failure(newest)).then(|| Need::Unexplained {
+        (!self.is_fleet_failure(newest)).then(|| Need::Unexplained {
             run: newest.id.clone(),
             reason: newest.reason.clone(),
         })
@@ -411,6 +471,7 @@ impl Facts<'_> {
             continues,
             busy: failing.running || work().any(is_active),
             stopped: stopped_reason(&owed),
+            ask_first: None,
             need,
         })
     }
@@ -440,6 +501,7 @@ impl Facts<'_> {
                     continues: Vec::new(),
                     busy: false,
                     stopped: None,
+                    ask_first: None,
                     need: Need::Decide {
                         campaign: campaign.name.clone(),
                         escalated_at,
@@ -449,7 +511,7 @@ impl Facts<'_> {
     }
 
     /// The maintenance run a chain of the executive's repairs answers.
-    fn answered_run(&self, chain: &[&WorkItem]) -> Option<&WorkItem> {
+    pub(super) fn answered_run(&self, chain: &[&WorkItem]) -> Option<&WorkItem> {
         chain
             .iter()
             .filter(|item| is_executive_work(item))
@@ -458,7 +520,7 @@ impl Facts<'_> {
             .find(|parent| parent.kind == WorkItemKind::Maintenance)
     }
 
-    /// Everything Foundry owes that nobody else is about to settle.
+    /// Everything Foundry owes, and who holds every other stopped item.
     pub(super) fn sense(&self) -> Sensed {
         let failing = self.failing_maintenance();
         let all = chains(self.ledger);
@@ -482,9 +544,9 @@ impl Facts<'_> {
                 // over is still owed.
                 let (left, moot): (Vec<_>, Vec<_>) =
                     owed.into_iter().partition(|item| item.kind == WorkItemKind::FollowUp);
-                sensed.leftovers.extend(
-                    moot.iter().filter(|item| !is_active(item)).map(|item| item.id.clone()),
-                );
+                sensed.leftovers.extend(moot.iter().filter(|item| !is_active(item)).map(|item| {
+                    (item.id.clone(), Moot::Closed("A later maintenance run passed.".into()))
+                }));
                 owed = left;
             }
             sensed.obligations.extend(chain_obligation(chain, &owed));
@@ -505,6 +567,7 @@ impl Facts<'_> {
             }
         }
         sensed.obligations.extend(self.escalations());
+        self.place_the_rest(&all, &mut sensed);
         sensed
             .obligations
             .sort_by(|a, b| (a.opened_at, &a.key).cmp(&(b.opened_at, &b.key)));

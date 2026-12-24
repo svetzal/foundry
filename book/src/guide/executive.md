@@ -5,7 +5,8 @@ can, decides what it may, and asks you the rest in plain words. It also carries
 out instructions you give it.
 
 Use the Executive page in ops-visualizer to read its records, answer its
-questions and submit instructions. Foundry keeps every record when you close the
+questions and submit instructions. You can also answer with
+[`foundry queue answer`](./work-queue.md#answer-a-question). Foundry keeps every record when you close the
 browser. The daemon runs assessments and decisions through its local Codex CLI.
 Check the login with `codex login status` under the account that runs the daemon.
 
@@ -22,17 +23,35 @@ obligation, with one record:
 | A failed task | Runs it again. Landing settles the failed one |
 | A project whose newest maintenance run failed | Repairs the gates that failed |
 | An escalated campaign outside an initiative | Decides, or asks you |
+| An active campaign that a failed advance left standing still | Advances it |
+| A failed run that a later run of the same kind has done again | Closes it, and names the later run |
+| A failed release, remediation or other run that may change a repository | Asks you once |
+| A failed run that only reads, and that no schedule repeats | Closes it after ten minutes |
+| A scheduled run that failed three times in a row | Asks you once |
 
 Work and its continuations count as one obligation. A repair that fails is the
 next attempt of the same obligation, not a new record.
 
-The executive leaves these alone:
+The executive leaves these to something else:
 
-- work of a live campaign or initiative, and the escalations of its members
+- work of a live campaign or initiative that is still moving
 - work that is queued, running or held
-- major upgrades, which the nightly retries
-- projects that are skipped, unregistered or excluded by the policy
-- work that you cancelled or closed
+- major upgrades, while the nightly retries them
+- failed validations, digests and scans, while a nightly or a sentinel runs them
+  again and fewer than three have failed in a row
+- work that you cancelled, closed or kept
+
+It does nothing in a project that is skipped, unregistered or excluded by the
+policy. Stopped work there waits for you.
+
+### Every stopped item has a holder
+
+Each item in `preserved`, `needs_decision` or `failed` is held by Foundry, held
+by you, or kept because you asked for that. `foundry queue open` sorts them that
+way, and `foundry queue show <id>` prints the next step. Foundry says it holds an
+item only when something in Foundry acts on it: a repair, a scheduled run, or a
+campaign that is moving. See
+[Who settles stopped work](./work-queue.md#who-settles-stopped-work).
 
 When something else settles an obligation first, its record completes. The
 record states an outcome only when the executive's own work, or your answer,
@@ -48,7 +67,54 @@ authority)** as its origin.
 - A later attempt also gets the reason the last one stopped.
 - After two attempts, the executive asks you.
 - When someone cancels a repair, the executive asks before it tries again.
-- At most two repairs wait or run at once. The oldest obligation goes first.
+- At most two repairs wait or run at once. The oldest obligation goes first. The
+  others say that they wait their turn.
+
+### Work no repair fits
+
+Foundry never repeats a release or a remediation by itself. The same goes for
+any other failed run that may change a repository and that no schedule repeats.
+It asks you one question:
+
+- **Start it again** starts the same run once more and closes the failed work.
+- **Close it** closes the failed work and does nothing else.
+
+All failures of the same run in one project share that question. At most three
+questions of this kind wait for you at a time. The oldest failure comes first.
+
+### Runs that a schedule repeats
+
+A failed validation, digest, scan or nightly summary waits for the next scheduled
+run. A good run closes it. After three failures in a row, Foundry stops waiting
+and asks you the question above. When you close it, Foundry asks again only after
+three further failures.
+
+An open security finding works the same way. When three good nightly runs have
+passed and none had a clean audit, Foundry asks you.
+
+### Runs that only read
+
+Some runs change no repository: a drift scout, a dependency listing, a
+validation, a digest, or a supply-chain scan with automatic fixes off. When one
+fails and no schedule repeats it, nothing is left to repair. Foundry waits ten
+minutes, so that whoever started it sees the failure. Then it closes the item
+with the reason. Run it again when you need it.
+
+### Work that waits for other work
+
+A task that waited for work that did not land asks whether to run without it, or
+to close it. While that other work is still to be settled, the task waits with
+it and asks nothing.
+
+A major upgrade becomes a question when three good nightly runs have passed it
+by, or when no nightly would take it up.
+
+### Campaigns that stand still
+
+When an advance of an active campaign fails and nothing else will advance the
+campaign, the executive advances it, ten minutes later at the earliest. The
+limit of two attempts applies. It never advances a paused campaign or a member
+of an initiative.
 
 ### Failed maintenance
 
@@ -60,7 +126,8 @@ maintenance could not repair. It reads the trace of the failed run:
   repair. The task names each failed gate, its command and its output. It may
   not weaken, skip or reconfigure a gate.
 - **The run stopped before maintenance ran.** The executive does nothing and
-  opens no record. The next nightly maintains the project first.
+  opens no record. The next nightly maintains the project first. After three
+  such failures in a row it queues a repair for the failed gates.
 - **The project has `maintain` disabled.** Nothing else would repair it. The
   executive queues a repair for its failed gates straight away.
 - **No gate failed.** The cause is a login, the network or something similar.
@@ -109,7 +176,7 @@ write an answer, or do both.
 - **For any other instruction or observation,** your answer starts a new
   assessment with the original permission.
 
-You can also answer on the campaign's page or with the CLI. The question then
+You can also decide on the campaign's page, or settle the work with the CLI. The question then
 completes itself. If Foundry cannot carry out an answer, the question comes back
 with the reason.
 
@@ -169,7 +236,8 @@ work-item ledger. Every field is optional:
 
 A missing file means the defaults. When the file cannot be read, or names an
 unknown field, the executive takes no action of its own, logs a warning and
-leaves its records as they are. When you turn `self_heal` off or exclude a
+leaves its records as they are. Stopped work then waits for you, and its next
+step says to repair the file. When you turn `self_heal` off or exclude a
 project, its open records complete. Repairs that are already queued stay queued.
 
 Exclude `foundry` on a production daemon. Foundry must not change itself there.

@@ -231,7 +231,7 @@ async fn an_agent_cannot_replace_the_owners_requested_member() {
         .execute(&Fixture::trigger(Some("one")))
         .await
         .unwrap();
-    // A refused choice is a guard rejection, not a failure that needs a person.
+    // A refused choice is a guard rejection, not stopped work.
     assert!(result.success);
     let fact = result.events[0].parse_payload::<InitiativeSteeredPayload>().unwrap();
     assert_eq!(fact.outcome, SteeringOutcome::Rejected);

@@ -1,8 +1,18 @@
-use std::{collections::BTreeMap, io::ErrorKind, path::PathBuf, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    io::ErrorKind,
+    path::PathBuf,
+    sync::{Arc, PoisonError, RwLock},
+};
 
-use super::{heal::Standing, maintenance::RunFailure, wording};
+use super::{
+    care::{Care, Watch},
+    heal::Standing,
+    maintenance::RunFailure,
+    wording,
+};
 use crate::proto::{ExecutiveInvestigation, ExecutiveQuestion, ExecutiveUpdate};
-use foundry_sdk::time::UtcDateTime;
+use foundry_sdk::{time::UtcDateTime, work_item::WorkItem};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Notify};
 use tonic::Status;
@@ -16,6 +26,8 @@ pub(in crate::service) struct Executive {
     /// Why each failed maintenance run failed, by work item id. A stored
     /// trace never changes, so it is read once per daemon process.
     pub(super) run_failures: Arc<Mutex<BTreeMap<String, RunFailure>>>,
+    /// Who holds each stopped item, as the last pass found it.
+    watch: Arc<RwLock<Watch>>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -61,7 +73,12 @@ impl Record {
             view,
             ..Self::default()
         };
-        record.update("queued", "Queued for investigation.".into());
+        let detail = if record.is_standing() {
+            "Foundry found this and starts on it next."
+        } else {
+            "Queued for investigation."
+        };
+        record.update("queued", detail.into());
         record.upgraded()
     }
 
@@ -177,8 +194,12 @@ struct Journal {
     investigations: Vec<Record>,
 }
 
-/// Read the journal, dropping records of single reconciliation findings that
-/// earlier versions kept.
+/// Starts the id of a record about an initiative's overdue question. That
+/// question already waits for the owner.
+const OVERDUE_QUESTION: &str = "obs-initiative-question-";
+
+/// Read the journal, dropping records that earlier versions kept of single
+/// reconciliation findings and of overdue initiative questions.
 fn kept_records<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<Record>, D::Error> {
     #[derive(Deserialize)]
     struct Stored {
@@ -190,7 +211,9 @@ fn kept_records<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<Record
     let stored = Vec::<Stored>::deserialize(input)?;
     Ok(stored
         .into_iter()
-        .filter(|entry| entry.finding.is_none())
+        .filter(|entry| {
+            entry.finding.is_none() && !entry.record.view.id.starts_with(OVERDUE_QUESTION)
+        })
         .map(|entry| entry.record.upgraded())
         .collect())
 }
@@ -202,7 +225,19 @@ impl Executive {
             gate: Arc::default(),
             wake: Arc::default(),
             run_failures: Arc::default(),
+            watch: Arc::default(),
         }
+    }
+
+    /// Who holds `item`, from memory alone. `None` for one that has not stopped.
+    pub(in crate::service) fn care(&self, item: &WorkItem) -> Option<Care> {
+        self.watch.read().unwrap_or_else(PoisonError::into_inner).care(item)
+    }
+
+    /// Change what reads are told. Every change replaces whole maps, so a lock
+    /// another thread broke still holds a complete answer.
+    pub(super) fn watch<T>(&self, change: impl FnOnce(&mut Watch) -> T) -> T {
+        change(&mut self.watch.write().unwrap_or_else(PoisonError::into_inner))
     }
 
     async fn read(&self) -> Result<Journal, Status> {
@@ -224,7 +259,7 @@ impl Executive {
             .rev()
             .map(|record| record.view)
             .collect();
-        // Keep work that needs a person visible above routine activity and history.
+        // Keep questions for the owner visible above routine activity and history.
         views.sort_by_key(|v| match v.state.as_str() {
             "needs_attention" => 0,
             "queued" | "investigating" | "waiting" => 1,
@@ -260,6 +295,7 @@ impl Executive {
             foundry_sdk::files::nonblocking::rename(&temp, &self.path)
                 .await
                 .map_err(|e| Status::internal(e.to_string()))?;
+            self.watch(|watch| watch.follow(&journal.investigations));
         }
         Ok(value)
     }

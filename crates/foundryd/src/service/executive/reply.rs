@@ -15,6 +15,7 @@ use crate::proto::{
 use crate::service::{executive_actions::TaskRequest, work_item_ops::DirectedResume};
 use foundry_sdk::{
     campaign::CampaignStatus,
+    executive::ANSWER_PREFIX,
     recovery::RecoveryState,
     work_item::{WorkItemKind, WorkItemState},
 };
@@ -331,5 +332,5 @@ fn accept(
 }
 
 fn in_words(evidence: &str) -> String {
-    format!("Operator response: {evidence}")
+    format!("{ANSWER_PREFIX}{evidence}")
 }

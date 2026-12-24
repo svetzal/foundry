@@ -242,9 +242,10 @@ state that may still hold an obligation (`preserved`, `needs_decision`,
 | `foundry gates <project>` | Auto-discover quality gates |
 | `foundry pipeline <project>` | Check GitHub Actions pipeline health and auto-remediate failures (CheckPipeline → RemediatePipeline) |
 | `foundry release <project> [--bump patch\|minor\|major]` | Agent-driven release workflow (ExecuteRelease → WatchPipeline → InstallLocally) |
-| `foundry queue [show <id>\|open] [--source <kind>:<ref>]` | Read the work-item ledger: what is running, queued, open (needs a person, followed by every escalated campaign as its own row) and the newest 20 settled items; `--source` lists one dispatcher's items (`campaign:<name>`, `sentinel:<name>`, `operator:<host>`, `work_item:<parent id>`); `--json` and `--offline` supported. Read-only |
+| `foundry queue [show <id>\|open] [--source <kind>:<ref>]` | Read the work-item ledger: what is running, queued, stopped (by who settles it: `Needs you`, `Foundry is on it`, `Kept`) and the newest 20 settled items; `--source` lists one dispatcher's items (`campaign:<name>`, `sentinel:<name>`, `operator:<host>`, `work_item:<parent id>`); `--json` and `--offline` supported. Read-only |
 | `foundry queue reconcile [--prune-branches]` | Run the canonical reconciler now through the daemon and print this invocation’s digest; no offline fallback. `--prune-branches` deletes orphan `foundry-task/*` branches origin's registered branch contains |
 | `foundry queue resume <id> [--origin <text>] [--after <id>]... [--not-before <when>]` | Resume preserved work through a linked, queued continuation; daemon required |
+| `foundry queue answer <id> [--option <option-id>] [--text <words>]` | Answer a question from `Needs you` with one of its options, in words, or both; daemon required |
 | `foundry queue close <id> --reason <text> [--origin <text>]` | Discharge preserved/needs_decision/failed items via the daemon; Foundry then disposes of their worktree and task branches |
 | `foundry queue cancel <id> [--origin <text>]` | Cancel submitted/queued/held items via the daemon |
 | `foundry queue hold <id> [--origin <text>]` | Take a queued item out of the scheduler's hands until released |
@@ -504,6 +505,38 @@ authority. `book/src/guide/executive.md` states the rules for operators.
   `campaign_settlement_recheck_projects` ([]). Malformed means no autonomous
   action. The production daemon must exclude `foundry`, because no task may run
   against it there.
+- Every stopped item has one holder: `foundry`, `owner` or `kept`
+  (`WorkItem.care`). `placement.rs` (`Facts::place`) is exhaustive and part of
+  `sense`: what is no obligation is overtaken or closed, held with a true next
+  step, or behind another stopped item. Never write a next step that no code
+  path carries out. A new `WorkItemKind` or recurring root needs a place there.
+  Work Foundry may not touch (policy, skipped or unregistered project) is the
+  owner's.
+- `care.rs` keeps the last pass's answer in memory for `ListWorkItems` and
+  `GetWorkItem`; reads touch no executive file. An answer holds for the exact
+  state, settle time and reason the pass saw; otherwise the item reads
+  `Foundry has not looked at this yet.` It is never written to the ledger.
+- A pass that changes the care of any stopped item sends one
+  `executive_investigation_updated` on Watch with empty `investigation_id` and
+  `state` and the ids in `work_item_ids`; none when nothing changed.
+- A failed `workflow` that a later landed run of the same root, project and
+  campaign or initiative did again settles `landed`
+  (`WorkItemStore::settle_overtaken`). An active standalone campaign that
+  nothing else advances is advanced under the two-attempt limit. Failed releases,
+  remediations and other runs no schedule repeats are asked about, one record per
+  project and root type, at most three such questions open at once
+  (`heal::OPEN_ASKS`). Foundry never repeats a release by itself.
+- No failure waits for a schedule forever. After `UNEXPLAINED_RUNS` (3) failures
+  in a row of one root type and project, the next scheduled run is no longer
+  promised and the owner is asked. `Facts::failed_in_a_row` counts back to the
+  last good run or the owner's last close; items the executive closed itself
+  still count. Three good nights without a clean audit do the same for an open
+  advisory, and three nights that never reached maintenance start a repair.
+- A failed run that only reads and that no schedule repeats is closed ten
+  minutes after it settled. `placement::only_reads` is the one list of those
+  root types; a type it does not name is asked about. The nightly summary is not
+  on it, because it also starts major upgrades. A supply-chain scan counts only
+  when it reserved no projects, which means that auto-fix was off.
 - The RPC contract is `contracts/executive-v2.json`, shared with ops-visualizer.
 
 ### Campaign commands
@@ -552,17 +585,18 @@ are legal.
 
 `foundry queue` is the operator-facing read of the daemon-owned work-item
 ledger. The overview, `show` and `open` are read-only — they change no item and dispatch
-nothing. Group membership and order come from the daemon's `ListWorkItems`
-response; the CLI groups by state and never re-sorts. The 20-item cap applies to
+nothing. Order comes from the daemon's `ListWorkItems`
+response; the CLI groups by state, and stopped items by `care`, and never re-sorts. The 20-item cap applies to
 the settled group alone.
 
 | Command | Daemon required? | Notes |
 |---------|-----------------|-------|
-| `foundry queue [--source <kind>:<ref>]` | Yes (or `--offline`) | Renders `ListWorkItems` as four groups: running, queued (`submitted`/`queued`/`held`), open (`preserved`/`needs_decision`/`failed`, then every escalated campaign from `ListCampaigns`), and the newest 20 settled (`landed`/`cancelled`). `--source` is the RPC's exact-match source filter (also on `open`, before or after it); an unknown kind is INVALID_ARGUMENT. `campaign:<name>` also selects that campaign's escalation; `initiative:<name>` selects its initiative escalation. Other kinds select none. Rows carry a source column, `-` when none was recorded |
+| `foundry queue [--source <kind>:<ref>]` | Yes (or `--offline`) | Renders `ListWorkItems` in groups: running, queued (`submitted`/`queued`/`held`), stopped (see `queue open`), and the newest 20 settled (`landed`/`cancelled`). `--source` is the RPC's exact-match source filter (also on `open`, before or after it); an unknown kind is INVALID_ARGUMENT. `campaign:<name>` also selects that campaign's escalation; `initiative:<name>` selects its initiative escalation. Other kinds select none. Rows carry a source column, `-` when none was recorded |
 | `foundry queue show <id>` | Yes (or `--offline`) | Renders `GetWorkItem` as one item's full durable record; an absent optional prints no line at all, so a recorded `worktree_removed: false` reads `no` while an unrecorded one is silent. Then renders `ListWorkItemEvents`: the item's own `work_item_*` events from the durable event log, one line each, selected by exact payload `item_id` (never by trace or project) across every monthly file, oldest first; an item with none prints `(no events)` |
 | `foundry queue reconcile [--prune-branches]` | Yes | `ReconcileWork`: run now and print this invocation’s digest; rejects `--offline`; failures surface as INTERNAL; `prune_branches` deletes contained orphan branches |
-| `foundry queue open` | Yes (or `--offline`) | Renders `ListWorkItems`, open group only, then one `campaign <name> … escalated <when> <reason>` row per escalated campaign with `next: foundry campaign show <name> (<controls>)`. Escalations are campaign state, never ledger items: they come from `ListCampaigns` (offline: the campaign store plus the event-log fallback). Every escalated campaign is listed, also one with an open cycle item, and its row names that item (`(open cycle <id>)`). A cycle kept by `campaign cancel --now` gets a `next: foundry queue resume <id> \| foundry queue close <id> …` line |
+| `foundry queue open` | Yes (or `--offline`) | Stopped work only (`render/stopped.rs`). **Needs you**: the questions of `ListExecutiveInvestigations`, escalated initiatives, escalated campaigns with no executive decision under way, and items with `care.holder` `owner` and no question, each with a `next:` command. A question prints its options (id, label, recommended mark) and its `queue answer` command; `Nothing needs you.` when empty. **Foundry is on it**: items with holder `foundry` (one row per investigation) and campaigns being decided. **Kept**: `campaign cancel --now` work, only when there is some. Anything behind a listed question, campaign or initiative is not listed again. `--offline` and an older daemon give no `care`: a neutral **Stopped** heading with the raw rows. When the questions cannot be read, **Needs you** says so. Escalations are campaign state, never ledger items |
 | `foundry queue resume <id> [--origin <text>] [--after <id>]... [--not-before <when>]` | Yes | `ResumeWorkItem`: resume preserved work through a new task linked by exact `resumes` id, or an open `follow_up` through a new task from trunk that `continues` it, recorded `queued` for the scheduler; an unknown `--after` id or unparsable `--not-before` is INVALID_ARGUMENT; rejects `--offline` |
+| `foundry queue answer <id> [--option <option-id>] [--text <words>]` | Yes | `ReplyExecutiveInvestigation` to the question the record asks now: `attention_at` is its latest update. `request_id` is `foundry_sdk::executive::answer_key` over the id, that time, the option and the words, so running the command again records nothing new and says `Already answered`. A question that changed in between refuses the reply. An unknown id or option is refused before anything is sent; rejects `--offline` |
 | `foundry queue close <id> --reason <text> [--origin <text>]` | Yes | `CloseWorkItem`: settle preserved/needs_decision/failed cancelled; nonblank reason; retains prior evidence and disposition; Dispose Cancelled Work then removes unheld refs and worktree; rejects `--offline` |
 | `foundry queue cancel <id> [--origin <text>]` | Yes | `CancelWorkItem`: settle submitted/queued/held cancelled with `cancelled by operator`; rejects `--offline` |
 | `foundry queue hold <id> [--origin <text>]` | Yes | `HoldWorkItem`: queued → held, reason `held by operator`; emits `work_item_held`; rejects `--offline` |
@@ -571,9 +605,10 @@ the settled group alone.
 | `foundry pacing pause\|resume [--lane …]` | Yes | `PausePacing`/`ResumePacing`: persist the lane set to `FOUNDRY_PACING_STATE_PATH` by atomic rename, then emit `pacing_paused`/`pacing_resumed` for project `system`; rejects `--offline` |
 | `foundry pacing drain [--timeout <duration>]` | Yes | `PausePacing` on every lane, then watch `work_item_settled` until no running item remains; on timeout re-reads `GetPacing` and exits 1 naming what still runs; does not resume lanes; rejects `--offline` |
 
-All three take `--json`. The list forms emit an object
-`{"items": [...], "escalated_campaigns": [...]}` (through 0.44.4, a bare array
-of items), `show` emits an object (the record's keys unchanged, plus an `events`
+All three take `--json`. The list forms emit an object with the arrays `items`,
+`escalated_campaigns`, `escalated_initiatives` and `decisions` (the executive
+records in `needs_attention`; `decisions_unavailable` says why it is empty when
+nobody could say). A stopped item has `care`. `show` emits an object (the record's keys unchanged, plus an `events`
 array), optional fields are absent when unset, and the human and JSON forms of
 one command render from the same fetched data.
 

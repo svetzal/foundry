@@ -2,13 +2,16 @@
 use super::{
     FoundryService,
     maintenance::{RunFailure, run_failure},
-    obligations::{Facts, GUIDANCE, Need, Obligation, Sensed, is_active, is_executive_work},
+    obligations::{
+        Act, Facts, GUIDANCE, Moot, Need, Obligation, Sensed, is_active, is_executive_work,
+    },
     policy::ExecutivePolicy,
     store::{Answer, Record},
     wording,
 };
-use crate::proto::{ExecutiveInvestigation, ExecutiveQuestion};
+use crate::proto::{AdvanceCampaignRequest, ExecutiveInvestigation, ExecutiveQuestion};
 use crate::service::{
+    campaign_ops,
     executive_actions::{self, TaskRequest},
     work_item_ops::{self, DirectedResume, ResumeSource, ScheduleHints},
 };
@@ -25,6 +28,12 @@ use tonic::Status;
 /// Repairs of one obligation before the owner is asked, and again after each
 /// time the owner asks for another try.
 const ATTEMPTS: usize = 2;
+/// The options that act on work Foundry has no rule for.
+const REPEAT: &str = "repeat";
+const RELEASE: &str = "release";
+/// Questions about work Foundry has not tried itself that wait for the owner
+/// at once. The rest wait their turn, so old failures never arrive as a flood.
+const OPEN_ASKS: usize = 3;
 /// Who the ledger names for work the owner asked for by answering a question.
 pub(super) const OWNER_ANSWER: &str = "Owner answer to Foundry executive";
 
@@ -64,6 +73,63 @@ pub(super) struct Decided {
     pub escalated_at: Option<UtcDateTime>,
     pub decision: String,
     pub outcome: String,
+}
+
+/// What the executive has under way, against the limits on it.
+pub(super) struct Load {
+    /// Its repairs that wait or run.
+    pub active: usize,
+    /// Its open questions about work it has not tried itself.
+    pub asked: usize,
+}
+
+impl Load {
+    pub(super) fn of(ledger: &WorkItemStore, records: &[Record]) -> Self {
+        let asked = records.iter().filter(|record| {
+            record.is_standing()
+                && record.view.state == "needs_attention"
+                && record.view.campaign.is_empty()
+                && record.standing.attempts.is_empty()
+        });
+        Self {
+            active: ledger.items.iter().filter(|item| is_repair(item, records)).count(),
+            asked: asked.count(),
+        }
+    }
+}
+
+/// Whether `item` is one of the executive's repairs that waits or runs. One an
+/// operator holds uses no place.
+fn is_repair(item: &WorkItem, records: &[Record]) -> bool {
+    // The next cycle of a campaign names its campaign, not who asked for it.
+    let started = || {
+        records
+            .iter()
+            .flat_map(|record| &record.standing.attempts)
+            .any(|attempt| attempt.item.as_deref() == Some(&item.id))
+    };
+    is_active(item) && item.state != WorkItemState::Held && (is_executive_work(item) || started())
+}
+
+/// Who deals with one obligation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Dealt {
+    /// The executive, under this record.
+    Record(String),
+    /// An instruction or observation that already follows this work.
+    Followed(String),
+    /// Work somebody else started.
+    Underway,
+}
+
+impl Dealt {
+    /// The executive's own record.
+    pub(super) fn record(&self) -> Option<&str> {
+        match self {
+            Self::Record(id) => Some(id),
+            Self::Followed(_) | Self::Underway => None,
+        }
+    }
 }
 
 /// The stores as one pass read them, and what they owe.
@@ -155,12 +221,80 @@ fn objective(obligation: &Obligation) -> Option<String> {
              gate. If the cause is a fault of this host, such as an expired login or the network, \
              report it as blocked instead of working around it."
         )),
-        Need::Resume { .. } | Need::NextRun | Need::Decide { .. } => None,
+        Need::Resume { .. }
+        | Need::NextRun
+        | Need::Decide { .. }
+        | Need::Advance { .. }
+        | Need::Ask(_) => None,
     }
 }
 
 fn repair_question(obligation: &Obligation, why: &str) -> ExecutiveQuestion {
     let project = &obligation.project;
+    if let Need::Ask(ask) = &obligation.need {
+        let act = ask.act.as_ref().map(|act| match act {
+            Act::Repeat { name, .. } => wording::option(
+                REPEAT,
+                "Start it again",
+                &format!("Start the {name} again now and close the failed work."),
+                false,
+            ),
+            Act::Release { .. } => wording::option(
+                RELEASE,
+                "Run it anyway",
+                "Run this work now, without what it waits for.",
+                false,
+            ),
+        });
+        return ExecutiveQuestion {
+            text: if act.is_some() {
+                ask.question.clone()
+            } else {
+                format!("Can Foundry close this failed work in {project}?")
+            },
+            background: wording::brief(why, 600),
+            options: act
+                .into_iter()
+                .chain([wording::option("close", "Close it", &ask.close, true)])
+                .collect(),
+        };
+    }
+    if let Need::Advance { campaign } = &obligation.need {
+        return ExecutiveQuestion {
+            text: format!("Should Foundry keep trying to continue {campaign}?"),
+            background: wording::brief(why, 600),
+            options: vec![
+                wording::option(
+                    "retry",
+                    "Try again",
+                    "Start the campaign's next cycle again. Words you add are recorded as your \
+                     decision for it.",
+                    true,
+                ),
+                wording::option(
+                    "close",
+                    "Leave it",
+                    "Close the stopped runs. The campaign stays as it is until you advance it.",
+                    false,
+                ),
+            ],
+        };
+    }
+    if obligation.ask_first.is_some() {
+        return ExecutiveQuestion {
+            text: format!("Should Foundry continue this work in {project}?"),
+            background: wording::brief(why, 600),
+            options: vec![
+                wording::option(
+                    "retry",
+                    "Continue it",
+                    "Continue the work, with anything you add as your decision.",
+                    true,
+                ),
+                wording::option("close", "Leave it", "Close the unfinished work.", false),
+            ],
+        };
+    }
     let maintenance = matches!(obligation.need, Need::Gates { .. } | Need::Unexplained { .. });
     let (text, close) = if maintenance {
         (
@@ -199,6 +333,8 @@ fn outcome_of_landing(record: &Record, ledger: &WorkItemStore) -> Option<String>
     landed.then(|| {
         if record.standing.key.starts_with("maintenance:") {
             format!("Repaired what made maintenance fail in {}.", record.view.project)
+        } else if let Some(campaign) = record.standing.key.strip_prefix("advance:") {
+            format!("Started {campaign} again.")
         } else {
             format!("Finished the work in {} and landed it.", record.view.project)
         }
@@ -214,16 +350,37 @@ pub(super) fn concerns(record: &Record, obligation: &Obligation) -> bool {
             }))
 }
 
-/// Bring the journal's standing records in line with `survey`. Returns the
-/// record of each obligation, in obligation order.
-fn match_records(
+/// The instruction or observation that already follows `obligation`, when that
+/// makes a question or an advance of the executive's own one too many.
+fn followed_by<'a>(records: &'a [Record], obligation: &Obligation) -> Option<&'a Record> {
+    let campaign = match &obligation.need {
+        Need::Advance { campaign } => Some(campaign),
+        _ if obligation.asks_first() => None,
+        _ => return None,
+    };
+    records.iter().find(|record| {
+        let target = &record.view.target_id;
+        !record.is_standing()
+            && !target.is_empty()
+            && !matches!(record.view.state.as_str(), "completed" | "failed")
+            && (obligation.items.contains(target) || campaign == Some(target))
+    })
+}
+
+/// Bring the journal's standing records in line with `survey`. Returns who
+/// deals with each obligation, in obligation order.
+pub(super) fn match_records(
     records: &mut Vec<Record>,
     survey: &Survey,
-) -> (Vec<Option<String>>, HashSet<String>) {
+) -> (Vec<Dealt>, HashSet<String>) {
     let mut changed = HashSet::new();
     let mut used: BTreeSet<usize> = BTreeSet::new();
     let mut matched = Vec::new();
     for obligation in &survey.sensed.obligations {
+        if let Some(follower) = followed_by(records, obligation) {
+            matched.push(Dealt::Followed(follower.view.id.clone()));
+            continue;
+        }
         let found = records
             .iter()
             .position(|record| record.is_standing() && record.standing.key == obligation.key)
@@ -240,7 +397,7 @@ fn match_records(
             }
             // Someone else is already on it.
             None if obligation.busy => {
-                matched.push(None);
+                matched.push(Dealt::Underway);
                 continue;
             }
             None => {
@@ -278,7 +435,7 @@ fn match_records(
             }
         };
         used.insert(at);
-        matched.push(Some(records[at].view.id.clone()));
+        matched.push(Dealt::Record(records[at].view.id.clone()));
     }
     for (at, record) in records.iter_mut().enumerate() {
         let settled = record.is_standing()
@@ -324,8 +481,13 @@ impl FoundryService {
             .read()
             .map_err(|_| internal("registry lock poisoned"))?
             .clone();
+        // A lock another thread broke still holds a whole store: every change
+        // to the sentinels is made on a copy first.
+        let sentinels =
+            self.sentinels.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         let policy = policy.clone();
-        let recent = UtcDateTime::now() - SignedDuration::from_secs(TRACE_GRACE_SECS);
+        let now = UtcDateTime::now();
+        let recent = now - SignedDuration::from_secs(TRACE_GRACE_SECS);
         let (survey, runs) = tokio::task::spawn_blocking(move || {
             let ledger = work_item_ops::load_store(&ledger_path)?;
             let mut campaigns = CampaignStore::load(&campaigns_path).map_err(internal)?;
@@ -346,8 +508,10 @@ impl FoundryService {
                 ledger: &ledger,
                 campaigns: &campaigns,
                 registry: &registry,
+                sentinels: &sentinels,
                 policy: &policy,
                 runs: &runs,
+                now,
             }
             .sense();
             Ok::<_, Status>((
@@ -365,12 +529,9 @@ impl FoundryService {
         Ok(survey)
     }
 
-    /// Open, reopen and complete standing records. Returns the record id of
-    /// each obligation, or none where someone else is already at work.
-    pub(super) async fn follow_obligations(
-        &self,
-        survey: &Survey,
-    ) -> Result<Vec<Option<String>>, Status> {
+    /// Open, reopen and complete standing records, and settle what needs no
+    /// more work. Returns who deals with each obligation.
+    pub(super) async fn follow_obligations(&self, survey: &Survey) -> Result<Vec<Dealt>, Status> {
         let (matched, changed) = self
             .executive
             .edit(|records| {
@@ -387,14 +548,17 @@ impl FoundryService {
         for view in &changed {
             self.announce_executive(view);
         }
-        for id in &survey.sensed.leftovers {
-            let closed = self
-                .close_open_item(id, "A later maintenance run passed.", EXECUTIVE_AUTHORITY)
-                .await;
-            if let Err(error) = closed {
+        for (id, moot) in &survey.sensed.leftovers {
+            let settled = match moot {
+                Moot::Overtaken => {
+                    work_item_ops::settle_overtaken(&self.work_items_path, &self.ctx, id).await
+                }
+                Moot::Closed(reason) => self.close_open_item(id, reason, EXECUTIVE_AUTHORITY).await,
+            };
+            if let Err(error) = settled {
                 // Best-effort: the item stays open and the next pass tries
                 // again; the obligations must not wait for it.
-                tracing::warn!(item_id = %id, %error, "could not close a repair maintenance no longer needs");
+                tracing::warn!(item_id = %id, %error, "could not settle work that needs nothing more");
             }
         }
         Ok(matched)
@@ -414,15 +578,14 @@ impl FoundryService {
         .map(|_| ())
     }
 
-    /// Take one repair a step further. `active` counts the executive's repairs
-    /// that wait or run.
+    /// Take one repair a step further, within the limits on `load`.
     pub(super) async fn repair(
         &self,
         record: &mut Record,
         obligation: &Obligation,
         survey: &Survey,
         policy: &ExecutivePolicy,
-        active: &mut usize,
+        load: &mut Load,
     ) -> Result<(), Status> {
         for attempt in record.standing.attempts.iter_mut().filter(|a| a.item.is_none()) {
             // The daemon may have stopped between the admission and this note.
@@ -458,11 +621,22 @@ impl FoundryService {
             .is_some_and(|attempt| attempt.item.is_none() && attempt.error.is_none());
         if !reserved {
             if let Some(why) = why_ask(&record.standing, obligation, &survey.ledger) {
+                if obligation.asks_first() && record.standing.attempts.is_empty() {
+                    if load.asked >= OPEN_ASKS {
+                        record.update(
+                            "queued",
+                            "Foundry asks you about this once you have answered earlier questions."
+                                .into(),
+                        );
+                        return self.persist_executive(record).await;
+                    }
+                    load.asked += 1;
+                }
                 record.ask(repair_question(obligation, &why));
                 return self.persist_executive(record).await;
             }
-            if *active >= policy.max_active_repairs {
-                record.update("queued", "Waiting for another repair to finish.".into());
+            if load.active >= policy.max_active_repairs {
+                record.update("queued", wait_for_a_turn(policy.max_active_repairs));
                 return self.persist_executive(record).await;
             }
             let number = record.standing.attempts.len() + 1;
@@ -477,13 +651,17 @@ impl FoundryService {
             record.update("investigating", format!("Starting repair {number}."));
             self.persist_executive(record).await?;
         }
-        *active += 1;
+        load.active += 1;
         let started = self.start_repair(record, obligation).await;
         let Some(attempt) = record.standing.attempts.last_mut() else {
             return Err(internal("the reserved repair disappeared"));
         };
         match started {
-            Ok(item) => {
+            Ok(None) => {
+                record.standing.attempts.pop();
+                record.update("waiting", "The campaign is already continuing.".into());
+            }
+            Ok(Some(item)) => {
                 record.view.work_item_id.clone_from(&item);
                 attempt.item = Some(item);
                 record.standing.guidance.clear();
@@ -500,17 +678,22 @@ impl FoundryService {
         self.persist_executive(record).await
     }
 
+    /// Queue the reserved repair and return its item, or `None` when the
+    /// campaign it would continue is already under way.
     async fn start_repair(
         &self,
         record: &Record,
         obligation: &Obligation,
-    ) -> Result<String, Status> {
+    ) -> Result<Option<String>, Status> {
         let trace = record
             .standing
             .attempts
             .last()
             .map(|attempt| attempt.trace.clone())
             .ok_or_else(|| internal("no repair is reserved"))?;
+        if let Need::Advance { campaign } = &obligation.need {
+            return self.advance_stopped_campaign(campaign, trace).await;
+        }
         let guidance = guidance(obligation, &record.standing.guidance);
         if let Need::Resume { item } = &obligation.need {
             let directed = DirectedResume {
@@ -519,7 +702,7 @@ impl FoundryService {
                 guidance,
                 continues: obligation.continues.clone(),
             };
-            return self.resume_directed(item, directed).await;
+            return self.resume_directed(item, directed).await.map(Some);
         }
         let objective =
             objective(obligation).ok_or_else(|| internal("this obligation has no repair"))?;
@@ -535,6 +718,43 @@ impl FoundryService {
             provider: None,
             continues: obligation.continues.clone(),
             parent,
+        })
+        .await
+        .map(Some)
+    }
+
+    /// Advance `campaign` under `trace`. Asking again returns the same item,
+    /// also after a restart.
+    async fn advance_stopped_campaign(
+        &self,
+        campaign: &str,
+        trace: String,
+    ) -> Result<Option<String>, Status> {
+        let (ledger, name) = (self.work_items_path.clone(), campaign.to_owned());
+        self.campaign_operation(move |path, ctx| {
+            let admitted = || {
+                let items = work_item_ops::load_store(&ledger)?.items;
+                Ok::<_, Status>(
+                    items
+                        .into_iter()
+                        .find(|item| item.trace_id.as_ref() == Some(&trace))
+                        .map(|item| item.id),
+                )
+            };
+            if let Some(item) = admitted()? {
+                return Ok(Some(item));
+            }
+            campaign_ops::advance_traced(
+                path,
+                &ledger,
+                ctx,
+                tonic::Request::new(AdvanceCampaignRequest {
+                    name,
+                    operator_origin: EXECUTIVE_AUTHORITY.into(),
+                }),
+                Some(&trace),
+            )?;
+            admitted()
         })
         .await
     }
@@ -576,6 +796,11 @@ impl FoundryService {
             record.complete("This was settled before the answer was carried out.", None);
             return Ok(());
         };
+        if let Need::Ask(ask) = &obligation.need
+            && answer.option_id != "close"
+        {
+            return self.act_as_asked(record, answer, obligation, ask.act.as_ref()).await;
+        }
         if answer.option_id == "close" {
             let reason = if answer.text.trim().is_empty() {
                 "The owner chose to stop trying."
@@ -594,27 +819,106 @@ impl FoundryService {
             );
             return Ok(());
         }
+        if let Need::Advance { campaign } = &obligation.need
+            && !answer.text.is_empty()
+        {
+            self.record_words(campaign, &answer.text).await?;
+        }
         record.standing.allowed = Some(record.standing.attempts.len() + ATTEMPTS);
         record.standing.guidance.clone_from(&answer.text);
         Ok(())
     }
+
+    /// Record the owner's words as a decision on `campaign`, once.
+    async fn record_words(&self, campaign: &str, words: &str) -> Result<(), Status> {
+        let (name, words) = (campaign.to_owned(), words.to_owned());
+        self.campaign_operation(move |path, _| {
+            let mut guard = CampaignStore::lock_exclusive(path).map_err(internal)?;
+            let campaign = guard
+                .store
+                .find_mut(&name)
+                .ok_or_else(|| Status::not_found("the campaign is gone"))?;
+            if campaign.owner_decisions.last().is_some_and(|made| made.decision == words) {
+                return Ok(());
+            }
+            campaign
+                .record_owner_decision(words, UtcDateTime::now(), 0)
+                .map_err(|error| Status::failed_precondition(error.to_string()))?;
+            guard.save().map_err(internal)
+        })
+        .await
+    }
+
+    /// Do what the owner chose about work Foundry has no rule for. Safe to
+    /// repeat after a restart.
+    async fn act_as_asked(
+        &self,
+        record: &mut Record,
+        answer: &Answer,
+        obligation: &Obligation,
+        act: Option<&Act>,
+    ) -> Result<(), Status> {
+        match (answer.option_id.as_str(), act) {
+            (REPEAT, Some(Act::Repeat { item, name })) => {
+                let trace = executive_actions::identity(
+                    b"foundry.executive.repeat/v1",
+                    format!("{}#{}", record.view.id, record.replies.len()).as_bytes(),
+                )
+                .simple()
+                .to_string();
+                let (ledger, item) = (self.work_items_path.clone(), item.clone());
+                let again = self
+                    .campaign_operation(move |_, ctx| {
+                        executive_actions::repeat_run(&ledger, ctx, &item, &trace)
+                    })
+                    .await?;
+                let reason = format!("The owner started this again as {again}.");
+                for id in &obligation.open {
+                    self.close_open_item(id, &reason, OWNER_ANSWER).await?;
+                }
+                record.view.work_item_id = again;
+                record.complete(
+                    "Started it again as you asked.",
+                    Some(format!("Started the {name} again and closed the failed work.")),
+                );
+                Ok(())
+            }
+            (RELEASE, Some(Act::Release { item })) => {
+                work_item_ops::release_item(
+                    &self.work_items_path,
+                    &self.ctx,
+                    &self.pacing,
+                    item.clone(),
+                    OWNER_ANSWER.into(),
+                )
+                .await?;
+                self.pacing_wake.notify_one();
+                record.complete(
+                    "Released as you asked.",
+                    Some(format!("Queued the work in {} again.", record.view.project)),
+                );
+                Ok(())
+            }
+            _ => Err(Status::failed_precondition("choose one of the options")),
+        }
+    }
 }
 
-/// How many of the executive's repairs wait or run. A repair an operator
-/// holds uses no place.
-pub(super) fn active_repairs(ledger: &WorkItemStore) -> usize {
-    ledger
-        .items
-        .iter()
-        .filter(|item| {
-            is_executive_work(item) && is_active(item) && item.state != WorkItemState::Held
-        })
-        .count()
+/// What a repair says while others use every place.
+fn wait_for_a_turn(places: usize) -> String {
+    match places {
+        0 => "Not started: max_active_repairs is 0 in executive-policy.json.".into(),
+        1 => "Waiting its turn. Foundry works on one thing at a time, oldest first.".into(),
+        _ => format!("Waiting its turn. Foundry works on {places} things at a time, oldest first."),
+    }
 }
 
 /// Why the owner is asked instead of starting another repair.
 fn why_ask(standing: &Standing, obligation: &Obligation, ledger: &WorkItemStore) -> Option<String> {
     let last = standing.attempts.last();
+    if let Need::Ask(ask) = &obligation.need {
+        return Some(ask.why.clone());
+    }
     // The owner has just asked for another try.
     if standing.allowed == Some(standing.attempts.len() + ATTEMPTS) {
         return None;
@@ -629,9 +933,15 @@ fn why_ask(standing: &Standing, obligation: &Obligation, ledger: &WorkItemStore)
         && last.is_none()
     {
         return Some(format!(
-            "Maintenance failed three times in a row and no quality gate says why. The last run \
-             said: {reason}"
+            "Maintenance failed three times in a row and no quality gate explains the last \
+             failure. The last run said: {reason}"
         ));
+    }
+    if let Some(why) = &obligation.ask_first
+        && standing.allowed.is_none()
+        && last.is_none()
+    {
+        return Some(why.clone());
     }
     if standing.attempts.len() < standing.allowed.unwrap_or(ATTEMPTS) {
         return None;

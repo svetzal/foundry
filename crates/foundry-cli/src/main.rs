@@ -292,14 +292,14 @@ enum Commands {
         init: bool,
     },
 
-    /// Inspect or control work items (queue, queue show, queue open, queue close, queue cancel, queue hold, queue release, queue resume)
+    /// Inspect or control work items (queue, queue show, queue open, queue answer, queue close, queue cancel, queue hold, queue release, queue resume)
     ///
-    /// `foundry queue` prints running, queued, open and recently settled work
+    /// `foundry queue` prints running, queued, stopped and recently settled work
     /// on one screen; `foundry queue show <id>` prints one item's full durable
     /// record followed by its `work_item_*` events; `foundry queue open` prints
-    /// only the items that still need a person. `close` discharges an open
-    /// obligation; `cancel` withdraws waiting work; `hold` and `release` take a
-    /// queued item out of the scheduler's hands and give it back.
+    /// only what has stopped: what needs you, and what Foundry is settling
+    /// itself. `close` discharges an open obligation; `cancel` withdraws
+    /// waiting work; `hold` and `release` take a queued item out of the scheduler's hands and give it back.
     Queue {
         #[command(subcommand)]
         command: Option<QueueCommands>,
@@ -533,6 +533,18 @@ enum QueueCommands {
         #[arg(long)]
         origin: Option<String>,
     },
+    /// Answer a question Foundry asks you; `queue open` prints its id and options
+    #[command(group = clap::ArgGroup::new("reply").required(true).multiple(true))]
+    Answer {
+        /// The question's id, as `foundry queue open` prints it
+        id: String,
+        /// Choose this option of the question
+        #[arg(long, value_name = "OPTION_ID", group = "reply")]
+        option: Option<String>,
+        /// Answer in your own words, or add them to the option
+        #[arg(long, value_name = "WORDS", group = "reply")]
+        text: Option<String>,
+    },
     /// Close an open obligation; Foundry then removes its worktree and task branches
     Close {
         id: String,
@@ -560,7 +572,7 @@ enum QueueCommands {
         json: bool,
     },
 
-    /// Show only the open group — the work that still needs a person
+    /// Show only what has stopped: what needs you, and what Foundry is settling
     Open {
         /// Emit machine-readable JSON instead of human output
         #[arg(long)]
@@ -910,6 +922,9 @@ async fn handle_queue_command(
         }
         Some(QueueCommands::Reconcile { prune_branches }) => {
             queue_commands::reconcile(addr, offline, prune_branches).await
+        }
+        Some(QueueCommands::Answer { id, option, text }) => {
+            queue_commands::answer(addr, offline, &id, option.as_deref(), text.as_deref()).await
         }
         Some(QueueCommands::Close { id, reason, origin }) => {
             queue_commands::cancel_item(addr, offline, &id, Some(&reason), origin.as_deref()).await
@@ -1386,6 +1401,22 @@ mod cli_surface_tests {
                 assert_eq!(not_before.as_deref(), Some("30m"));
             }
             _ => panic!("expected queue resume"),
+        }
+        assert!(Cli::try_parse_from(["foundry", "queue", "answer", "ex1"]).is_err());
+        match Cli::try_parse_from([
+            "foundry", "queue", "answer", "ex1", "--option", "close", "--text", "Enough.",
+        ])
+        .expect("parse")
+        .command
+        {
+            Commands::Queue {
+                command: Some(QueueCommands::Answer { id, option, text }),
+                ..
+            } => assert_eq!(
+                (id.as_str(), option.as_deref(), text.as_deref()),
+                ("ex1", Some("close"), Some("Enough."))
+            ),
+            _ => panic!("expected queue answer"),
         }
         assert!(matches!(
             Cli::try_parse_from(["foundry", "queue", "hold", "wi_q"])

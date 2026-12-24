@@ -4,7 +4,7 @@
 //! Foundry runs engineering work but, before this ledger, kept no record of
 //! the work *as a unit*: `foundry task` executed at once, a campaign derived
 //! one objective at a time, and the nightly fanned out per project. Nothing
-//! answered "what is running, what still needs a person" without reading raw
+//! answered "what is running, what has stopped" without reading raw
 //! events, worktrees on disk and remote branches.
 //!
 //! A [`WorkItem`] is that record. The store is a single JSON file
@@ -36,7 +36,7 @@ pub const WORK_ITEM_STORE_VERSION: u32 = 1;
 ///
 /// Task kinds retain typed task verdicts. Maintenance, release, remediation
 /// and general workflows share the same durable admission and scheduler. A
-/// follow-up is never admitted to run: it records an obligation for a person.
+/// follow-up is never admitted to run: it records an obligation.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -96,7 +96,7 @@ pub enum WorkItemState {
     Landed,
     /// The work is held on a durable ref for a later cycle.
     Preserved,
-    /// The work stopped on a question only a person can answer.
+    /// The work stopped on a question.
     NeedsDecision,
     /// The work stopped on a fault.
     Failed,
@@ -105,7 +105,8 @@ pub enum WorkItemState {
 }
 
 impl WorkItemState {
-    /// Whether this state still holds an obligation for a person.
+    /// Whether the work stopped and is still to be settled, by Foundry or by
+    /// the owner. The daemon says which when it reports the item.
     #[must_use]
     pub fn is_open(self) -> bool {
         matches!(self, Self::Preserved | Self::NeedsDecision | Self::Failed)
@@ -898,7 +899,7 @@ impl WorkItem {
     ///
     /// The mapping is fixed: `complete` or a landing `remainder` landed; a
     /// non-landing `remainder` or a `defect` is preserved work; a
-    /// `blocked_on_decision` needs a person; a `runner_error` failed.
+    /// `blocked_on_decision` needs a decision; a `runner_error` failed.
     ///
     /// A `complete` whose landing was blocked (`land_blocked` set — trunk
     /// moved and the rebase conflicted, say) is preserved work to reconcile:
@@ -1040,6 +1041,13 @@ impl WorkItem {
                 .is_some_and(|action| action.command == CAMPAIGN_CANCEL_COMMAND)
     }
 
+    /// Whether this run itself ended well. A failed run that a later good run
+    /// settled is `landed` too, but it proves nothing.
+    #[must_use]
+    pub fn ran_well(&self) -> bool {
+        self.state == WorkItemState::Landed && !self.reason.starts_with(SUPERSEDED)
+    }
+
     /// Settle the item `failed` with `reason`, keeping whatever disposition
     /// fields are already known.
     ///
@@ -1057,6 +1065,9 @@ impl WorkItem {
 /// The owner-action command recorded on a campaign cycle that
 /// `foundry campaign cancel --now` stopped without `--discard-work`.
 pub const CAMPAIGN_CANCEL_COMMAND: &str = "campaign_cancel";
+
+/// Starts the reason of a failed run that a later good run settled `landed`.
+const SUPERSEDED: &str = "superseded by ";
 
 /// The reason a held item carries. Stable text: an operator reading the ledger
 /// sees the same phrase every time.
@@ -1454,7 +1465,7 @@ impl WorkItemStore {
             Some(EventType::ValidationRequested) => "validation",
             _ => return Vec::new(),
         };
-        let reason = format!("superseded by {run} {closing_id}, which completed");
+        let reason = format!("{SUPERSEDED}{run} {closing_id}, which completed");
         let (project, submitted_at) = (closing.project.clone(), closing.submitted_at);
         let mut settled = Vec::new();
         for item in self.items.iter_mut().filter(|item| {
@@ -1474,6 +1485,53 @@ impl WorkItemStore {
             settled.push(item.clone());
         }
         settled
+    }
+
+    /// The newest good run that did again what the failed workflow `item` was
+    /// for, or `None` when nothing has.
+    ///
+    /// A run does the same when it has the same root event type and project,
+    /// and the same campaign or initiative when its root names one. It must
+    /// have been submitted after `item` settled, and must not be a dry run. An
+    /// item that recorded an unresolved advisory is never overtaken here: only
+    /// a clean audit settles it (see [`Self::settle_superseded_failures`]).
+    #[must_use]
+    pub fn overtaking_run(&self, item: &WorkItem) -> Option<&WorkItem> {
+        let subject = |item: &WorkItem| {
+            let root = item.started_root.as_ref().or(item.pending_root.as_ref())?;
+            let named = |key: &str| root.payload_str(key).map(str::to_string);
+            Some((root.event_type.clone(), named("campaign"), named("initiative")))
+        };
+        if item.kind != WorkItemKind::Workflow
+            || item.state != WorkItemState::Failed
+            || item.unresolved_advisory.is_some()
+        {
+            return None;
+        }
+        let (wanted, stopped) = (subject(item)?, item.settled_at?);
+        self.items
+            .iter()
+            .filter(|later| {
+                later.kind == WorkItemKind::Workflow
+                    && later.state == WorkItemState::Landed
+                    && later.project == item.project
+                    && later.submitted_at > stopped
+                    && later
+                        .started_root
+                        .as_ref()
+                        .is_some_and(|root| root.throttle.permits_mutation())
+                    && subject(later).as_ref() == Some(&wanted)
+            })
+            .max_by_key(|later| later.submitted_at)
+    }
+
+    /// Settle the failed workflow `id` `landed` when a later good run has
+    /// overtaken it (see [`Self::overtaking_run`]), and return it.
+    pub fn settle_overtaken(&mut self, id: &str, at: UtcDateTime) -> Option<WorkItem> {
+        let later = self.overtaking_run(self.find(id)?)?.id.clone();
+        let item = self.find_mut(id)?;
+        item.settle_landed(&format!("{SUPERSEDED}later run {later}, which completed"), at);
+        Some(item.clone())
     }
 
     /// Every item still `running`.
@@ -2708,6 +2766,39 @@ mod tests {
     }
 
     #[test]
+    fn a_run_a_later_one_settled_did_not_run_well_itself() {
+        let failed = |id: &str, root| {
+            let mut item = run_on(id, "alpha", root, 1);
+            item.settle_failed("boom", fixed(2));
+            item
+        };
+        let good = |id: &str, root| {
+            let mut item = run_on(id, "alpha", root, 100);
+            item.settle_landed("workflow completed", fixed(101));
+            item
+        };
+        let mut store = lineage_store(vec![
+            failed("wi_night", EventType::ProjectRunStarted),
+            good("wi_good_night", EventType::ProjectRunStarted),
+            failed("wi_digest", EventType::OpsDigestStarted),
+            good("wi_good_digest", EventType::OpsDigestStarted),
+        ]);
+        store.settle_superseded_failures("wi_good_night", |_| true, fixed(102));
+        store.settle_overtaken("wi_digest", fixed(102)).unwrap();
+        let well: Vec<_> =
+            store.items.iter().map(|item| (item.state.tag(), item.ran_well())).collect();
+        assert_eq!(
+            well,
+            [
+                ("landed", false),
+                ("landed", true),
+                ("landed", false),
+                ("landed", true)
+            ]
+        );
+    }
+
+    #[test]
     fn owner_closed_preserved_and_undecided_runs_are_never_superseded() {
         for state in [
             WorkItemState::Cancelled,
@@ -2740,6 +2831,82 @@ mod tests {
             let later = run_on("wi_b", "alpha", closing.clone(), 100);
             assert_eq!(superseded_by(later, failed), closes, "{closing} after {earlier}");
         }
+    }
+
+    #[test]
+    fn a_later_good_run_of_the_same_workflow_overtakes_a_failed_one() {
+        use EventType::{CommitDigestStarted, OpsDigestStarted};
+        let old = || {
+            let mut item = run_on("wi_old", "system", OpsDigestStarted, 1);
+            item.settle_failed("boom", fixed(10));
+            item
+        };
+        let good = |id: &str, project: &str, root, seconds| {
+            let mut item = run_on(id, project, root, seconds);
+            item.settle_landed("workflow completed", fixed(seconds + 1));
+            item
+        };
+        let dry = |mut item: WorkItem| {
+            item.started_root.as_mut().unwrap().throttle = crate::throttle::Throttle::DryRun;
+            item
+        };
+        let failed = |mut item: WorkItem| {
+            item.settle_failed("boom", fixed(30));
+            item
+        };
+        let advised = |mut item: WorkItem| {
+            item.unresolved_advisory = Some("CVE-1".to_string());
+            item
+        };
+        let check = |why: &str, earlier: WorkItem, later: WorkItem, overtaken: bool| {
+            let before = earlier.clone();
+            let mut store = lineage_store(vec![earlier, later]);
+            let settled = store.settle_overtaken("wi_old", fixed(500));
+            assert_eq!(settled.is_some(), overtaken, "{why}");
+            let after = store.find("wi_old").unwrap();
+            if overtaken {
+                assert_eq!(after.state, WorkItemState::Landed);
+                assert_eq!(after.reason, "superseded by later run wi_new, which completed");
+            } else {
+                assert_eq!(after, &before, "{why}");
+            }
+        };
+        let ops = |seconds| good("wi_new", "system", OpsDigestStarted, seconds);
+        check("same run", old(), ops(20), true);
+        check("other run", old(), good("wi_new", "system", CommitDigestStarted, 20), false);
+        check("other project", old(), good("wi_new", "alpha", OpsDigestStarted, 20), false);
+        check("overlapping", old(), ops(9), false);
+        check("dry run", old(), dry(ops(20)), false);
+        check(
+            "failed too",
+            old(),
+            failed(run_on("wi_new", "system", OpsDigestStarted, 20)),
+            false,
+        );
+        check("advisory", advised(old()), ops(20), false);
+    }
+
+    #[test]
+    fn a_run_for_one_campaign_never_overtakes_another_campaigns() {
+        let advance = |id: &str, campaign: &str, seconds| {
+            let mut item = run_on(id, "alpha", EventType::CampaignAdvanceRequested, seconds);
+            item.started_root.as_mut().unwrap().payload =
+                serde_json::json!({ "campaign": campaign });
+            item
+        };
+        let mut old = advance("wi_old", "tidy", 1);
+        old.settle_failed("boom", fixed(10));
+        let landed = |mut item: WorkItem| {
+            item.settle_landed("workflow completed", fixed(90));
+            item
+        };
+        let store = lineage_store(vec![
+            old.clone(),
+            landed(advance("wi_other", "speed", 20)),
+            landed(advance("wi_first", "tidy", 21)),
+            landed(advance("wi_last", "tidy", 22)),
+        ]);
+        assert_eq!(store.overtaking_run(&old).unwrap().id, "wi_last");
     }
 
     #[test]

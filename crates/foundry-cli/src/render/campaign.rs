@@ -1033,6 +1033,7 @@ mod tests {
             continues: Vec::new(),
             follow_up: None,
             ci: None,
+            care: None,
         }
     }
 

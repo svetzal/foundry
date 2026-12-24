@@ -82,7 +82,7 @@ fn known_source_kinds() -> String {
 /// Which ordering group an item's state puts it in.
 ///
 /// The groups are the reading order an operator wants: what is under way, what
-/// is waiting, what still needs a person, and finally what is done with.
+/// is waiting, what has stopped, and finally what is done with.
 fn order_group(state: WorkItemState) -> u8 {
     match state {
         WorkItemState::Running => 0,
@@ -190,6 +190,7 @@ fn item_to_proto(item: &WorkItem) -> ProtoWorkItem {
         continues: item.continues.clone(),
         follow_up: item.follow_up.as_ref().map(follow_up_to_proto),
         ci: item.ci.as_ref().map(trunk_ci_to_proto),
+        care: None,
     }
 }
 
@@ -271,8 +272,17 @@ fn parse_source_filter(kind: &str, reference: &str) -> Result<Option<SourceFilte
     Ok(Some((kind, reference.to_string())))
 }
 
+/// Wire form of one ledger record with who holds it now, for a read.
+fn item_with_care(item: &WorkItem, executive: &super::executive::Executive) -> ProtoWorkItem {
+    ProtoWorkItem {
+        care: executive.care(item).map(|care| care.to_proto()),
+        ..item_to_proto(item)
+    }
+}
+
 pub(super) fn list(
     work_items_path: &Path,
+    executive: &super::executive::Executive,
     request: Request<ListWorkItemsRequest>,
 ) -> Result<Response<ListWorkItemsResponse>, Status> {
     let request = request.into_inner();
@@ -281,20 +291,21 @@ pub(super) fn list(
     let store = load_store(work_items_path)?;
     let items = selected(&store, &request.project, state, source.as_ref())
         .iter()
-        .map(item_to_proto)
+        .map(|item| item_with_care(item, executive))
         .collect();
     Ok(Response::new(ListWorkItemsResponse { items }))
 }
 
 pub(super) fn get(
     work_items_path: &Path,
+    executive: &super::executive::Executive,
     request: Request<GetWorkItemRequest>,
 ) -> Result<Response<GetWorkItemResponse>, Status> {
     let id = request.into_inner().id;
     let store = load_store(work_items_path)?;
     match store.find(&id) {
         Some(item) => Ok(Response::new(GetWorkItemResponse {
-            item: Some(item_to_proto(item)),
+            item: Some(item_with_care(item, executive)),
         })),
         None => Err(Status::not_found(format!("work item '{id}' not found"))),
     }
@@ -440,6 +451,36 @@ fn lifecycle_event(
         payload,
     )
     .with_trace_id(item.trace_id.clone()))
+}
+
+/// Settle the failed workflow `id` when a later good run has overtaken it, and
+/// announce it as every settlement is. Settles nothing when that is no longer so.
+pub(super) async fn settle_overtaken(
+    path: &Path,
+    ctx: &super::RuntimeContext,
+    id: &str,
+) -> Result<(), Status> {
+    let (path, id) = (path.to_path_buf(), id.to_owned());
+    let settled = tokio::task::spawn_blocking(move || {
+        let _guard = foundry_sdk::work_item::ledger_write_gate()
+            .lock()
+            .map_err(|_| Status::internal("work-item ledger write gate poisoned"))?;
+        let mut store = load_store(&path)?;
+        let settled = store.settle_overtaken(&id, foundry_sdk::time::UtcDateTime::now());
+        if settled.is_some() {
+            store.save(&path).map_err(|error| {
+                Status::internal(format!("failed to persist work-item state: {error}"))
+            })?;
+        }
+        Ok::<_, Status>(settled)
+    })
+    .await
+    .map_err(|error| Status::internal(format!("work-item mutation did not finish: {error}")))??;
+    if let Some(item) = settled {
+        let event = lifecycle_event(foundry_sdk::event::EventType::WorkItemSettled, &item)?;
+        ctx.engine.process(event).await;
+    }
+    Ok(())
 }
 
 /// Owner hold: a `queued` item leaves the scheduler's hands until released.

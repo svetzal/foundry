@@ -137,15 +137,15 @@ The filter is an exact match on kind and ref, applied by the daemon's
 `ListWorkItems` (and by the same selection offline); an unknown kind, or a kind
 with no ref, is refused. `--source` goes before or after `open`. `foundry
 campaign show <name>` lists the campaign's cycles through this same filter. The
-filter also selects [escalated campaigns](#escalated-campaigns-wait-on-you-too):
-`campaign:<name>` shows that campaign's escalation, and every other kind shows
-none.
+filter also selects [escalated campaigns](#escalated-campaigns): `campaign:<name>`
+shows that campaign's escalation, and every other kind shows none. Questions show
+when they concern the selected items or campaign.
 
 ## The states
 
 An item moves through unsettled states, then settles. Settled does not mean
-finished: three of the settled states still hold an obligation for a person,
-which is why the ledger says an item **settles** rather than completes.
+finished: in three of the settled states the work stopped and is still to be
+settled, which is why the ledger says an item **settles** rather than completes.
 
 | State | Meaning | Group |
 |-------|---------|-------|
@@ -154,7 +154,7 @@ which is why the ledger says an item **settles** rather than completes.
 | `held` | Taken out of the scheduler's hands by `queue hold` until released | Queued |
 | `running` | An agent is working on it | Running |
 | `preserved` | Work is held on a durable ref for a later cycle | **Open** |
-| `needs_decision` | Work stopped on a question only a person can answer | **Open** |
+| `needs_decision` | Work stopped on a question | **Open** |
 | `failed` | Work stopped on a fault | **Open** |
 | `landed` | The work reached trunk | Terminal |
 | `cancelled` | An operator stopped the work | Terminal |
@@ -169,42 +169,46 @@ failure that neither explains keeps the reason `workflow failed; inspect its
 trace`.
 
 `landed` and `cancelled` are **terminal** — nothing more is owed.
-`preserved`, `needs_decision` and `failed` are **open** — settled, but still
-carrying something for you to discharge. `foundry queue open` is that set, plus
-every escalated campaign.
+`preserved`, `needs_decision` and `failed` are **open**: the work stopped, and
+Foundry or you still settle it.
 
-### Escalated campaigns wait on you too
+### Who settles stopped work
 
-An escalated campaign has stopped until its owner decides, resumes, completes or
-cancels it. That is as much "waiting on you" as a preserved item, but it is
-campaign state, not a unit of executed work, so the ledger never records it as
-an item. On 2026-10-11 two of four escalated campaigns had no open item at all,
-because they escalated after their final cycle landed, and `queue open` did not
-show them.
+Every open item has one holder. The daemon works it out and sends it with the
+item as `care`:
 
-So `foundry queue open`, and the open group of the `foundry queue` overview,
-list every escalated campaign after the open items, one row each:
+| Holder | What it means |
+|--------|---------------|
+| `foundry` | Foundry is settling it, or has a next step for it, such as the next nightly run |
+| `owner` | It waits for you. Foundry asked a question about it, or may not act on it |
+| `kept` | You cancelled its campaign and kept its work. Nothing is owed |
 
-```text
-Open — needs a person
-  wi_ccc3  beta  major_upgrade  maintenance  sentinel:nightly-maintenance  preserved  2026-09-29T03:10:00+00:00  gates red after the bump
-  campaign  mojentic-ex-v2  mojentic-ex  escalated  2026-10-11T03:12:40+00:00  campaign cycle budget exhausted (6)
-            next: foundry campaign show mojentic-ex-v2 (decide, resume, complete, cancel)
-```
+`care` also gives the next step in one sentence. When a question or a repair
+covers the item, it gives the id of that investigation. The
+[executive guide](./executive.md) lists what Foundry does about each kind of
+stopped work.
 
-The row carries the campaign, its project, when it escalated and why (see
-[What an escalated campaign shows its owner](./campaigns.md#what-an-escalated-campaign-shows-its-owner)),
-then the command that prints the full reason and the owner's command lines.
+Foundry looks again when work changes, and at least once a minute. Until it has
+looked at an item, the next step is `Foundry has not looked at this yet.` When
+an item changes, the old answer is dropped at once. The ledger does not store
+`care`.
+
+### Escalated campaigns
+
+An escalated campaign has stopped until someone decides. It is campaign state,
+not a unit of executed work, so the ledger never records it as an item. The
+queue views list every escalated campaign, also one with no stopped item:
+
+- When Foundry asks you about the campaign, the question is its row.
+- When Foundry is deciding, the campaign is under **Foundry is on it**.
+- Otherwise it is under **Needs you**, with its reason and the command that
+  prints the full reason and your options. See
+  [What an escalated campaign shows its owner](./campaigns.md#what-an-escalated-campaign-shows-its-owner).
+
 The reason reads `(reason not recorded)` when neither the campaign nor the
-event log has one.
-
-Every escalated campaign is listed, including one that also has an open cycle
-item. The two are not duplicates: the item is the work and its evidence (a
-preserved ref, a failure), the campaign row is the decision and the commands
-that answer it. The row names the item, as `(open cycle wi_…)`, so they read as
-one obligation. Hiding the campaign row when an item exists would hide the
-reason and the commands again, which is the defect this fixes; hiding the item
-would make the ledger view incomplete.
+event log has one. Stopped cycles of a campaign under **Needs you** are not
+listed again; `foundry campaign show <name>` lists them. A campaign that belongs
+to an escalated initiative is shown by the initiative's row.
 
 Every kind enters `queued` and starts only when the shared scheduler permits.
 Its `reason` names what it waits on, or says `ready`. The `submitted` state
@@ -283,25 +287,26 @@ durable JSONL event log.
 foundry queue [--source <kind>:<ref>] [--json] [--offline]
 foundry queue show <id> [--json] [--offline]
 foundry queue open [--source <kind>:<ref>] [--json] [--offline]
+foundry queue answer <id> [--option <option-id>] [--text <words>]
 foundry queue hold <id> [--origin <text>]
 foundry queue release <id> [--origin <text>]
 ```
 
 ### `foundry queue`
 
-Prints four groups on one screen, in this order:
+Prints these groups on one screen, in this order:
 
 1. **Running** — items an agent is working on, by start time.
 2. **Queued** — items in `submitted`, `queued` or `held`, by submission time.
-3. **Open — needs a person** — `preserved`, `needs_decision` and `failed`,
-   newest settlement first.
+3. **Stopped work**, by who settles it: **Needs you**, **Foundry is on it** and,
+   when there is any, **Kept**. See [`foundry queue open`](#foundry-queue-open).
 4. **Settled (last 20)** — the newest 20 terminal (`landed`, `cancelled`)
    items. Older terminal items are omitted; the terminal group grows forever, so
    the overview shows only its newest page. The cap applies to this group alone.
 
-Each line shows the item's id, project, kind, lane, source (`-` when none was
+Each running, queued and settled line shows the item's id, project, kind, lane, source (`-` when none was
 recorded), state, the timestamp that placed it in its group, and the one-line
-reason:
+reason. A long reason is shortened; `queue show` prints all of it.
 
 ```text
 Running
@@ -310,8 +315,12 @@ Running
 Queued
   (none)
 
-Open — needs a person
-  wi_ccc3  beta  major_upgrade  maintenance  sentinel:nightly-maintenance  preserved  2026-09-29T03:10:00+00:00  gates red after the bump
+Needs you
+  Nothing needs you.
+
+Foundry is on it
+  beta  7h  wi_ccc3  major upgrade preserved: bump serde to 2.0
+            The nightly majors lane takes this upgrade up again while it is wanted.
 
 Settled (last 20)
   wi_ddd4  alpha  release  maintenance  -  landed  2026-09-28T02:40:00+00:00  released v1.2.0
@@ -343,6 +352,8 @@ Origin:           nightly majors lane
 Source:           sentinel:nightly-maintenance
 State:            preserved
 Reason:           gates red after the bump; work held on a branch
+Held by:          Foundry
+Next step:        The nightly majors lane takes this upgrade up again while it is wanted.
 Submitted:        2026-09-29T02:00:00+00:00
 Started:          2026-09-29T02:00:01+00:00
 Settled:          2026-09-29T03:10:00+00:00
@@ -378,9 +389,41 @@ reading the log itself is an error, never an empty history.
 
 ### `foundry queue open`
 
-Prints only the open group — the work that still needs a person, then the
-escalated campaigns. This is the command to run when you want the shortest
-possible answer to "what is waiting on me?"
+Prints only what has stopped. Run it to see what waits for you.
+
+```text
+Needs you
+  alpha   2d  Should Foundry start the release in alpha again?
+              repeat  Start it again
+              close   Close it (recommended)
+              next: foundry queue answer 5b0c6a1e-6f0d-4c39-9d57-0f6b1a2c3d4e --option close
+              more: foundry queue show wi_eee5
+  gamma  45m  campaign tidy-cli stopped: two ways to go
+              next: foundry campaign show tidy-cli (decide, resume, complete, cancel)
+
+Foundry is on it
+  beta    7h  wi_ccc3  major upgrade preserved: bump serde to 2.0
+              The nightly majors lane takes this upgrade up again while it is wanted.
+```
+
+- **Needs you** has one row for each thing that waits for you: the questions
+  Foundry asks, the escalated initiatives, the escalated campaigns that Foundry
+  does not decide, and the work Foundry may not act on. The `next:` line names a
+  command you can run. A question also prints its options, and the `next:` line
+  answers it. Work behind a question is not listed again. When there is
+  nothing, the section says `Nothing needs you.`
+- **Foundry is on it** lists stopped work that Foundry settles, and campaigns it
+  is deciding. Work that shares one repair is one row, with the number of other
+  items.
+- **Kept** lists work you kept when you cancelled a campaign. It shows only when
+  there is some.
+
+`foundry queue open --json` prints each question with its background and what each
+option does.
+
+With `--offline`, or from an older daemon, nobody says who settles the work. It
+is then listed under **Stopped**, with its state and reason. When the daemon
+cannot give its questions, **Needs you** says so.
 
 ### `--json`
 
@@ -389,13 +432,17 @@ data as the human form, so the two can never disagree about which items the
 daemon returned.
 
 - `foundry queue --json` and `foundry queue open --json` emit one object with
-  two arrays: `items`, the ledger records, and `escalated_campaigns`, one entry
-  per escalated campaign the view lists. Through 0.44.4 both emitted a
+  four arrays: `items`, the ledger records, `escalated_campaigns`, one entry per
+  escalated campaign the view lists, `escalated_initiatives`, and `decisions`,
+  the questions that wait for you. An open item has a `care` object with
+  `holder`, `next_step` and, when there is one, `investigation_id`. A decision
+  is an executive record, with its `question` and `options`. When the questions
+  could not be read, `decisions` is empty and `decisions_unavailable` says why. Through 0.44.4 both emitted a
   bare array of items; a script that read `.[]` now reads `.items[]`. A campaign
   entry carries `name`, `project`, `status`, `cycles_completed`,
   `cycles_landed`, `max_cycles`, `open_escalation` (absent when no reason was
   recorded), `open_cycles` (the ids of its open items, absent when none) and
-  `owner_options` (`control`, `command`, `effect` for each). The two arrays are
+  `owner_options` (`control`, `command`, `effect` for each). The arrays are
   separate because a campaign escalation is not a ledger record: a consumer
   that counts items never counts a campaign.
 - `foundry queue show <id> --json` emits a single JSON object: the record's
@@ -426,10 +473,16 @@ or `false`, so the JSON round-trips the same facts the record carries:
     "verdict": "remainder",
     "preservation_ref": "foundry/majors/serde",
     "worktree": "/home/you/.foundry/worktrees/beta/x",
-    "worktree_removed": false
+    "worktree_removed": false,
+    "care": {
+      "holder": "foundry",
+      "next_step": "The nightly majors lane takes this upgrade up again while it is wanted."
+    }
   }
   ],
-  "escalated_campaigns": []
+  "escalated_campaigns": [],
+  "escalated_initiatives": [],
+  "decisions": []
 }
 ```
 
@@ -443,9 +496,9 @@ grouped nor capped at 20 — so a consumer can apply its own rules.
 
 | Command | Daemon required? | Notes |
 |---------|-----------------|-------|
-| `foundry queue [--source <kind>:<ref>]` | Yes (or `--offline`) | Renders `ListWorkItems`; `--source` is its exact-match source filter. The open group adds the escalated campaigns from `ListCampaigns` |
+| `foundry queue [--source <kind>:<ref>]` | Yes (or `--offline`) | Renders `ListWorkItems`; `--source` is its exact-match source filter. Stopped work comes with its `care`, the questions of `ListExecutiveInvestigations`, and the escalated campaigns and initiatives |
 | `foundry queue show <id>` | Yes (or `--offline`) | Renders `GetWorkItem`, then `ListWorkItemEvents` |
-| `foundry queue open [--source <kind>:<ref>]` | Yes (or `--offline`) | Renders `ListWorkItems`, open group only, then the escalated campaigns from `ListCampaigns` |
+| `foundry queue open [--source <kind>:<ref>]` | Yes (or `--offline`) | The stopped work of `foundry queue` only |
 
 **Online** is the default and is daemon-authoritative. All three commands render
 the daemon's response directly and never read, create or mutate the client-side
@@ -474,6 +527,27 @@ differs from the online path only in transport, never in reading order.
   `FOUNDRY_CAMPAIGNS_PATH`, and recover a pre-record escalation reason from
   `FOUNDRY_EVENTS_DIR`, the same way `ListCampaigns` does. A missing campaign
   store has no campaigns, and a read never creates it.
+
+### Answer a question
+
+```bash
+foundry queue answer 5b0c6a1e-6f0d-4c39-9d57-0f6b1a2c3d4e --option close
+foundry queue answer 5b0c6a1e-6f0d-4c39-9d57-0f6b1a2c3d4e --option repeat --text "The login is fixed."
+```
+
+Copy the id and the option from `foundry queue open`. Give an option, your own
+words, or both. The command prints the question it answered and what the option
+does. Foundry then carries it out.
+
+The answer belongs to the question as it stands when you run the command. If the
+question changes at that moment, the daemon refuses the answer. Run
+`foundry queue open` again to read the new one. You can safely run the same
+command twice: the second time it says `Already answered`, and the daemon records
+nothing new. A different answer to a question that has one is refused.
+
+The command needs the daemon and rejects `--offline`. You can also answer on the
+Executive page of ops-visualizer, or settle the work itself; the question then
+completes.
 
 ### Close or cancel an item
 
@@ -988,7 +1062,7 @@ itself, on the item carrying the aborted run's trace:
   **`preserved`** on the branch (or `bundle:` path) the work was pushed to,
   with the reason `campaign <name> cancelled: <reason>; in-flight work kept at
   <ref>` and an owner action `campaign_cancel` naming your hostname. It moves
-  into `Open — needs a person`, where `queue open` prints the commands for it:
+  under `Kept`, where `queue open` prints the commands for it:
   `next: foundry queue resume <id> | foundry queue close <id> --reason "..."`.
   The campaign's own terminal sweep leaves it alone, and so do settle-time
   disposal and the orphan sweep, until you resume it and the resuming task
@@ -1025,8 +1099,8 @@ left for the restart sweep.
 
 A campaign forms each cycle from the previous cycle's preserved ref, or from
 trunk. An earlier cycle left `preserved`, `needs_decision` or `failed` is
-therefore not owed by a person: the campaign carried it, and the campaign's own
-escalation is what reaches a person. Foundry settles such cycles itself, as
+therefore not owed by anyone: the campaign carried it, and only the campaign's
+own escalation can reach you. Foundry settles such cycles itself, as
 `cancelled`, without an `operator_action`, keeping their preservation ref and
 worktree fields:
 

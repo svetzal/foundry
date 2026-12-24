@@ -14,6 +14,9 @@ pub(super) struct ExecutivePolicy {
     pub max_active_repairs: usize,
     /// Projects whose campaigns the executive may recheck from settled evidence.
     pub campaign_settlement_recheck_projects: Vec<String>,
+    /// Stands for a file that cannot be understood. It permits nothing.
+    #[serde(skip)]
+    pub unreadable: bool,
 }
 
 impl Default for ExecutivePolicy {
@@ -23,13 +26,34 @@ impl Default for ExecutivePolicy {
             self_heal_excluded_projects: Vec::new(),
             max_active_repairs: 2,
             campaign_settlement_recheck_projects: Vec::new(),
+            unreadable: false,
         }
     }
 }
 
 impl ExecutivePolicy {
+    pub fn unreadable() -> Self {
+        Self {
+            unreadable: true,
+            ..Self::default()
+        }
+    }
+
     pub fn heals(&self, project: &str) -> bool {
-        self.self_heal && !self.self_heal_excluded_projects.iter().any(|name| name == project)
+        self.forbids(project).is_none()
+    }
+
+    /// Why the executive may not act on `project`, if it may not.
+    pub fn forbids(&self, project: &str) -> Option<String> {
+        if self.unreadable {
+            Some("Foundry cannot read executive-policy.json, so it may not act".into())
+        } else if !self.self_heal {
+            Some("self_heal is off in executive-policy.json".into())
+        } else if self.self_heal_excluded_projects.iter().any(|name| name == project) {
+            Some(format!("executive-policy.json excludes {project}"))
+        } else {
+            None
+        }
     }
 }
 

@@ -7,13 +7,10 @@
 //! functions apply is *grouping by state*, which partitions the daemon order
 //! without disturbing the relative order inside any group.
 //!
-//! The overview and `open` views also take the escalated campaigns the command
-//! selected. A campaign escalation is campaign state, not a ledger record, so
-//! it renders as its own row kind at the end of the open group, and in JSON as
-//! its own `escalated_campaigns` array beside `items`. Every escalated campaign
-//! is listed, including one with an open cycle item of its own: the item is the
-//! work and its evidence, the campaign row is the decision and its commands,
-//! and the row names the item so the two read as one obligation.
+//! The overview and `open` views show stopped work through [`super::stopped`],
+//! by who has the next move. Escalated campaigns and initiatives and Foundry's
+//! questions are not ledger records, so in JSON each has its own array beside
+//! `items`.
 
 use std::fmt::Write as _;
 
@@ -21,7 +18,8 @@ use foundry_sdk::work_item::WorkItemState;
 use foundry_sdk::work_source::{WorkSource, WorkSourceKind};
 use serde::Serialize;
 
-use crate::proto::{Campaign, WorkItem, WorkItemEvent};
+use super::stopped::{self, Decisions, Queue, settle_commands, shorten};
+use crate::proto::{Campaign, ExecutiveInvestigation, Initiative, WorkItem, WorkItemEvent};
 
 /// One wire source as text: `kind:ref`, with ` cycle <n>` when recorded.
 ///
@@ -79,12 +77,7 @@ fn kept_by_campaign_cancel(item: &WorkItem) -> bool {
 /// The owner's commands for a cycle a cancellation kept: resume preserved
 /// work, or look at a worktree whose preservation failed, and close either.
 fn kept_next_line(item: &WorkItem) -> String {
-    let first = if item.state == WorkItemState::Preserved.tag() {
-        format!("foundry queue resume {}", item.id)
-    } else {
-        format!("foundry queue show {}", item.id)
-    };
-    format!("            next: {first} | foundry queue close {} --reason \"...\"", item.id)
+    format!("            {}", settle_commands(item))
 }
 
 /// What a `campaign cancel --now` did to the in-flight cycle's item, once its
@@ -120,12 +113,12 @@ pub fn cancelled_cycle_pending(id: &str) -> String {
 /// grouping the daemon's response by this never reorders anything within a
 /// group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Group {
+pub(super) enum Group {
     /// An agent is working on it.
     Running,
     /// Admitted but not started.
     Queued,
-    /// Settled, but still holding an obligation for a person.
+    /// Stopped, and still to be settled.
     Open,
     /// Done with.
     Settled,
@@ -134,9 +127,9 @@ enum Group {
 /// The group a serialized state tag puts an item in.
 ///
 /// An unrecognised tag is treated as *open*: a state this build does not know
-/// about is exactly the kind of thing a person should look at, so it is
+/// about is something to look at, so it is
 /// surfaced rather than dropped from every group.
-fn group_of(state: &str) -> Group {
+pub(super) fn group_of(state: &str) -> Group {
     match WorkItemState::from_tag(state) {
         Some(WorkItemState::Running) => Group::Running,
         Some(WorkItemState::Submitted | WorkItemState::Queued | WorkItemState::Held) => {
@@ -167,7 +160,7 @@ pub struct Groups<'a> {
     pub running: Vec<&'a WorkItem>,
     /// Items admitted but not started.
     pub queued: Vec<&'a WorkItem>,
-    /// Settled items that still need a person.
+    /// Items that stopped and are still to be settled.
     pub open: Vec<&'a WorkItem>,
     /// Terminal items, newest first, capped at [`SETTLED_SHOWN`].
     pub settled: Vec<&'a WorkItem>,
@@ -196,6 +189,9 @@ pub fn group(items: &[WorkItem]) -> Groups<'_> {
     }
     groups
 }
+
+/// The most characters of a reason one row prints. `queue show` prints it all.
+const ROW_REASON: usize = 160;
 
 /// Column widths for one rendered section.
 ///
@@ -254,7 +250,7 @@ fn item_line(item: &WorkItem, widths: &Widths) -> String {
         source = source_column(item),
         state = item.state,
         stamp = group_stamp(item),
-        reason = item.reason,
+        reason = shorten(&item.reason, ROW_REASON),
         id_w = widths.id,
         project_w = widths.project,
         kind_w = widths.kind,
@@ -283,41 +279,44 @@ fn section(out: &mut String, heading: &str, items: &[&WorkItem]) {
 pub const RUNNING_HEADING: &str = "Running";
 /// Heading for the queued group.
 pub const QUEUED_HEADING: &str = "Queued";
-/// Heading for the open group.
-pub const OPEN_HEADING: &str = "Open — needs a person";
 
 /// Heading for the settled group, naming the cap it applies.
 fn settled_heading() -> String {
     format!("Settled (last {SETTLED_SHOWN})")
 }
 
-/// The whole queue on one screen: running, queued, open (with the escalated
-/// campaigns), then the newest settled items.
+/// The whole queue on one screen: running, queued, what has stopped by who has
+/// the next move, then the newest settled items.
 #[must_use]
-pub fn queue_overview(items: &[WorkItem], escalated: &[Campaign]) -> String {
-    let groups = group(items);
+pub fn queue_overview(queue: &Queue<'_>) -> String {
+    let groups = group(queue.items);
     let mut out = String::new();
     section(&mut out, RUNNING_HEADING, &groups.running);
     section(&mut out, QUEUED_HEADING, &groups.queued);
-    open_section(&mut out, &groups.open, escalated);
+    stopped::sections(&mut out, queue);
     section(&mut out, &settled_heading(), &groups.settled);
     out
 }
 
-/// Only what needs a person: the open items, then the escalated campaigns.
+/// Only what has stopped, by who has the next move.
 #[must_use]
-pub fn open_only(items: &[WorkItem], escalated: &[Campaign]) -> String {
-    let groups = group(items);
+pub fn open_only(queue: &Queue<'_>) -> String {
     let mut out = String::new();
-    open_section(&mut out, &groups.open, escalated);
+    stopped::sections(&mut out, queue);
     out
 }
 
-/// The open group: its items, then one row per escalated campaign, or
-/// `(none)` when both are empty.
-fn open_section(out: &mut String, items: &[&WorkItem], escalated: &[Campaign]) {
-    let _ = writeln!(out, "{OPEN_HEADING}");
-    if items.is_empty() && escalated.is_empty() {
+/// Stopped work with no word of who settles it: the items, then one row per
+/// escalated campaign and initiative, or `(none)`.
+pub(super) fn neutral_section(
+    out: &mut String,
+    heading: &str,
+    items: &[&WorkItem],
+    escalated: &[&Campaign],
+    initiatives: &[Initiative],
+) {
+    let _ = writeln!(out, "{heading}");
+    if items.is_empty() && escalated.is_empty() && initiatives.is_empty() {
         let _ = writeln!(out, "  (none)");
     }
     if !items.is_empty() {
@@ -336,6 +335,14 @@ fn open_section(out: &mut String, items: &[&WorkItem], escalated: &[Campaign]) {
             out,
             "{}",
             escalated_campaign_line(campaign, items, name_width, project_width)
+        );
+    }
+    for initiative in initiatives {
+        let _ = writeln!(
+            out,
+            "  initiative {0}  escalated  {1} open question(s)\n            next: foundry initiative show {0}",
+            initiative.name,
+            initiative.open_questions.len(),
         );
     }
     let _ = writeln!(out);
@@ -368,6 +375,13 @@ fn row_options(campaign: &Campaign) -> Vec<foundry_sdk::campaign::OwnerOption> {
     )
 }
 
+/// The command that shows a campaign's options, and the verbs it offers.
+pub(super) fn campaign_next_line(campaign: &Campaign) -> String {
+    let verbs: Vec<String> =
+        row_options(campaign).into_iter().map(|option| option.control).collect();
+    format!("next: foundry campaign show {} ({})", campaign.name, verbs.join(", "))
+}
+
 /// One escalated campaign as two lines: `campaign`, its name, project, status,
 /// when it escalated and why (naming its open cycle items), then the command
 /// that shows its options and the verbs it offers.
@@ -379,21 +393,20 @@ fn escalated_campaign_line(
 ) -> String {
     let escalation = campaign.open_escalation.as_ref();
     let stamp = escalation.map_or("-", |e| e.escalated_at.as_str());
-    let reason = escalation.map_or(UNRECORDED_ESCALATION, |e| e.reason.as_str());
+    let reason =
+        shorten(escalation.map_or(UNRECORDED_ESCALATION, |e| e.reason.as_str()), ROW_REASON);
     let cycles = open_cycles(campaign, open);
     let cycles = if cycles.is_empty() {
         String::new()
     } else {
         format!(" (open cycle {})", cycles.join(", "))
     };
-    let verbs: Vec<String> =
-        row_options(campaign).into_iter().map(|option| option.control).collect();
     format!(
-        "  campaign  {name:<name_width$}  {project:<project_width$}  {status}  {stamp}  {reason}{cycles}\n            next: foundry campaign show {name} ({verbs})",
+        "  campaign  {name:<name_width$}  {project:<project_width$}  {status}  {stamp}  {reason}{cycles}\n            {next}",
         name = campaign.name,
         project = campaign.project,
         status = campaign.status,
-        verbs = verbs.join(", "),
+        next = campaign_next_line(campaign),
     )
 }
 
@@ -425,6 +438,18 @@ pub fn item_detail(item: &WorkItem) -> String {
     optional_field(&mut out, "Source:", item.source.as_ref().map(source_text).as_deref());
     let _ = writeln!(out, "{:<18}{}", "State:", item.state);
     let _ = writeln!(out, "{:<18}{}", "Reason:", item.reason);
+    if let Some(care) = &item.care {
+        let holder = match care.holder.as_str() {
+            "foundry" => "Foundry",
+            "owner" => "you",
+            "kept" => "nobody; you asked to keep it",
+            other => other,
+        };
+        let _ = writeln!(out, "{:<18}{holder}", "Held by:");
+        let _ = writeln!(out, "{:<18}{}", "Next step:", care.next_step);
+        let investigation = Some(care.investigation_id.as_str()).filter(|id| !id.is_empty());
+        optional_field(&mut out, "Investigation:", investigation);
+    }
     let _ = writeln!(out, "{:<18}{}", "Submitted:", item.submitted_at);
     optional_field(&mut out, "Started:", item.started_at.as_deref());
     optional_field(&mut out, "Settled:", item.settled_at.as_deref());
@@ -632,6 +657,27 @@ pub(crate) struct JsonItem<'a> {
     depends_on: &'a [String],
     #[serde(skip_serializing_if = "Option::is_none")]
     not_before: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    care: Option<JsonCare<'a>>,
+}
+
+/// JSON projection of who settles a stopped item.
+#[derive(Serialize)]
+struct JsonCare<'a> {
+    holder: &'a str,
+    next_step: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    investigation_id: &'a str,
+}
+
+impl<'a> From<&'a crate::proto::WorkItemCare> for JsonCare<'a> {
+    fn from(care: &'a crate::proto::WorkItemCare) -> Self {
+        Self {
+            holder: &care.holder,
+            next_step: &care.next_step,
+            investigation_id: &care.investigation_id,
+        }
+    }
 }
 
 /// JSON projection of a recorded source: the same keys the ledger writes.
@@ -776,6 +822,7 @@ impl<'a> From<&'a WorkItem> for JsonItem<'a> {
             operator_action: item.operator_action.as_ref().map(JsonOperatorAction::from),
             depends_on: &item.depends_on,
             not_before: item.not_before.as_deref(),
+            care: item.care.as_ref().map(JsonCare::from),
         }
     }
 }
@@ -813,21 +860,40 @@ struct JsonEscalatedCampaign<'a> {
 }
 
 /// The list forms' JSON: the ledger items and, beside them, the escalated
-/// campaigns.
+/// campaigns and initiatives, and the questions Foundry asks the owner.
 #[derive(Serialize)]
 struct JsonQueueList<'a> {
     items: Vec<JsonItem<'a>>,
     escalated_campaigns: Vec<JsonEscalatedCampaign<'a>>,
+    escalated_initiatives: &'a [Initiative],
+    decisions: Vec<&'a ExecutiveInvestigation>,
+    /// Why `decisions` is empty when nobody could say what it holds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    decisions_unavailable: Option<&'a str>,
 }
 
-fn queue_list_json<'a>(
-    items: Vec<&'a WorkItem>,
-    open: &[&'a WorkItem],
-    escalated: &'a [Campaign],
-) -> String {
+/// Work under an escalated initiative is told by that initiative.
+fn queue_list_json(queue: &Queue<'_>, open_group_only: bool) -> String {
+    let told = |item: &WorkItem| {
+        group_of(&item.state) == Group::Open
+            && queue.initiatives.iter().any(|one| stopped::is_work_of(one, item))
+    };
+    let open: Vec<&WorkItem> =
+        group(queue.items).open.into_iter().filter(|item| !told(item)).collect();
+    let items = if open_group_only {
+        open.clone()
+    } else {
+        queue.items.iter().filter(|item| !told(item)).collect()
+    };
+    let (decisions, decisions_unavailable) = match queue.decisions {
+        Decisions::Known(records) => (stopped::questions(records).collect(), None),
+        Decisions::Unavailable(why) => (Vec::new(), Some(why)),
+        Decisions::Offline => (Vec::new(), Some("not read with --offline")),
+    };
     to_pretty(&JsonQueueList {
         items: items.into_iter().map(JsonItem::from).collect(),
-        escalated_campaigns: escalated
+        escalated_campaigns: queue
+            .campaigns
             .iter()
             .map(|campaign| JsonEscalatedCampaign {
                 name: &campaign.name,
@@ -840,30 +906,30 @@ fn queue_list_json<'a>(
                     .open_escalation
                     .as_ref()
                     .map(super::campaign::JsonEscalation::from),
-                open_cycles: open_cycles(campaign, open),
+                open_cycles: open_cycles(campaign, &open),
                 owner_options: row_options(campaign),
             })
             .collect(),
+        escalated_initiatives: queue.initiatives,
+        decisions,
+        decisions_unavailable,
     })
 }
 
-/// Every fetched item, in the order it arrived, as the object
-/// `{"items": [...], "escalated_campaigns": [...]}`.
+/// Every fetched item, in the order it arrived, as one object:
+/// `items`, `escalated_campaigns`, `escalated_initiatives` and `decisions`.
 ///
 /// No grouping and no cap: the JSON form is the fetched data, and a consumer
 /// that wants groups applies [`group`]'s rules itself.
 #[must_use]
-pub fn items_json(items: &[WorkItem], escalated: &[Campaign]) -> String {
-    let open = group(items).open;
-    queue_list_json(items.iter().collect(), &open, escalated)
+pub fn items_json(queue: &Queue<'_>) -> String {
+    queue_list_json(queue, false)
 }
 
-/// Only the open group, in the order it arrived, as the object
-/// `{"items": [...], "escalated_campaigns": [...]}`.
+/// The same object as [`items_json`], with only the stopped items.
 #[must_use]
-pub fn open_json(items: &[WorkItem], escalated: &[Campaign]) -> String {
-    let open = group(items).open;
-    queue_list_json(open.clone(), &open, escalated)
+pub fn open_json(queue: &Queue<'_>) -> String {
+    queue_list_json(queue, true)
 }
 
 /// `queue show --json`: one item as a JSON object carrying every record key
@@ -910,7 +976,35 @@ mod tests {
             continues: Vec::new(),
             follow_up: None,
             ci: None,
+            care: None,
         }
+    }
+
+    /// What `--offline` lists.
+    fn offline<'a>(items: &'a [WorkItem], campaigns: &'a [Campaign]) -> Queue<'a> {
+        Queue {
+            items,
+            campaigns,
+            initiatives: &[],
+            decisions: Decisions::Offline,
+            now: foundry_sdk::time::UtcDateTime::from_timestamp(1_790_000_000, 0).unwrap(),
+        }
+    }
+
+    fn queue_overview(items: &[WorkItem], campaigns: &[Campaign]) -> String {
+        super::queue_overview(&offline(items, campaigns))
+    }
+
+    fn open_only(items: &[WorkItem], campaigns: &[Campaign]) -> String {
+        super::open_only(&offline(items, campaigns))
+    }
+
+    fn items_json(items: &[WorkItem], campaigns: &[Campaign]) -> String {
+        super::items_json(&offline(items, campaigns))
+    }
+
+    fn open_json(items: &[WorkItem], campaigns: &[Campaign]) -> String {
+        super::open_json(&offline(items, campaigns))
     }
 
     #[test]
@@ -1025,7 +1119,7 @@ mod tests {
         let headings = [
             RUNNING_HEADING.to_string(),
             QUEUED_HEADING.to_string(),
-            OPEN_HEADING.to_string(),
+            stopped::STOPPED_HEADING.to_string(),
             settled_heading(),
         ];
         let mut cursor = 0usize;
@@ -1039,7 +1133,7 @@ mod tests {
         for expected in [
             ("wi_running", RUNNING_HEADING.to_string()),
             ("wi_queued", QUEUED_HEADING.to_string()),
-            ("wi_failed", OPEN_HEADING.to_string()),
+            ("wi_failed", stopped::STOPPED_HEADING.to_string()),
             ("wi_landed", settled_heading()),
         ] {
             let (id, heading) = expected;
@@ -1109,7 +1203,7 @@ mod tests {
     #[test]
     fn open_only_prints_no_other_heading() {
         let out = open_only(&every_state(), &[]);
-        assert!(out.contains(OPEN_HEADING));
+        assert!(out.contains(stopped::STOPPED_HEADING));
         assert!(!out.contains(RUNNING_HEADING));
         assert!(!out.contains(QUEUED_HEADING));
     }
@@ -1782,7 +1876,7 @@ mod tests {
             open_only(&[], std::slice::from_ref(&campaign)),
             queue_overview(&every_state(), std::slice::from_ref(&campaign)),
         ] {
-            let open = &out[out.find(OPEN_HEADING).expect("open heading")..];
+            let open = &out[out.find(stopped::STOPPED_HEADING).expect("open heading")..];
             let open = &open[..open.find("\n\n").expect("section end")];
             assert!(!open.contains("(none)"), "{out}");
             let row = open
@@ -1857,6 +1951,84 @@ mod tests {
             assert!(rows[1].get("open_cycles").is_none(), "no open cycle, no key");
         }
         let empty: serde_json::Value = serde_json::from_str(&open_json(&[], &[])).expect("parses");
-        assert_eq!(empty, serde_json::json!({"items": [], "escalated_campaigns": []}));
+        assert_eq!(
+            empty,
+            serde_json::json!({
+                "items": [],
+                "escalated_campaigns": [],
+                "escalated_initiatives": [],
+                "decisions": [],
+                "decisions_unavailable": "not read with --offline",
+            })
+        );
+    }
+
+    #[test]
+    fn json_carries_who_holds_an_item_and_the_questions_that_wait() {
+        let mut stopped = item("wi_failed", "failed");
+        stopped.care = Some(crate::proto::WorkItemCare {
+            holder: "owner".to_string(),
+            next_step: "Answer this question: Again?".to_string(),
+            investigation_id: "ex1".to_string(),
+        });
+        let record = |id: &str, state: &str| ExecutiveInvestigation {
+            id: id.to_string(),
+            state: state.to_string(),
+            question: Some(crate::proto::ExecutiveQuestion {
+                text: "Again?".to_string(),
+                options: vec![crate::proto::ExecutiveOption {
+                    id: "repeat".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let records = [record("ex1", "needs_attention"), record("ex2", "waiting")];
+        let items = [stopped, item("wi_running", "running")];
+        let mut queue = offline(&items, &[]);
+        queue.decisions = Decisions::Known(&records);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&super::items_json(&queue)).expect("parses");
+        assert_eq!(
+            parsed["items"][0]["care"],
+            serde_json::json!({
+                "holder": "owner",
+                "next_step": "Answer this question: Again?",
+                "investigation_id": "ex1",
+            })
+        );
+        assert!(parsed["items"][1].get("care").is_none(), "{parsed}");
+        assert_eq!(parsed["decisions"].as_array().unwrap().len(), 1, "{parsed}");
+        assert_eq!(parsed["decisions"][0]["id"], "ex1");
+        assert_eq!(parsed["decisions"][0]["question"]["options"][0]["id"], "repeat");
+        assert!(parsed.get("decisions_unavailable").is_none(), "{parsed}");
+    }
+
+    #[test]
+    fn show_says_who_holds_a_stopped_item_in_full() {
+        let mut stopped = item("wi_failed", "failed");
+        stopped.care = Some(crate::proto::WorkItemCare {
+            holder: "foundry".to_string(),
+            next_step: "The next nightly run repairs this first.".to_string(),
+            investigation_id: String::new(),
+        });
+        let out = item_detail(&stopped);
+        assert!(
+            out.contains(
+                "Held by:          Foundry\nNext step:        The next nightly run repairs this first.\n"
+            ),
+            "{out}"
+        );
+        assert!(!out.contains("Investigation:"), "{out}");
+        assert!(!item_detail(&item("wi_old", "failed")).contains("Held by:"));
+    }
+
+    #[test]
+    fn a_long_reason_is_shortened_in_a_row_and_whole_in_the_record() {
+        let mut long = item("wi_long", "running");
+        long.reason = "reason ".repeat(60).trim().to_string();
+        assert!(!queue_overview(std::slice::from_ref(&long), &[]).contains(&long.reason));
+        assert!(item_detail(&long).contains(&long.reason));
     }
 }

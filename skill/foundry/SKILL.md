@@ -71,11 +71,11 @@ chains. Every event and block execution is recorded in traces.
 The executive repairs stopped work and decides campaign escalations under its own
 standing authority, and asks the owner only what needs the owner. Its work items
 and decisions say `Foundry executive (standing authority)`. Before you resume,
-repeat or close failed or preserved work, check with `foundry queue` that the
-executive has not already queued a continuation.
+repeat or close failed or preserved work, read `foundry queue show <id>`. When it
+says `Held by: Foundry`, leave the work to Foundry.
 
-Open Executive in ops-visualizer to answer a question, submit an instruction or
-follow its evidence. For an instruction, choose investigation access for
+Open Executive in ops-visualizer to answer a question (or use `foundry queue
+answer`), submit an instruction or follow its evidence. For an instruction, choose investigation access for
 diagnosis, or select a registered project and the type of work the executive may
 start. See the
 [workflow reference](references/workflows.md#executive-investigations).
@@ -609,10 +609,10 @@ The work-item ledger is the durable record of every unit of work Foundry
 dispatched. `foundry queue`, `show` and `open` read it.
 
 ```bash
-# Everything on one screen: running, queued, open, newest 20 settled
+# Everything on one screen: running, queued, stopped, newest 20 settled
 foundry queue
 
-# Only what still needs a person: open items, then escalated campaigns
+# Only what has stopped: what needs the owner, and what Foundry is settling
 foundry queue open
 
 # One item's full durable record, then its work_item_* events
@@ -628,21 +628,30 @@ foundry queue --source sentinel:nightly-maintenance       # what the nightly sta
 foundry queue open --source operator:workbench            # open work asked for from that host
 ```
 
-The four groups are **running**, **queued** (`submitted`, `queued` or `held`), **open**
-(`preserved`, `needs_decision`, `failed` — settled but still owing something to
-a person), and the newest 20 **settled** items (`landed`, `cancelled`). The
+The groups are **running**, **queued** (`submitted`, `queued` or `held`), the
+**stopped** items (`preserved`, `needs_decision`, `failed`) by who settles them,
+and the newest 20 **settled** items (`landed`, `cancelled`). The
 20-item cap applies to the settled group alone.
 
-The open group ends with every **escalated campaign**, one row each
-(`campaign <name> <project> escalated <when> <reason>` and a
-`next: foundry campaign show <name> (<controls>)` line). An escalation is
-campaign state, not a ledger item, so it is never written to the ledger; the row
-comes from `ListCampaigns` and names any open cycle item of the campaign as
-`(open cycle <id>)`. `--source campaign:<name>` keeps that campaign's row;
-Initiative filters show their initiative escalation instead. Other source
-kinds show no campaign rows. The list forms' `--json` is an object,
-`{"items": [...], "escalated_campaigns": [...]}`; through 0.44.4 it was a bare
-array of items.
+Stopped work is under these headings:
+
+- **Needs you** — one row per question Foundry asks, escalated initiative,
+  escalated campaign Foundry does not decide, and item Foundry may not act on,
+  each with a `next:` command. `Nothing needs you.` when there is none.
+- **Foundry is on it** — the rest, with Foundry's next step.
+- **Kept** — work kept by `campaign cancel --now`; nothing is owed.
+- **Stopped** — with `--offline` or an older daemon only: nobody said who settles
+  it.
+
+A question prints its options (`<option-id>  <label>`, one may be recommended) and
+`next: foundry queue answer <id> --option <option-id>`. Tell the owner the
+question and its options, and answer only with what the owner chose. `--text`
+adds words, or answers in words alone. Running the same command again records
+nothing new. Settling the work itself also completes the question. `--source campaign:<name>` keeps that campaign's rows; initiative
+filters show their initiative. The list forms' `--json` is an object with
+`items` (an open item has `care`: `holder` `foundry`/`owner`/`kept`, `next_step`,
+`investigation_id`), `escalated_campaigns`, `escalated_initiatives` and
+`decisions` (the questions; `decisions_unavailable` says why they are missing).
 
 Every item records a typed `source` beside its free-text `origin`: what
 dispatched it, as a closed kind with one ref — `campaign:<name>` with the
@@ -657,8 +666,8 @@ read that as "not recorded", never as a kind. `--source` is an exact match on
 kind and ref; an unknown kind, or a kind with no ref, is refused.
 
 Start with `foundry queue open` when you want the shortest answer to "what is
-waiting on me?" — those three states are settled but unfinished, and an
-escalated campaign has stopped until its owner acts.
+waiting on me?" Read **Needs you**. Do not resume, repeat or close work under
+**Foundry is on it** unless the owner asks for that.
 
 `show` prints every durable field, including `verdict`, `landed_commit`,
 `preservation_ref`, `worktree`, `worktree_removed`, `trace_id`, and for paced
@@ -691,9 +700,10 @@ run that failed over an advisory (`workflow failed; advisory <cve> is
 unresolved`) stays open until a later run's own post-push audit comes back
 clean.
 
-### Close, cancel, hold or release an item
+### Answer, close, cancel, hold or release
 
 ```bash
+foundry queue answer <question-id> --option <option-id> [--text "the owner's words"]
 foundry queue resume wi_0123456789abcdef01234567 --origin "finish preserved work" [--after <id>]... [--not-before <when>]
 foundry queue resume wi_<follow-up> --origin "finish the gaps"   # a task from trunk that continues the follow-up
 foundry queue close wi_0123456789abcdef01234567 --reason "Reviewed; no further work required" --origin "owner review"

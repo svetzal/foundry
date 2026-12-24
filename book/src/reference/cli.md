@@ -357,15 +357,17 @@ work Foundry dispatched. The overview, `show` and `open` are read-only.
 foundry queue [--source <kind>:<ref>] [--json] [--offline]
 foundry queue show <id> [--json] [--offline]
 foundry queue open [--source <kind>:<ref>] [--json] [--offline]
+foundry queue answer <id> [--option <option-id>] [--text <words>]
 foundry queue hold <id> [--origin <text>]
 foundry queue release <id> [--origin <text>]
 ```
 
 | Subcommand | Daemon required?       | Description                                                                   |
 | ---------- | ---------------------- | ----------------------------------------------------------------------------- |
-| *(none)*   | Yes unless `--offline` | Print running, queued, open and the newest 20 settled items on one screen      |
+| *(none)*   | Yes unless `--offline` | Print running, queued, stopped and the newest 20 settled items on one screen      |
 | `show`     | Yes unless `--offline` | Print one item's full durable record, then its `work_item_*` events           |
-| `open`     | Yes unless `--offline` | Print only the open group — `preserved`, `needs_decision` and `failed` — then every escalated campaign |
+| `open`     | Yes unless `--offline` | Print only what has stopped, by who settles it: `Needs you`, `Foundry is on it`, `Kept` |
+| `answer <id> [--option <option-id>] [--text <words>]` | Yes | Answer a question that `open` prints; `--offline` refused |
 | `close <id> --reason <text> [--origin <text>]` | Yes | Discharge an open obligation; `--offline` refused |
 | `cancel <id> [--origin <text>]` | Yes | Cancel submitted/queued/held work; `--offline` refused |
 | `hold <id> [--origin <text>]` | Yes | Take a `queued` item out of the scheduler's hands; `--offline` refused |
@@ -382,8 +384,8 @@ foundry queue release <id> [--origin <text>]
 | `--source`  | List only one source's items, as `<kind>:<ref>`; `campaign:<name>` also selects that campaign's escalation (overview and `open`) |
 | `--offline` | Read `FOUNDRY_WORK_ITEMS_PATH` (and `FOUNDRY_EVENTS_DIR`; for the overview and `open`, also `FOUNDRY_CAMPAIGNS_PATH`) directly instead of calling the daemon |
 
-The four groups are **running**, **queued** (`submitted`, `queued` or `held`), **open**
-(`preserved`, `needs_decision`, `failed` — settled but still needing a person),
+The groups are **running**, **queued** (`submitted`, `queued` or `held`), the
+**stopped** items (`preserved`, `needs_decision`, `failed`) by who settles them,
 and the newest 20 **settled** items (`landed`, `cancelled`). The 20-item cap
 applies to the settled group alone; older terminal items are omitted. Each line
 carries the item's id, project, kind, lane, state, the timestamp that placed it
@@ -391,12 +393,16 @@ in its group, and its one-line reason. Group order and the order within each
 group come from the daemon's `ListWorkItems` response — the CLI groups by state
 and never re-sorts.
 
-The open group ends with one row per escalated campaign, from `ListCampaigns`:
-`campaign`, its name, project, `escalated`, when and why it escalated, and a
-`next: foundry campaign show <name> (<controls>)` line. A campaign escalation is
-campaign state, not a ledger item, so `--json` for the overview and `open`
-emits `{"items": [...], "escalated_campaigns": [...]}`; through 0.44.4 it was a
-bare array of items. See [The work queue](../guide/work-queue.md#escalated-campaigns-wait-on-you-too).
+Stopped work is under three headings. **Needs you** has one row for each
+question Foundry asks, each escalated initiative, each escalated campaign that
+Foundry does not decide, and each item Foundry may not act on, with a `next:`
+command. A question prints its options and the `queue answer` command.
+**Foundry is on it** has the rest, with Foundry's next step. **Kept**
+has the work of a campaign you cancelled with `--now`. With `--offline`, or from
+an older daemon, stopped work is under one heading, **Stopped**. `--json` for the
+overview and `open` emits `items` (each open item with a `care` object),
+`escalated_campaigns`, `escalated_initiatives` and `decisions`. See
+[The work queue](../guide/work-queue.md#foundry-queue-open).
 
 `show` renders every durable field, and an optional field the ledger never
 recorded produces no line at all rather than an empty string or `false`. A
@@ -411,7 +417,7 @@ by trace or project — across every monthly file, however old. An item with no
 events prints `  (no events)`. A malformed line in the log is skipped with a
 daemon-side warning; a fault reading the log is an error, never an empty list.
 
-With `--json`, the list forms emit a JSON array and `show` emits a single
+With `--json`, the list forms emit an object and `show` emits a single
 object: the record's keys, unchanged, plus an `events` array whose entries carry
 `id`, `event_type`, `occurred_at`, `state`, `reason` and an optional
 `trace_id`. Optional fields are absent when unset, so the JSON round-trips the same
@@ -434,6 +440,22 @@ the ledger JSON file (and, for `show`, the events directory) directly; it
 applies the same grouping order and event selection the RPCs document. A missing ledger renders four empty groups and exits zero without
 creating the file; a malformed one exits non-zero and names the parse failure.
 
+
+### Answer a question
+
+```bash
+foundry queue answer <question-id> --option <option-id>
+foundry queue answer <question-id> --option <option-id> --text "Use the new login."
+foundry queue answer <question-id> --text "Keep the old format for one more release."
+```
+
+`foundry queue open` prints the question id and the option ids. The command needs
+`--option`, `--text` or both. It answers the question the daemon shows at that
+moment; when the question changes before the answer arrives, the daemon refuses it
+with `FAILED_PRECONDITION`. The same command run again prints `Already answered`,
+exits zero and records nothing new. An unknown question id or option is an error
+and sends nothing. See
+[The work queue](../guide/work-queue.md#answer-a-question).
 
 ### Close or cancel an item
 

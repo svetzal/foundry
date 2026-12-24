@@ -36,6 +36,12 @@ history and linked work. `ReplyExecutiveInvestigation` answers a question with a
 `option_id`, text, or both. The operator page uses the same record after a
 browser reconnect or daemon restart.
 
+The same event also announces that a stopped work item has another holder or
+next step (`WorkItem.care`) when no investigation changed. Then
+`investigation_id` and `state` are empty and `work_item_ids` names the items. A
+pass sends at most one of these, and none when nothing changed. The event is
+sent on `Watch` only; it is not in the event log.
+
 ## Naming Conventions
 
 Events follow four suffix categories:
@@ -186,9 +192,9 @@ formation runs (`workflow` items with its source) settle the same way. Items
 without a typed
 campaign source are never touched, and preservation evidence is kept.
 
-Read the ledger with `foundry queue` (running, queued, open and the newest 20
-settled items), `foundry queue open` (only the three open states, then every escalated
-campaign as its own row kind, never a ledger item) and
+Read the ledger with `foundry queue` (running, queued, stopped and the newest 20
+settled items), `foundry queue open` (only what has stopped, by who settles it:
+the owner or Foundry) and
 `foundry queue show <item_id>` (one item's full record, followed by that item's
 own `work_item_*` events from the durable event log — selected by payload
 `item_id`, never by trace or project, oldest first). All three take `--json`

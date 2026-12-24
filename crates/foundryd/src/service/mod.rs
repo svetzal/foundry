@@ -1103,14 +1103,14 @@ impl Foundry for FoundryService {
         &self,
         request: Request<ListWorkItemsRequest>,
     ) -> Result<Response<ListWorkItemsResponse>, Status> {
-        work_item_ops::list(&self.work_items_path, request)
+        work_item_ops::list(&self.work_items_path, &self.executive, request)
     }
 
     async fn get_work_item(
         &self,
         request: Request<GetWorkItemRequest>,
     ) -> Result<Response<GetWorkItemResponse>, Status> {
-        work_item_ops::get(&self.work_items_path, request)
+        work_item_ops::get(&self.work_items_path, &self.executive, request)
     }
 
     async fn list_work_item_events(

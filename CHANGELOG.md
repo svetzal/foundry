@@ -7,6 +7,45 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `WorkItem.care` says who settles each stopped item: `foundry`, `owner` or
+  `kept`, with the next step and the investigation that deals with it. Every
+  stopped item has a holder. `foundry queue show` prints it.
+- `foundry queue --json` and `queue open --json` have `care` on stopped items and
+  a `decisions` array with the questions that wait for the owner.
+- The executive closes a failed run that a later run of the same kind has done
+  again, advances an active campaign that a failed advance left standing still,
+  and asks one question about a failed release, remediation or one-off run.
+  At most three such questions wait at a time.
+- `foundry queue answer <id> [--option <option-id>] [--text <words>]` answers a
+  question. "Needs you" prints the options of each question and this command.
+  Running it again records nothing new.
+- A scheduled run that fails three times in a row becomes one question. So does a
+  security finding that three good nightly runs left open. After you close the
+  question, only three further failures ask again.
+- The executive closes a failed run that only reads, such as a scout or a digest,
+  when no schedule repeats it.
+- `executive_investigation_updated` is also sent when a pass changes who holds a
+  stopped item. It then has an empty `investigation_id` and `state`, and names
+  the items in `work_item_ids`.
+- `WorkItemStore::overtaking_run` and `settle_overtaken`, `WorkItem::ran_well` and
+  the `executive` module in `foundry-sdk`.
+
+### Changed
+
+- An overdue initiative question no longer opens an investigation of its own.
+  The question itself waits under "Needs you", once.
+- `foundry queue` and `queue open` show stopped work under "Needs you", "Foundry
+  is on it" and "Kept" instead of "Open — needs a person". Work behind a question
+  is not listed again, and long reasons are shortened. With `--offline` or an
+  older daemon the heading is "Stopped".
+- An executive repair that waits for a place says that it waits its turn.
+- Three nightly runs in a row that stop before maintenance are repaired. Before,
+  the executive waited for the next one without limit.
+- While `executive-policy.json` cannot be read, stopped work waits for the owner
+  and says what to repair.
+
 ### Fixed
 
 - Commits that Claude makes in a campaign, initiative or review session no longer

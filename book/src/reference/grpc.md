@@ -748,7 +748,10 @@ renders the returned `CampaignDetail` directly, without re-reading
 List records from the daemon-owned work-item ledger
 (`FOUNDRY_WORK_ITEMS_PATH`). The store is loaded from disk on every call and
 nothing is cached between requests, so a caller always sees the ledger as it
-stands. This RPC never writes and never takes the ledger write gate.
+stands. This RPC never writes and never takes the ledger write gate. Each open
+item carries `care` (see [`WorkItemCare`](#workitemcare)). It comes from the
+daemon's memory, so an unreadable executive journal or policy never fails this
+call.
 
 **Request:**
 
@@ -1059,6 +1062,25 @@ on items without an owner action.
 `ResumeWorkItemRequest` also carries additive `depends_on` (repeated string;
 each must be in the ledger) and `not_before` (ISO 8601 string; empty means at
 once).
+
+### `WorkItemCare`
+
+`WorkItem.care` says who settles an item that stopped. The daemon sends it on
+every item in `preserved`, `needs_decision` or `failed`, and on no other. It is
+worked out for the response and is not in the ledger. An older daemon does not
+send it.
+
+| Field              | Type   | Description                                                                      |
+| ------------------ | ------ | -------------------------------------------------------------------------------- |
+| `holder`           | string | `foundry`, `owner` or `kept`                                                     |
+| `next_step`        | string | One sentence: what happens next, or what the owner has to do                     |
+| `investigation_id` | string | The `ExecutiveInvestigation` that deals with it; empty when there is none        |
+
+When the holder or next step of an item changes, `Watch` sends an
+`executive_investigation_updated` event. An investigation's own change carries
+its `investigation_id` and `state`. A change without one leaves both empty and
+names the items in `work_item_ids`. An executive pass sends at most one of the
+second kind, and none when nothing changed.
 
 ### `PacingStatus` and `PacingItem`
 

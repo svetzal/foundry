@@ -1,18 +1,20 @@
 //! Operator instructions, observations and the obligations Foundry settles
 //! itself share one durable journal.
 mod assessment;
+mod care;
 mod decisions;
 mod heal;
 mod maintenance;
 mod obligations;
 mod observations;
+mod placement;
 mod policy;
 mod recovery;
 mod reply;
 mod store;
 mod wording;
 
-use heal::Survey;
+use heal::{Dealt, Load, Survey};
 use obligations::Need;
 pub(super) use obligations::original_objective;
 pub(super) use store::Executive;
@@ -108,12 +110,25 @@ impl FoundryService {
     }
 
     fn announce_executive(&self, view: &ExecutiveInvestigation) {
-        let _ = self.ctx.event_tx.send(Event::new(
+        self.announce_on_watch(
+            &serde_json::json!({"investigation_id": view.id, "state": view.state}),
+        );
+    }
+
+    /// Tell open pages to read again. With no investigation id, the pass changed
+    /// who holds the stopped items in `work_item_ids`, and no record of its own.
+    fn announce_on_watch(&self, payload: &serde_json::Value) {
+        let event = Event::new(
             EventType::ExecutiveInvestigationUpdated,
             "system".into(),
             Throttle::Full,
-            serde_json::json!({"investigation_id":view.id, "state":view.state}),
-        ));
+            payload.clone(),
+        );
+        // Best-effort: sending fails only while nobody watches, and a page
+        // opened later reads the current state.
+        if let Err(error) = self.ctx.event_tx.send(event) {
+            tracing::debug!(%error, "nobody is watching executive updates");
+        }
     }
 
     async fn persist_executive(&self, record: &Record) -> Result<(), Status> {
@@ -211,10 +226,14 @@ impl FoundryService {
                             || (evidence.anomaly_ids.is_empty()
                                 && e.urgency.as_deref() == Some("P0"))
                     }) {
-                        // Foundry reads these from its own stores.
+                        // Foundry reads these from its own stores, and an
+                        // initiative's open question already waits for the owner.
                         if matches!(
                             fact.event_type.as_str(),
-                            "work_reconcile_anomaly" | "campaign_escalated" | "campaign_completed"
+                            "work_reconcile_anomaly"
+                                | "campaign_escalated"
+                                | "campaign_completed"
+                                | "initiative_question_overdue"
                         ) {
                             continue;
                         }
@@ -254,52 +273,74 @@ impl FoundryService {
 
     async fn executive_pass(&self, agent: &dyn AgentGateway) -> Result<(), Status> {
         self.carry_out_answers().await?;
-        let survey = match self.executive_policy().await {
-            Ok(policy) => match self.survey(&policy).await {
-                Ok(survey) => Some((survey, policy)),
-                Err(error) => {
-                    // Best-effort: nothing is sensed or changed, and the next
-                    // pass reads the stores again.
-                    tracing::warn!(%error, "executive could not read what Foundry owes");
-                    None
-                }
-            },
+        let policy = match self.executive_policy().await {
+            Ok(policy) => policy,
             Err(error) => {
                 // Best-effort: an unreadable policy permits nothing, so
                 // standing records stay as they are until it is repaired.
                 tracing::warn!(%error, "executive takes no action of its own");
-                None
+                policy::ExecutivePolicy::unreadable()
             }
         };
-        let Some((survey, policy)) = survey else {
-            return self.follow_records(agent, None).await;
+        let survey = match self.survey(&policy).await {
+            Ok(survey) => survey,
+            Err(error) => {
+                // Best-effort: nothing is sensed or changed, and the next
+                // pass reads the stores again.
+                tracing::warn!(%error, "executive could not read what Foundry owes");
+                return self.follow_records(agent, None).await;
+            }
         };
+        if policy.unreadable {
+            self.publish_care(&survey, &policy, &[]).await?;
+            return self.follow_records(agent, None).await;
+        }
         let matched = self.follow_obligations(&survey).await?;
+        self.publish_care(&survey, &policy, &matched).await?;
         self.repair_obligations(&survey, &policy, &matched).await?;
-        self.follow_records(agent, Some(&survey)).await?;
+        self.follow_records(agent, Some((&survey, &matched))).await?;
         // Last, because a judgement takes minutes.
         self.decide_escalations(&survey, &matched, agent).await
+    }
+
+    /// Let every later read of the ledger say who holds each stopped item.
+    async fn publish_care(
+        &self,
+        survey: &Survey,
+        policy: &policy::ExecutivePolicy,
+        dealt: &[Dealt],
+    ) -> Result<(), Status> {
+        let records = self.executive.records().await?;
+        let changed = self.executive.watch(|watch| watch.publish(survey, policy, dealt, &records));
+        if !changed.is_empty() {
+            self.announce_on_watch(&serde_json::json!({
+                "investigation_id": "",
+                "state": "",
+                "work_item_ids": changed,
+            }));
+        }
+        Ok(())
     }
 
     async fn repair_obligations(
         &self,
         survey: &Survey,
         policy: &policy::ExecutivePolicy,
-        matched: &[Option<String>],
+        matched: &[Dealt],
     ) -> Result<(), Status> {
         let mut records = self.executive.records().await?;
-        let mut active = heal::active_repairs(&survey.ledger);
-        for (obligation, id) in survey.sensed.obligations.iter().zip(matched) {
+        let mut load = Load::of(&survey.ledger, &records);
+        for (obligation, dealt) in survey.sensed.obligations.iter().zip(matched) {
             if matches!(obligation.need, Need::Decide { .. }) {
                 continue;
             }
             let record = records
                 .iter_mut()
-                .find(|r| Some(&r.view.id) == id.as_ref() && r.answer.is_none());
+                .find(|r| Some(r.view.id.as_str()) == dealt.record() && r.answer.is_none());
             let Some(record) = record.filter(|r| r.is_due()) else {
                 continue;
             };
-            if let Err(error) = self.repair(record, obligation, survey, policy, &mut active).await {
+            if let Err(error) = self.repair(record, obligation, survey, policy, &mut load).await {
                 self.retry_later(record, &error).await;
             }
         }
@@ -309,7 +350,7 @@ impl FoundryService {
     async fn decide_escalations(
         &self,
         survey: &Survey,
-        matched: &[Option<String>],
+        matched: &[Dealt],
         agent: &dyn AgentGateway,
     ) -> Result<(), Status> {
         for mut record in self.executive.records().await? {
@@ -321,7 +362,7 @@ impl FoundryService {
                 .obligations
                 .iter()
                 .zip(matched)
-                .find(|(_, id)| id.as_ref() == Some(&record.view.id))
+                .find(|(_, dealt)| dealt.record() == Some(&record.view.id))
                 .map(|(obligation, _)| &obligation.need);
             let result = if record.standing.decision.is_some() {
                 self.record_decision(&mut record).await
@@ -371,13 +412,14 @@ impl FoundryService {
     }
 
     /// Whether Foundry is already settling what `record` follows.
-    fn is_covered(record: &Record, survey: &Survey) -> bool {
+    fn is_covered(record: &Record, survey: &Survey, dealt: &[Dealt]) -> bool {
         let target = &record.view.target_id;
         matches!(record.view.state.as_str(), "waiting" | "needs_attention")
-            && survey.sensed.obligations.iter().any(|obligation| {
-                obligation.items.contains(target)
-                    || (record.view.authority == "campaign"
-                        && matches!(&obligation.need, Need::Decide { campaign, .. } if campaign == target))
+            && survey.sensed.obligations.iter().zip(dealt).any(|(obligation, dealt)| {
+                *dealt != Dealt::Followed(record.view.id.clone())
+                    && (obligation.items.contains(target)
+                        || (record.view.authority == "campaign"
+                            && matches!(&obligation.need, Need::Decide { campaign, .. } if campaign == target)))
             })
     }
 
@@ -385,13 +427,13 @@ impl FoundryService {
     async fn follow_records(
         &self,
         agent: &dyn AgentGateway,
-        survey: Option<&Survey>,
+        survey: Option<(&Survey, &[Dealt])>,
     ) -> Result<(), Status> {
         for mut record in self.executive.records().await? {
             if record.is_standing() || record.answer.is_some() || !record.is_due() {
                 continue;
             }
-            if survey.is_some_and(|survey| Self::is_covered(&record, survey)) {
+            if survey.is_some_and(|(survey, dealt)| Self::is_covered(&record, survey, dealt)) {
                 record.update("waiting", "Foundry is already working on this.".into());
                 self.save_later(&record).await;
                 continue;

@@ -796,9 +796,9 @@ advanced, prints `(none recorded)`.
 
 ### What an escalated campaign shows its owner
 
-An escalated campaign stops and waits for you. `foundry queue open` lists it,
-with its reason, beside the open ledger items (see
-[The work queue](./work-queue.md#escalated-campaigns-wait-on-you-too)), and
+An escalated campaign stops until someone decides. `foundry queue open` lists it,
+with its reason, unless Foundry is deciding it (see
+[The work queue](./work-queue.md#escalated-campaigns)), and
 `campaign show` says why and what you can do:
 
 ```text
@@ -1326,7 +1326,7 @@ according to `--discard-work`. The campaign ends `cancelled` either way.
 Without `--discard-work`, the cycle's work becomes yours. Foundry commits it,
 pushes its branch (or writes a bundle when the push fails) and removes the
 worktree. The cycle's work item settles **`preserved`** on that ref and stays in
-`foundry queue open` until you act on it, like any other preserved item:
+`foundry queue open`, under `Kept`, until you act on it:
 
 - `foundry queue resume <id>` continues the work in a new task. When that task
   lands, the kept item settles `landed` and its branch is removed.

@@ -14,6 +14,7 @@ pub mod pacing;
 pub mod queue;
 pub mod registry;
 pub mod sentinel;
+pub mod stopped;
 pub mod trace_tree;
 pub mod workflow;
 

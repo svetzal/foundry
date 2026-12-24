@@ -2,6 +2,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut builder = tonic_prost_build::configure();
     for message in [
         ".foundry.StageProviders",
+        ".foundry.ExecutiveInvestigation",
+        ".foundry.ExecutiveUpdate",
+        ".foundry.ExecutiveQuestion",
+        ".foundry.ExecutiveOption",
         ".foundry.Campaign",
         ".foundry.CampaignEscalation",
         ".foundry.InitiativeMember",

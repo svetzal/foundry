@@ -8,20 +8,37 @@ obligation has one record:
 - It continues an open follow-up, resumes a preserved task, and runs a failed
   task again as a new task that `continues` it.
 - It repairs a project whose maintenance ran and still left required gates red.
-  A run that stopped before maintenance ran is left to the next nightly. A
+  A run that stopped before maintenance ran is left to the next nightly, at most
+  three times in a row. A
   project with `maintain` disabled is repaired straight away. A failure without
   a failed gate waits; three in a row become a question.
 - It decides an escalated standalone campaign, or asks the owner. It asks about
   scope, public API, production, credentials, money, releases, data deletion and
   weaker gates, and whenever the campaign's budget is spent.
+- It advances an active standalone campaign that a failed advance left standing
+  still.
+- It closes a failed run that a later run of the same kind has done again.
+- It asks about a failed release or remediation, and about any other failed run
+  that may change a repository and that no schedule repeats. It never repeats one
+  by itself. All failures of the same run in one project share one question.
+- It leaves a failed scheduled run to the next one, and asks after three failures
+  in a row. It also asks when three good nightly runs left a security finding
+  open. After the owner closes that question, three further failures ask again.
+- It closes a failed run that only reads (scout, dependency listing, validation,
+  digest, scan without automatic fixes) ten minutes later, when no schedule
+  repeats it.
 
 It makes two attempts at an obligation, then asks. At most `max_active_repairs`
-(2) of its repairs wait or run at once. It leaves alone live campaigns and
-initiatives, held or running work, major upgrades, skipped projects, and work an
-operator cancelled or closed. Its work items and decisions are recorded as
+(2) of its repairs wait or run at once. It leaves alone campaigns and
+initiatives that are moving, held or running work, major upgrades the nightly
+retries, and work an operator cancelled or closed. Stopped work in a skipped or
+excluded project waits for the owner. `WorkItem.care` names the holder of every
+stopped item. Its work items and decisions are recorded as
 `Foundry executive (standing authority)`.
 
-A question has options. Answer with an option, in words, or both. For a campaign
+A question has options. Answer with an option, in words, or both, with
+`foundry queue answer <id> --option <option-id> --text "..."` or on the Executive
+page. For a campaign
 the answer is recorded as the owner's decision. For a repair, `retry` allows two
 more attempts and `close` closes the unfinished work. An answer given on the
 campaign or through the queue CLI completes the question too.

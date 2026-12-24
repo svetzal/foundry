@@ -20,19 +20,21 @@ for a specified earlier item to land.
 
 The wait reasons matter. The second `parcel-cli` task needs no intervention:
 Foundry allows one mutation at a time in that repository. Maya leaves it alone.
-The dependent task will need attention if its prerequisite ends without landing.
+If its prerequisite ends without landing, Foundry settles that first and asks
+Maya only when it cannot.
 
-## Find the questions and unfinished obligations
+## Find the questions
 
-Maya asks for the open list:
+Maya asks what has stopped:
 
 ```bash
 foundry queue open
 ```
 
-She finds a campaign asking whether an old configuration format must remain
-supported. She also finds a preserved parser change. Open means that something
-is still owed, even when no agent is running.
+Under **Needs you** she finds a campaign asking whether an old configuration
+format must remain supported. She also finds a preserved parser change in a
+project that she keeps out of Foundry's own repairs. Under **Foundry is on it**
+she sees a failed task that Foundry runs again. She leaves that one alone.
 
 She reads each record before acting:
 
@@ -68,11 +70,10 @@ original task landed.
 ## Leave with a smaller set of decisions
 
 Maya reads `queue open` again. The policy is now in the campaign's durable
-record. The remaining coding obligation is visible, and ordinary queued work
-can continue without her.
+record. Work that Foundry settles can continue without her.
 
-Her morning check ends when she understands what waits and has answered the
-questions she can answer. An empty queue is not the goal.
+Her morning check ends when **Needs you** is empty, or holds only questions she
+cannot answer yet. An empty queue is not the goal.
 
 This follows Tracker journey `what_needs_me_now`. Read
 [The work queue](../guide/work-queue.md) for states, wait reasons and controls.

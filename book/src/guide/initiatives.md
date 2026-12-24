@@ -169,7 +169,7 @@ requires it. Foundry records its reason beside the eligible list.
 
 ### How each assessment settles
 
-Each assessment is a work item. Its settled state shows whether a person must act:
+Each assessment is a work item. Its settled state shows what came of it:
 
 | Outcome | Work item | Meaning |
 | --- | --- | --- |
@@ -181,7 +181,7 @@ Each assessment is a work item. Its settled state shows whether a person must ac
 | `stale` | `landed` | Evidence changed; a fresh assessment was requested |
 | `failed` | `failed` | The agent failed, its output was unusable, or Foundry state could not be read or written |
 
-A guard refusal is not work for a person. Foundry refuses a held member, a full
+A guard refusal leaves nothing to do. Foundry refuses a held member, a full
 active-member limit, a busy repository or a project outside the initiative.
 It also refuses a member other than the one the owner pinned, and invalid audit
 evidence. The refused decision has no effect.
@@ -497,7 +497,8 @@ An older initiative with no known time stays unclassified
 until member activity provides one.
 
 `foundry queue open` shows an escalated initiative once and suppresses its
-members' escalation rows beneath it. Open work items retain their own rows.
+members' escalation rows beneath it. Stopped work that waits for the initiative
+is not listed again. Work that Foundry is settling keeps its own row.
 Use this source filter to see work the initiative caused:
 
 ```bash

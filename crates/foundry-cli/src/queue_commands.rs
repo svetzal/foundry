@@ -17,113 +17,92 @@
 //! its age, chronological order — so the two differ only in transport. The
 //! online path never reads the client-side ledger or events files.
 //!
-//! The overview and `open` also list every escalated campaign, because an
-//! escalated campaign waits on its owner as much as a preserved item does. A
-//! campaign escalation is campaign state, not executed work, so it is never
-//! written into the ledger: online it comes from `ListCampaigns`, offline from
-//! the campaign store and the event log, and it renders as its own row kind
-//! (and its own JSON array) beside the ledger items.
+//! The overview and `open` say who has the next move on everything that has
+//! stopped. Online, `ListWorkItems` says who holds each item, and
+//! `ListExecutiveInvestigations` gives the questions Foundry asks. Offline
+//! nobody knows, so the same work is listed without that claim. Escalated
+//! campaigns and initiatives are not ledger records: online they come from
+//! `ListCampaigns` and `ListInitiatives`, offline from the campaign store and
+//! the event log.
 
-use std::fmt::Write as _;
 use std::path::Path;
 
 use anyhow::{Context as _, Result};
+use foundry_sdk::executive::{ANSWER_PREFIX, answer_key};
 use foundry_sdk::work_item::{WorkItem, WorkItemState, WorkItemStore};
 use foundry_sdk::work_item_events::{WorkItemEventRecord, read_work_item_events};
 use foundry_sdk::work_source::{WorkSource, WorkSourceKind};
 
 use crate::daemon::{connect_daemon_required, status_to_anyhow};
 use crate::proto::{
-    Campaign as ProtoCampaign, GetWorkItemRequest, ListCampaignsRequest, ListWorkItemEventsRequest,
-    ListWorkItemsRequest, WorkItem as ProtoWorkItem, WorkItemEvent as ProtoWorkItemEvent,
+    Campaign as ProtoCampaign, ExecutiveInvestigation, GetWorkItemRequest, ListCampaignsRequest,
+    ListExecutiveInvestigationsRequest, ListWorkItemEventsRequest, ListWorkItemsRequest,
+    ReplyExecutiveInvestigationRequest, WorkItem as ProtoWorkItem,
+    WorkItemEvent as ProtoWorkItemEvent,
 };
 use crate::render;
+use crate::render::stopped::{Decisions, Queue};
 
 /// Which view a `foundry queue` invocation renders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
     /// All four groups on one screen.
     Overview,
-    /// Only the items that still need a person.
+    /// Only what has stopped, by who has the next move.
     Open,
 }
 
 /// Render a fetched list in the requested view and output form.
 ///
-/// The human and JSON forms render from the same fetched items and escalated
-/// campaigns, so they can never disagree about what the daemon returned.
-fn render_list(
-    items: &[ProtoWorkItem],
-    escalated: &[ProtoCampaign],
-    view: View,
-    json: bool,
-) -> String {
-    match (view, json) {
-        (View::Overview, false) => render::queue::queue_overview(items, escalated),
-        (View::Overview, true) => render::queue::items_json(items, escalated),
-        (View::Open, false) => render::queue::open_only(items, escalated),
-        (View::Open, true) => render::queue::open_json(items, escalated),
-    }
-}
-
-fn render_with_initiatives(
-    items: &[ProtoWorkItem],
-    campaigns: &[ProtoCampaign],
-    initiatives: &[crate::proto::Initiative],
-    view: View,
-    json: bool,
-) -> Result<String> {
-    let members = initiatives
+/// The human and JSON forms render from the same fetched data, so they can
+/// never disagree about what the daemon returned.
+fn render_list(queue: &Queue<'_>, view: View, json: bool) -> String {
+    let members: Vec<&str> = queue
+        .initiatives
         .iter()
         .flat_map(|initiative| initiative.members.iter().map(|member| member.name.as_str()))
-        .collect::<Vec<_>>();
-    let campaigns = campaigns
+        .collect();
+    // The initiative's own row tells about its members.
+    let campaigns: Vec<ProtoCampaign> = queue
+        .campaigns
         .iter()
         .filter(|campaign| !members.contains(&campaign.name.as_str()))
         .cloned()
-        .collect::<Vec<_>>();
-    let items = items
-        .iter()
-        .filter(|item| {
-            let open = matches!(item.state.as_str(), "preserved" | "needs_decision" | "failed");
-            !open
-                || !item.source.as_ref().is_some_and(|source| {
-                    (source.kind == "campaign" && members.contains(&source.r#ref.as_str()))
-                        || (source.kind == "initiative"
-                            && initiatives.iter().any(|initiative| initiative.name == source.r#ref))
+        .collect();
+    let queue = Queue {
+        campaigns: &campaigns,
+        ..*queue
+    };
+    match (view, json) {
+        (View::Overview, false) => render::queue::queue_overview(&queue),
+        (View::Overview, true) => render::queue::items_json(&queue),
+        (View::Open, false) => render::queue::open_only(&queue),
+        (View::Open, true) => render::queue::open_json(&queue),
+    }
+}
+
+/// What the daemon said about Foundry's decisions, or why it said nothing.
+type FetchedDecisions = Result<Vec<ExecutiveInvestigation>, String>;
+
+/// The decisions that concern what `source` selects: every one without a
+/// filter, else those of a selected item or of the filter's campaign.
+fn select_decisions(
+    records: Vec<ExecutiveInvestigation>,
+    items: &[ProtoWorkItem],
+    source: Option<&SourceFilter>,
+) -> Vec<ExecutiveInvestigation> {
+    let Some(filter) = source else {
+        return records;
+    };
+    records
+        .into_iter()
+        .filter(|record| {
+            (filter.kind == WorkSourceKind::Campaign && record.campaign == filter.reference)
+                || items.iter().any(|item| {
+                    item.care.as_ref().is_some_and(|care| care.investigation_id == record.id)
                 })
         })
-        .cloned()
-        .collect::<Vec<_>>();
-    let mut output = render_list(&items, &campaigns, view, json);
-    if json {
-        let mut value: serde_json::Value = serde_json::from_str(&output)?;
-        value["escalated_initiatives"] = serde_json::to_value(initiatives)?;
-        output = format!("{}\n", serde_json::to_string_pretty(&value)?);
-    } else if !initiatives.is_empty() {
-        let mut rows = String::new();
-        for initiative in initiatives {
-            let _ = writeln!(
-                rows,
-                "initiative {}  escalated  {} open question(s)\n  next: foundry initiative show {}",
-                initiative.name,
-                initiative.open_questions.len(),
-                initiative.name
-            );
-        }
-        let heading = format!("{}\n", render::queue::OPEN_HEADING);
-        let section_start =
-            output.find(&heading).context("queue output has no open section")? + heading.len();
-        let section_end =
-            output[section_start..].find("\n\n").context("queue open section has no end")?
-                + section_start;
-        if output[section_start..section_end] == *"  (none)" {
-            output.replace_range(section_start..=section_end, &rows);
-        } else {
-            output.insert_str(section_end + 1, &rows);
-        }
-    }
-    Ok(output)
+        .collect()
 }
 
 fn admits_initiatives(source: Option<&SourceFilter>) -> bool {
@@ -240,7 +219,7 @@ pub async fn list(
     source: Option<&str>,
 ) -> Result<()> {
     let source = source.map(SourceFilter::parse).transpose()?;
-    let (items, campaigns, initiatives) = if offline {
+    let (items, campaigns, initiatives, decisions) = if offline {
         let campaigns = if admits_campaigns(source.as_ref()) {
             load_campaigns_offline(paths.campaigns, paths.events_dir)?
         } else {
@@ -254,9 +233,13 @@ pub async fn list(
             } else {
                 vec![]
             },
+            None,
         )
     } else {
-        fetch_online(addr, view, source.as_ref()).await?
+        let (items, campaigns, initiatives, decisions) =
+            fetch_online(addr, view, source.as_ref()).await?;
+        let decisions = decisions.map(|records| select_decisions(records, &items, source.as_ref()));
+        (items, campaigns, initiatives, Some(decisions))
     };
     let escalated = select_escalated(campaigns, source.as_ref());
 
@@ -267,7 +250,18 @@ pub async fn list(
             source.as_ref().is_none_or(|filter| filter.reference == initiative.name)
         })
         .collect::<Vec<_>>();
-    print!("{}", render_with_initiatives(&items, &escalated, &initiatives, view, json)?);
+    let queue = Queue {
+        items: &items,
+        campaigns: &escalated,
+        initiatives: &initiatives,
+        decisions: match &decisions {
+            None => Decisions::Offline,
+            Some(Ok(records)) => Decisions::Known(records),
+            Some(Err(why)) => Decisions::Unavailable(why),
+        },
+        now: foundry_sdk::time::UtcDateTime::now(),
+    };
+    print!("{}", render_list(&queue, view, json));
     Ok(())
 }
 
@@ -306,7 +300,12 @@ async fn fetch_online(
     addr: &str,
     view: View,
     source: Option<&SourceFilter>,
-) -> Result<(Vec<ProtoWorkItem>, Vec<ProtoCampaign>, Vec<crate::proto::Initiative>)> {
+) -> Result<(
+    Vec<ProtoWorkItem>,
+    Vec<ProtoCampaign>,
+    Vec<crate::proto::Initiative>,
+    FetchedDecisions,
+)> {
     let suffix = match source {
         Some(filter) => format!("{} {}", view_suffix(view), filter.flag_text()),
         None => view_suffix(view).to_string(),
@@ -335,7 +334,16 @@ async fn fetch_online(
     } else {
         vec![]
     };
-    Ok((response.into_inner().items, campaigns, initiatives))
+    // The list stays useful without this answer, so its rows say what is missing.
+    let decisions = client
+        .list_executive_investigations(ListExecutiveInvestigationsRequest {})
+        .await
+        .map(|response| response.into_inner().investigations)
+        .map_err(|status| match status.code() {
+            tonic::Code::Unimplemented => "this foundryd does not report them".to_string(),
+            _ => status.message().to_string(),
+        });
+    Ok((response.into_inner().items, campaigns, initiatives, decisions))
 }
 
 /// The `ListWorkItems` request selecting every project and state, and
@@ -533,6 +541,7 @@ fn item_to_proto(item: &WorkItem) -> ProtoWorkItem {
         continues: item.continues.clone(),
         follow_up: item.follow_up.as_ref().map(follow_up_to_proto),
         ci: item.ci.as_ref().map(trunk_ci_to_proto),
+        care: None,
     }
 }
 
@@ -641,6 +650,90 @@ pub async fn cancel_item(
     Ok(())
 }
 
+/// Answer the question `id` asks now. Daemon only; no offline path.
+///
+/// The reply names the question it answers, so the daemon refuses it once the
+/// question has changed. Running the same command again after it was accepted
+/// sends the same receipt key, and the daemon records nothing twice.
+pub async fn answer(
+    addr: &str,
+    offline: bool,
+    id: &str,
+    option: Option<&str>,
+    text: Option<&str>,
+) -> Result<()> {
+    anyhow::ensure!(!offline, "queue answer requires foundryd; --offline is not supported");
+    let mut client = crate::daemon::connect_daemon_online(addr).await?;
+    let asked = client
+        .list_executive_investigations(ListExecutiveInvestigationsRequest {})
+        .await
+        .map_err(status_to_anyhow)?
+        .into_inner()
+        .investigations
+        .into_iter()
+        .find(|record| record.id == id)
+        .with_context(|| {
+            format!("question '{id}' not found; `foundry queue open` prints the ids")
+        })?;
+    let request = reply_to(&asked, option.unwrap_or_default(), text.unwrap_or_default().trim())?;
+    let receipt = client
+        .reply_executive_investigation(request)
+        .await
+        .map_err(status_to_anyhow)?
+        .into_inner()
+        .investigation
+        .context("daemon returned no receipt for the answer")?;
+    print!(
+        "{}",
+        render::stopped::answer_receipt(&asked, option.unwrap_or_default(), &receipt)
+    );
+    Ok(())
+}
+
+/// The reply to the question `record` asks, or to the one it asked last when
+/// an answer is already recorded.
+fn reply_to(
+    record: &ExecutiveInvestigation,
+    option: &str,
+    text: &str,
+) -> Result<ReplyExecutiveInvestigationRequest> {
+    anyhow::ensure!(
+        !option.is_empty() || !text.is_empty(),
+        "an answer needs --option or words in --text"
+    );
+    let updates = &record.updates;
+    let asked_at = if render::stopped::is_asking(record) {
+        let options = record.question.as_ref().map_or(&[][..], |question| &question.options);
+        anyhow::ensure!(
+            option.is_empty() || options.iter().any(|offered| offered.id == option),
+            "the question has no option '{option}'; {}",
+            if options.is_empty() {
+                "answer it with --text".to_string()
+            } else {
+                let ids: Vec<_> = options.iter().map(|offered| offered.id.as_str()).collect();
+                format!("it offers: {}", ids.join(", "))
+            }
+        );
+        updates.last()
+    } else {
+        updates
+            .iter()
+            .rposition(|update| update.detail.starts_with(ANSWER_PREFIX))
+            .and_then(|answered| answered.checked_sub(1))
+            .and_then(|asked| updates.get(asked))
+    };
+    let asked_at = asked_at
+        .map(|update| update.at.clone())
+        .with_context(|| format!("'{}' asks nothing; it is {}", record.id, record.state))?;
+    Ok(ReplyExecutiveInvestigationRequest {
+        investigation_id: record.id.clone(),
+        request_id: answer_key(&record.id, &asked_at, option, text),
+        evidence: text.to_string(),
+        attention_at: asked_at,
+        option_id: option.to_string(),
+    })
+}
+
 /// Resume preserved work, or an open follow-up, via the daemon; never read or
 /// write client stores.
 ///
@@ -734,6 +827,71 @@ pub async fn reconcile(addr: &str, offline: bool, prune_branches: bool) -> Resul
 #[cfg(test)]
 mod tests {
     use foundry_sdk::files::FileProbe as _;
+
+    fn asking(updates: &[(&str, &str)], state: &str) -> ExecutiveInvestigation {
+        ExecutiveInvestigation {
+            id: "ex1".into(),
+            state: state.into(),
+            question: (state == "needs_attention").then(|| crate::proto::ExecutiveQuestion {
+                text: "Again?".into(),
+                options: vec![crate::proto::ExecutiveOption {
+                    id: "close".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            updates: updates
+                .iter()
+                .map(|(at, detail)| crate::proto::ExecutiveUpdate {
+                    at: (*at).into(),
+                    detail: (*detail).into(),
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_answer_is_bound_to_the_question_shown_and_a_repeat_keeps_its_key() {
+        let shown = [("t1", "Found."), ("t2", "Again?")];
+        let first = reply_to(&asking(&shown, "needs_attention"), "close", "").unwrap();
+        assert_eq!(first.attention_at, "t2");
+        assert_eq!((first.option_id.as_str(), first.evidence.as_str()), ("close", ""));
+
+        let taken = [
+            shown[0],
+            shown[1],
+            ("t3", "Operator response: Close it."),
+            ("t4", "Closed."),
+        ];
+        for state in ["queued", "completed"] {
+            assert_eq!(reply_to(&asking(&taken, state), "close", "").unwrap(), first);
+        }
+
+        let later = [taken[0], taken[1], taken[2], ("t5", "Again?")];
+        let second = reply_to(&asking(&later, "needs_attention"), "close", "").unwrap();
+        assert_eq!(second.attention_at, "t5");
+        assert_ne!(second.request_id, first.request_id, "a later question is another answer");
+    }
+
+    #[test]
+    fn an_answer_that_fits_no_question_is_refused_before_it_is_sent() {
+        let shown = asking(&[("t1", "Again?")], "needs_attention");
+        let refused =
+            |record, option, text| reply_to(record, option, text).unwrap_err().to_string();
+        assert_eq!(
+            refused(&shown, "repeat", ""),
+            "the question has no option 'repeat'; it offers: close"
+        );
+        assert!(refused(&shown, "", "").contains("--option"));
+        let mut open = shown.clone();
+        open.question = None;
+        assert!(refused(&open, "close", "").contains("answer it with --text"));
+        assert!(reply_to(&open, "", "Do it.").is_ok());
+        let never = asking(&[("t1", "Found.")], "queued");
+        assert_eq!(refused(&never, "", "Do it."), "'ex1' asks nothing; it is queued");
+    }
+
     #[test]
     fn an_escalated_initiative_suppresses_member_campaigns_and_open_items() {
         let initiative = crate::proto::Initiative {
@@ -760,8 +918,15 @@ mod tests {
             }),
             ..Default::default()
         }];
-        let output =
-            render_with_initiatives(&items, &campaigns, &[initiative], View::Open, true).unwrap();
+        let initiatives = [initiative];
+        let queue = Queue {
+            items: &items,
+            campaigns: &campaigns,
+            initiatives: &initiatives,
+            decisions: Decisions::Known(&[]),
+            now: at(1_000),
+        };
+        let output = render_list(&queue, View::Open, true);
         let value: serde_json::Value = serde_json::from_str(&output).unwrap();
         assert_eq!(value["escalated_initiatives"].as_array().unwrap().len(), 1);
         assert!(
@@ -785,6 +950,17 @@ mod tests {
 
     fn at(seconds: i64) -> UtcDateTime {
         UtcDateTime::from_timestamp(seconds, 0).expect("in-range timestamp")
+    }
+
+    /// What `--offline` lists.
+    fn offline(items: &[ProtoWorkItem]) -> Queue<'_> {
+        Queue {
+            items,
+            campaigns: &[],
+            initiatives: &[],
+            decisions: Decisions::Offline,
+            now: at(1_000),
+        }
     }
 
     fn item(id: &str, project: &str, state: WorkItemState, settled: i64) -> WorkItem {
@@ -818,6 +994,37 @@ mod tests {
 
     fn ids(items: &[ProtoWorkItem]) -> Vec<&str> {
         items.iter().map(|item| item.id.as_str()).collect()
+    }
+
+    #[test]
+    fn a_source_filter_keeps_only_the_decisions_about_what_it_selects() {
+        let record = |id: &str, campaign: &str| ExecutiveInvestigation {
+            id: id.into(),
+            campaign: campaign.into(),
+            ..Default::default()
+        };
+        let records = || {
+            vec![
+                record("item", ""),
+                record("campaign", "tidy"),
+                record("other", "speed"),
+            ]
+        };
+        let mut held = item_to_proto(&item("wi_a", "alpha", WorkItemState::Failed, 2_000));
+        held.care = Some(crate::proto::WorkItemCare {
+            investigation_id: "item".into(),
+            ..Default::default()
+        });
+        let ids = |source: Option<&str>| -> Vec<String> {
+            let source = source.map(|text| SourceFilter::parse(text).unwrap());
+            select_decisions(records(), std::slice::from_ref(&held), source.as_ref())
+                .into_iter()
+                .map(|record| record.id)
+                .collect()
+        };
+        assert_eq!(ids(None), ["item", "campaign", "other"]);
+        assert_eq!(ids(Some("campaign:tidy")), ["item", "campaign"]);
+        assert_eq!(ids(Some("sentinel:tidy")), ["item"]);
     }
 
     // ── offline ordering ──────────────────────────────────────────────────────
@@ -881,12 +1088,8 @@ mod tests {
     #[test]
     fn offline_overview_of_a_missing_path_renders_four_empty_groups() {
         let dir = foundry_sdk::test_support::MemoryDir::new();
-        let rendered = render_list(
-            &load_offline(&dir.path().join("absent.json")).expect("empty ledger"),
-            &[],
-            View::Overview,
-            false,
-        );
+        let items = load_offline(&dir.path().join("absent.json")).expect("empty ledger");
+        let rendered = render_list(&offline(&items), View::Overview, false);
         assert_eq!(rendered.matches("  (none)").count(), 4, "got:\n{rendered}");
     }
 
@@ -1152,17 +1355,19 @@ mod tests {
     }
 
     #[test]
-    fn initiative_questions_fill_the_open_section_in_both_human_views() {
+    fn offline_an_escalated_initiative_is_listed_in_both_human_views() {
         let initiative = crate::proto::Initiative {
             name: "shared".into(),
             status: "escalated".into(),
             ..Default::default()
         };
         for view in [View::Open, View::Overview] {
-            let output =
-                render_with_initiatives(&[], &[], std::slice::from_ref(&initiative), view, false)
-                    .expect("render queue");
-            let open_start = output.find(render::queue::OPEN_HEADING).expect("open heading");
+            let queue = Queue {
+                initiatives: std::slice::from_ref(&initiative),
+                ..offline(&[])
+            };
+            let output = render_list(&queue, view, false);
+            let open_start = output.find(render::stopped::STOPPED_HEADING).expect("heading");
             let open_end = output.find("Settled (").unwrap_or(output.len());
             let open = &output[open_start..open_end];
             assert!(open.contains("initiative shared"), "{output}");
@@ -1234,7 +1439,7 @@ mod tests {
         assert_eq!(ids(&items), vec!["wi_running", "wi_failed", "wi_landed"]);
 
         for json in [false, true] {
-            let rendered = render_list(&items, &[], View::Open, json);
+            let rendered = render_list(&offline(&items), View::Open, json);
             assert!(rendered.contains("wi_failed"), "got:\n{rendered}");
             assert!(!rendered.contains("wi_running"), "got:\n{rendered}");
             assert!(!rendered.contains("wi_landed"), "got:\n{rendered}");
@@ -1251,8 +1456,8 @@ mod tests {
         .map(item_to_proto)
         .collect();
 
-        let human = render_list(&items, &[], View::Overview, false);
-        let json = render_list(&items, &[], View::Overview, true);
+        let human = render_list(&offline(&items), View::Overview, false);
+        let json = render_list(&offline(&items), View::Overview, true);
         for id in ["wi_running", "wi_failed"] {
             assert!(human.contains(id), "human form missing {id}");
             assert!(json.contains(id), "JSON form missing {id}");

@@ -470,7 +470,7 @@ async fn online_queue_prints_every_seeded_id_under_the_correct_group_heading() {
 
     assert_ids_under(&out, "Running", &["wi_running"]);
     assert_ids_under(&out, "Queued", &["wi_submitted", "wi_queued"]);
-    assert_ids_under(&out, "Open — needs a person", &["wi_preserved", "wi_needs", "wi_failed"]);
+    assert_ids_under(&out, "Foundry is on it", &["wi_preserved", "wi_needs", "wi_failed"]);
     assert_ids_under(&out, "Settled (last 20)", &["wi_landed", "wi_cancelled"]);
 }
 
@@ -774,7 +774,7 @@ fn offline_queue_renders_the_same_groups_by_id_without_any_daemon() {
 
     assert_ids_under(&out, "Running", &["wi_running"]);
     assert_ids_under(&out, "Queued", &["wi_submitted", "wi_queued"]);
-    assert_ids_under(&out, "Open — needs a person", &["wi_preserved", "wi_needs", "wi_failed"]);
+    assert_ids_under(&out, "Stopped", &["wi_preserved", "wi_needs", "wi_failed"]);
     assert_ids_under(&out, "Settled (last 20)", &["wi_landed", "wi_cancelled"]);
 }
 
@@ -882,6 +882,7 @@ async fn online_queue_show_json_adds_events_beside_the_unchanged_record_keys() {
         "lane",
         "objective",
         "origin",
+        "care",
         "preservation_ref",
         "project",
         "reason",
@@ -990,6 +991,7 @@ fn foundry_help_lists_queue_reads_and_owner_controls() {
         "queue",
         "queue show",
         "queue open",
+        "queue answer",
         "queue close",
         "queue cancel",
     ] {
@@ -1014,6 +1016,7 @@ fn queue_help_lists_reads_owner_controls_and_both_flags() {
         "queue open",
         "show",
         "open",
+        "answer",
         "close",
         "cancel",
         "--json",
@@ -1461,6 +1464,85 @@ async fn actual_cli_owner_controls_forward_origin_and_never_write_client_files()
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queue_answer_records_one_answer_to_the_question_queue_open_prints() {
+    let home = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let ledger = state.path().join("work-items.json");
+    seeded_ledger().save(&ledger).unwrap();
+    let journal = state.path().join("executive.json");
+    let asked = serde_json::json!({"investigations":[{"view":{
+        "id":"ex1","project":"alpha","origin":"standing","kind":"repair",
+        "state":"needs_attention","title":"A release failed in alpha",
+        "updates":[{"at":"2026-10-18T11:00:00+00:00","detail":"Start it again?"}],
+        "question":{"text":"Start it again?","options":[
+            {"id":"repeat","label":"Start it again","effect":"Start it now."},
+            {"id":"close","label":"Close it","effect":"Close the failed work.","recommended":true}
+        ]}
+    }}]});
+    std::fs::write(&journal, asked.to_string()).unwrap();
+    let addr = start_server(make_service(ledger.clone(), state.path())).await;
+    let client_ledger = client_ledger_path(home.path());
+    let run = |addr: &str, args: &[&str]| run_foundry(home.path(), &client_ledger, addr, args);
+
+    let shown = stdout_string(&run(&addr, &["queue", "open"]));
+    let next = "foundry queue answer ex1 --option close";
+    assert!(shown.contains(&format!("next: {next}\n")), "{shown}");
+    assert!(shown.contains("close   Close it (recommended)\n"), "{shown}");
+
+    let before = std::fs::read(&journal).unwrap();
+    for (addr, args, expected) in [
+        (
+            &*addr,
+            &["queue", "answer", "ex1", "--option", "retry"][..],
+            "it offers: repeat, close",
+        ),
+        (
+            &addr,
+            &["queue", "answer", "ex9", "--option", "close"],
+            "question 'ex9' not found",
+        ),
+        (
+            &addr,
+            &["queue", "answer", "ex1", "--option", "close", "--offline"],
+            "--offline is not supported",
+        ),
+        (
+            DUMMY_ADDR,
+            &["queue", "answer", "ex1", "--option", "close"],
+            "foundryd is not reachable",
+        ),
+    ] {
+        let refused = run(addr, args);
+        assert!(!refused.status.success(), "{args:?}");
+        assert!(stderr_string(&refused).contains(expected), "{}", stderr_string(&refused));
+    }
+    assert_eq!(std::fs::read(&journal).unwrap(), before, "a refused answer changes nothing");
+
+    let args: Vec<&str> = next.split(' ').skip(1).collect();
+    let answered = run(&addr, &args);
+    assert_command_succeeded(&answered);
+    assert!(
+        stdout_string(&answered)
+            .starts_with("Answered: Start it again?\nClose it: Close the failed work.\n"),
+        "{}",
+        stdout_string(&answered)
+    );
+    let recorded = std::fs::read(&journal).unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&recorded).unwrap();
+    let record = &parsed["investigations"][0];
+    assert_eq!(record["answer"]["option_id"], "close");
+    assert_eq!(record["replies"].as_object().unwrap().len(), 1);
+
+    let again = run(&addr, &args);
+    assert_command_succeeded(&again);
+    assert!(stdout_string(&again).starts_with("Already answered: A release failed in alpha\n"));
+    let other = run(&addr, &["queue", "answer", "ex1", "--option", "repeat"]);
+    assert!(!other.status.success(), "another answer comes too late");
+    assert_eq!(std::fs::read(&journal).unwrap(), recorded, "one answer is recorded");
+    assert!(!client_ledger.exists(), "the client reads and writes no store of its own");
+}
+
 fn assert_cli_cancelled(
     home: &std::path::Path,
     client_ledger: &std::path::Path,
@@ -1810,7 +1892,7 @@ fn seed_campaigns(path: &std::path::Path, events_dir: &std::path::Path) {
 }
 
 fn assert_open_rows(out: &str, present: &[(&str, &str)], absent: &[&str]) {
-    let open = section_after(out, "Open — needs a person");
+    let open = section_after(out, "Stopped");
     for (name, reason) in present {
         let row = open
             .lines()
@@ -1831,6 +1913,21 @@ fn escalated_names(parsed: &serde_json::Value) -> Vec<String> {
         .iter()
         .map(|row| row["name"].as_str().expect("name").to_string())
         .collect()
+}
+
+/// Escalated campaigns no executive has looked at wait for their owner.
+fn assert_waiting_campaigns(out: &str, present: &[(&str, &str)], absent: &[&str]) {
+    let waiting = section_after(out, "Needs you");
+    for (name, reason) in present {
+        assert!(waiting.contains(&format!("campaign {name} stopped: {reason}")), "{out}");
+        assert!(
+            waiting.contains(&format!("next: foundry campaign show {name} (decide")),
+            "{out}"
+        );
+    }
+    for name in absent {
+        assert!(!out.contains(&format!("campaign {name} ")), "{name} must not appear:\n{out}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1860,8 +1957,8 @@ async fn online_queue_open_lists_escalated_campaigns_beside_the_open_items() {
     let present = [("legacy", LOGGED_REASON), ("recorded", RECORDED_REASON)];
     for args in [&["queue", "open"][..], &["queue"][..]] {
         let out = run(args);
-        assert_ids_under(&out, "Open — needs a person", &["wi_preserved", "wi_needs", "wi_failed"]);
-        assert_open_rows(&out, &present, &["busy"]);
+        assert_ids_under(&out, "Foundry is on it", &["wi_preserved", "wi_needs", "wi_failed"]);
+        assert_waiting_campaigns(&out, &present, &["busy"]);
     }
 
     let parsed: serde_json::Value =
@@ -1870,12 +1967,16 @@ async fn online_queue_open_lists_escalated_campaigns_beside_the_open_items() {
     assert_eq!(parsed["escalated_campaigns"][0]["open_escalation"]["from_event_log"], true);
     assert_eq!(parsed["escalated_campaigns"][1]["open_escalation"]["reason"], RECORDED_REASON);
     assert_eq!(parsed["items"].as_array().expect("items").len(), 3);
+    assert_eq!(parsed["items"][0]["care"]["holder"], "foundry");
+    assert_eq!(parsed["items"][0]["care"]["next_step"], "Foundry has not looked at this yet.");
+    assert_eq!(parsed["decisions"], serde_json::json!([]));
+    assert!(parsed.get("decisions_unavailable").is_none(), "the daemon answered: {parsed}");
     let overview: serde_json::Value =
         serde_json::from_str(&run(&["queue", "--json"])).expect("--json parses");
     assert_eq!(escalated_names(&overview), ["legacy", "recorded"]);
 
     let one = run(&["queue", "open", "--source", "campaign:recorded"]);
-    assert_open_rows(&one, &[("recorded", RECORDED_REASON)], &["legacy", "busy"]);
+    assert_waiting_campaigns(&one, &[("recorded", RECORDED_REASON)], &["legacy", "busy"]);
     let one: serde_json::Value =
         serde_json::from_str(&run(&["queue", "open", "--source", "campaign:recorded", "--json"]))
             .expect("parses");

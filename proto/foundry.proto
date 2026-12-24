@@ -1067,6 +1067,25 @@ message WorkItem {
     // Recorded only when the item's own run landed it on a project with a
     // registered GitHub repo. Absent on every other item. Additive.
     WorkItemTrunkCi ci = 25;
+    // Who settles this stopped item, and how (see WorkItemCare). Derived by the
+    // daemon for each response, never stored in the ledger. Present on every
+    // item in state preserved, needs_decision or failed; absent on every other
+    // item. Additive.
+    WorkItemCare care = 26;
+}
+
+// Who settles a stopped item. Every stopped item is either Foundry's to settle,
+// kept because the owner asked for that, or behind one question to the owner.
+message WorkItemCare {
+    // "foundry": Foundry is settling it, or has a stated next step for it.
+    // "owner": it waits for the owner's answer to `investigation_id`, or
+    // Foundry may not act on it.
+    // "kept": the owner stopped it and asked for its work to be kept. Nothing is owed.
+    string holder = 1;
+    // One plain sentence: what happens next, or what the owner has to do.
+    string next_step = 2;
+    // The ExecutiveInvestigation that deals with it. Empty when none does yet.
+    string investigation_id = 3;
 }
 
 // Foundry's watch of the branch's GitHub CI on the commit a task landed as.

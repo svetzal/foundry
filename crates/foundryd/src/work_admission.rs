@@ -1037,8 +1037,8 @@ fn settle_from_traversal(item: &mut WorkItem, root: &Event, result: &ProcessResu
 ///
 /// A wait, a decision already in force and a skipped assessment land with
 /// their reason. A decision a guard refused settles `cancelled`: it took no
-/// effect and owes nobody anything, so it must not appear among the failures
-/// that need a person. `None` keeps the ordinary judgement.
+/// effect and owes nobody anything, so it must not appear among the stopped
+/// work. `None` keeps the ordinary judgement.
 fn steering_settlement(root: &Event, result: &ProcessResult) -> Option<SteeringSettlement> {
     if root.event_type != EventType::InitiativeAdvanceRequested || !workflow_succeeded(root, result)
     {

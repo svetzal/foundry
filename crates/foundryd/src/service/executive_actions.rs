@@ -91,6 +91,36 @@ pub(super) fn queue_task(
     ctx.engine.queue_work(&root).map_err(internal)
 }
 
+/// Run the workflow of the failed `item` again as new work under `trace`.
+/// Asking again returns the same item, also after a restart.
+pub(super) fn repeat_run(
+    ledger: &Path,
+    ctx: &RuntimeContext,
+    item: &str,
+    trace: &str,
+) -> Result<String, Status> {
+    let items = work_item_ops::load_store(ledger)?;
+    if let Some(again) = items.items.iter().find(|other| other.trace_id.as_deref() == Some(trace)) {
+        return Ok(again.id.clone());
+    }
+    let failed = items.find(item).ok_or_else(|| Status::not_found("the failed work is gone"))?;
+    let first = failed
+        .started_root
+        .as_ref()
+        .ok_or_else(|| Status::failed_precondition("the failed run left nothing to start again"))?;
+    let mut payload = first.payload.clone();
+    if let Some(fields) = payload.as_object_mut() {
+        fields.remove(foundry_blocks::blocks::ADMITTED_WORK_ITEM_KEY);
+    }
+    let mut root =
+        Event::new(first.event_type.clone(), first.project.clone(), Throttle::Full, payload)
+            .with_trace_id(Some(trace.to_owned()))
+            .with_span_ids(Some(mint_span_id()), None)
+            .with_source(Some(WorkSource::work_item(item)));
+    root.id = format!("evt_executive_{trace}");
+    ctx.engine.queue_work(&root).map_err(internal)
+}
+
 pub(super) async fn dispatch(
     service: &FoundryService,
     instruction_id: &str,

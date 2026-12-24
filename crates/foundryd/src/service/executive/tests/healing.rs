@@ -475,8 +475,9 @@ async fn work_another_authority_will_settle_is_not_an_obligation() {
     let mut cycle = item("wi_cycle", WorkItemState::Preserved, 1);
     cycle.kind = WorkItemKind::CampaignCycle;
     cycle.source = Some(WorkSource::campaign("live", 1));
-    let mut major = item("wi_major", WorkItemState::Preserved, 2);
-    major.kind = WorkItemKind::MajorUpgrade;
+    let mut next = item("wi_next", WorkItemState::Queued, 2);
+    next.kind = WorkItemKind::CampaignCycle;
+    next.source = Some(WorkSource::campaign("live", 2));
     let mut unregistered = item("wi_elsewhere", WorkItemState::Failed, 3);
     unregistered.project = "unregistered".into();
     let mut held = item("wi_held", WorkItemState::Held, 5);
@@ -485,7 +486,7 @@ async fn work_another_authority_will_settle_is_not_an_obligation() {
         &service.work_items_path,
         vec![
             cycle,
-            major,
+            next,
             unregistered,
             item("wi_continued", WorkItemState::Failed, 4),
             held,
@@ -554,8 +555,10 @@ fn preserved_work_is_resumed_from_where_it_stopped_until_it_conflicts() {
             ledger: &ledger,
             campaigns: &CampaignStore::default(),
             registry: &registry,
+            sentinels: &foundry_sdk::sentinel::SentinelStore::default_seed(),
             policy: &super::super::policy::ExecutivePolicy::default(),
             runs: &std::collections::BTreeMap::new(),
+            now: UtcDateTime::now(),
         }
         .sense();
         assert_eq!(sensed.obligations.len(), 1);
@@ -837,6 +840,7 @@ async fn reconciliation_and_escalation_reports_open_nothing_and_old_records_reti
         {"view":old("finding","observation","Investigate wi_1."),
             "finding":{"detail":"old","resolved":false,"revision":1}},
         {"view":old("obs-1","observation","Investigate the campaign_escalated observation. It waits.")},
+        {"view":old("obs-initiative-question-q1","observation","Investigate the initiative_question_overdue observation.")},
         {"view":old("kept","operator","Check wi_0a1b2c3d in sample.")},
     ]});
     foundry_sdk::files::write(home.path().join("executive.json"), journal.to_string()).unwrap();
@@ -844,6 +848,7 @@ async fn reconciliation_and_escalation_reports_open_nothing_and_old_records_reti
         "work_reconcile_anomaly",
         "campaign_escalated",
         "campaign_completed",
+        "initiative_question_overdue",
     ] {
         let fact = json!({"proceed":true,"anomaly_present":true,"anomaly_ids":[kind],"events":[
             {"id":kind,"domain":"infrastructure","event_type":kind,
@@ -1002,3 +1007,5 @@ async fn preserved_work_is_resumed_once_under_standing_authority() {
     let root = children[0].pending_root.as_ref().unwrap();
     assert_eq!(root.payload["base_ref"], "foundry-task/kept");
 }
+
+mod care;
