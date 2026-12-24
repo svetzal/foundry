@@ -7,6 +7,8 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.67.0] - 2026-12-24
+
 ### Added
 
 - `foundry_sdk::files`, the gateway every Foundry file read and write goes
