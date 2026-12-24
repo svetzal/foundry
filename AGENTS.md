@@ -479,6 +479,33 @@ Offline recovery cannot bypass outcome evidence or write Tracker state.
 Cancellation never closes Tracker. Development stays on the Mac; promotion
 still requires Stacey's go-ahead.
 
+### Executive self-healing
+
+`crates/foundryd/src/service/executive/` settles stopped work under standing
+authority. `book/src/guide/executive.md` states the rules for operators.
+
+- `obligations::Facts::sense` is the one place that decides what Foundry owes. It
+  is pure: ledger, campaigns, registry, policy and what each failed maintenance
+  run's trace proved. One chain of continuations is one obligation under its
+  root item, and one journal record with a deterministic id.
+- `heal.rs` repairs, `decisions.rs` answers standalone escalations, `reply.rs`
+  carries out the owner's answers. Every attempt, decision and answer is reserved
+  in `executive.json` before it is dispatched, and its trace is derived from the
+  record, so a restart never dispatches twice.
+- Failed maintenance is an obligation only when a `gate_verification_completed`
+  event with workflow `maintain` left required gates red
+  (`maintenance::run_failure`), or when the project has `maintain` disabled. A
+  run that stopped at the iterate preflight is left to the next nightly.
+- Executive work items and decisions name `campaign::EXECUTIVE_AUTHORITY`, never
+  a host or a person. `Campaign::record_executive_decision` holds the decision's
+  transition rules.
+- `executive-policy.json` beside the ledger: `self_heal` (true),
+  `self_heal_excluded_projects` ([]), `max_active_repairs` (2),
+  `campaign_settlement_recheck_projects` ([]). Malformed means no autonomous
+  action. The production daemon must exclude `foundry`, because no task may run
+  against it there.
+- The RPC contract is `contracts/executive-v2.json`, shared with ops-visualizer.
+
 ### Campaign commands
 
 Campaign agents must not have clock-time limits. Bound content or token size

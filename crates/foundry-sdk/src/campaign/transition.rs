@@ -16,6 +16,13 @@ use crate::time::UtcDateTime;
 
 use super::{Campaign, CampaignStatus, DoneEvidence, DoneEvidenceAmendment, OwnerDecision};
 
+/// Who the daemon's executive says it is when it acts without being asked.
+///
+/// It is recorded on every decision and work item the executive starts under
+/// its standing authority to heal, so a reader never mistakes one for a
+/// person's.
+pub const EXECUTIVE_AUTHORITY: &str = "Foundry executive (standing authority)";
+
 /// The outcome of an idempotent transition request.
 ///
 /// Some operations (`complete`, `cancel`) are safe to call again once they
@@ -96,6 +103,9 @@ pub enum TransitionError {
         name: String,
         follow_ups: Vec<String>,
     },
+    /// The executive asked to answer the escalation of an initiative member.
+    /// The initiative's steering owns that answer.
+    MemberSteered { name: String, initiative: String },
 }
 
 impl std::fmt::Display for TransitionError {
@@ -170,6 +180,10 @@ impl std::fmt::Display for TransitionError {
                  follow-up(s) {}; resume each with `foundry queue resume <id>` or close it with \
                  `foundry queue close <id> --reason <text>` first",
                 follow_ups.join(", ")
+            ),
+            Self::MemberSteered { name, initiative } => write!(
+                f,
+                "campaign '{name}' belongs to initiative '{initiative}'; its steering answers the escalation"
             ),
         }
     }
@@ -341,6 +355,55 @@ impl Campaign {
                 });
             }
         }
+        Ok(())
+    }
+
+    /// Answer an escalation under the executive's standing authority.
+    ///
+    /// The decision is appended to `owner_decisions` with
+    /// [`EXECUTIVE_AUTHORITY`] as its author, never the owner's name, and the
+    /// campaign returns to `Active` as an escalated `decide` does. The
+    /// executive never adds cycles. `pending_run_result` is never touched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransitionError`] when the campaign has no `authorized_by`
+    /// owner, belongs to an initiative, is not `Escalated`, or has spent its
+    /// budget. A refusal records nothing.
+    pub fn record_executive_decision(
+        &mut self,
+        decision: String,
+        at: UtcDateTime,
+    ) -> Result<(), TransitionError> {
+        if self.authorized_by.is_none() {
+            return Err(TransitionError::Unauthorized {
+                name: self.name.clone(),
+                detail: "an executive decision requires an authorized_by owner",
+            });
+        }
+        if let Some(initiative) = &self.initiative {
+            return Err(TransitionError::MemberSteered {
+                name: self.name.clone(),
+                initiative: initiative.clone(),
+            });
+        }
+        if self.status != CampaignStatus::Escalated {
+            return Err(TransitionError::WrongStatus {
+                name: self.name.clone(),
+                status: self.status,
+                op: "an executive decision",
+                requires: "Escalated",
+            });
+        }
+        self.extended_budget(0)?;
+        self.owner_decisions.push(OwnerDecision {
+            done_evidence_amendment: None,
+            decision,
+            authorized_by: EXECUTIVE_AUTHORITY.to_string(),
+            decided_at: at,
+        });
+        self.status = CampaignStatus::Active;
+        self.open_escalation = None;
         Ok(())
     }
 
@@ -1744,6 +1807,32 @@ mod tests {
             "expected `owner_options(\"c\", CampaignStatus::Cancelled, true, false)` to be empty: {:?}",
             owner_options("c", CampaignStatus::Cancelled, true, false)
         );
+    }
+
+    #[test]
+    fn an_executive_decision_answers_only_an_owned_standalone_escalation_with_budget() {
+        for status in ALL_STATUSES {
+            let mut c = campaign(status, true);
+            let result = c.record_executive_decision("keep it".into(), at());
+            assert_eq!(result.is_ok(), status == CampaignStatus::Escalated, "{status:?}");
+            assert_eq!(c.owner_decisions.len(), usize::from(result.is_ok()));
+        }
+        let mut c = campaign(CampaignStatus::Escalated, true);
+        c.record_executive_decision("keep it".into(), at()).unwrap();
+        assert_eq!(c.status, CampaignStatus::Active);
+        assert_eq!(c.owner_decisions[0].authorized_by, EXECUTIVE_AUTHORITY);
+        assert_eq!(c.budget.max_cycles, 2);
+
+        let mut unowned = campaign(CampaignStatus::Escalated, false);
+        let mut member = campaign(CampaignStatus::Escalated, true);
+        member.initiative = Some("i".into());
+        let mut spent = campaign(CampaignStatus::Escalated, true);
+        spent.cycles_completed = 2;
+        for c in [&mut unowned, &mut member, &mut spent] {
+            assert!(c.record_executive_decision("keep it".into(), at()).is_err());
+            assert_eq!(c.owner_decisions, vec![]);
+            assert_eq!(c.status, CampaignStatus::Escalated);
+        }
     }
 
     #[test]

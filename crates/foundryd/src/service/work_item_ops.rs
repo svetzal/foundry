@@ -731,7 +731,43 @@ pub(super) enum ResumeSource {
         package: String,
         target: String,
     },
+    /// The executive, for itself or carrying out an owner's answer.
+    Directed(DirectedResume),
 }
+
+/// A continuation the executive reserved in its journal before asking for it.
+pub(super) struct DirectedResume {
+    pub(super) origin: String,
+    /// Identifies this one admission. Asking again returns the same child.
+    pub(super) trace: String,
+    /// Appended to the parent's objective.
+    pub(super) guidance: String,
+    /// Other open items the child's landing settles.
+    pub(super) continues: Vec<String>,
+}
+
+impl DirectedResume {
+    fn apply(&self, child: &mut WorkItem) {
+        child.origin.clone_from(&self.origin);
+        child.trace_id = Some(self.trace.clone());
+        child.objective =
+            format!("{}{}", super::executive::original_objective(&child.objective), self.guidance);
+        for id in &self.continues {
+            if child.resumes.as_ref() != Some(id) && !child.continues.contains(id) {
+                child.continues.push(id.clone());
+            }
+        }
+        let base = child
+            .pending_root
+            .as_ref()
+            .and_then(|root| root.payload_str("base_ref"))
+            .map(str::to_owned);
+        child.pending_root = Some(continuation_root(child, base.as_deref()));
+    }
+}
+
+/// Why a child whose admission stopped part way reads as failed.
+const STAGED_REASON: &str = "resume admission incomplete; execution not dispatched";
 
 /// What an owner asked the scheduler to respect for a new item: the items it
 /// waits on and the earliest time it may start.
@@ -898,7 +934,7 @@ pub(super) async fn admit_resume_with_campaigns(
     let registry = std::sync::Arc::clone(&ctx.registry);
     let reason_registry = std::sync::Arc::clone(&ctx.registry);
     let pacing = pacing.clone();
-    let item = tokio::task::spawn_blocking(move || {
+    let (item, admitted) = tokio::task::spawn_blocking(move || {
         let _guard = foundry_sdk::work_item::ledger_write_gate()
             .lock()
             .map_err(|_| Status::internal("work-item ledger write gate poisoned"))?;
@@ -907,7 +943,17 @@ pub(super) async fn admit_resume_with_campaigns(
         let parent = store
             .find(&id)
             .ok_or_else(|| Status::not_found(format!("work item '{id}' not found")))?;
+        let earlier = match &source {
+            ResumeSource::Directed(directed) => directed_child(&store, &id, &directed.trace)?,
+            ResumeSource::Owner(_) | ResumeSource::Nightly { .. } => None,
+        };
+        if let Some(earlier) = earlier.filter(|child| !is_staged(child)) {
+            return Ok((earlier.clone(), true));
+        }
         let mut child = continuation_child(parent, source, &registry)?;
+        if let Some(staged) = earlier {
+            child.id.clone_from(&staged.id);
+        }
         attach_initiative_context(parent, &campaigns, &mut child)?;
         child.depends_on.clone_from(&hints.depends_on);
         child.not_before = hints.not_before;
@@ -917,16 +963,45 @@ pub(super) async fn admit_resume_with_campaigns(
         store.save(&path).map_err(|error| {
             Status::internal(format!("failed to persist work-item state: {error}"))
         })?;
-        Ok::<_, Status>(child)
+        Ok::<_, Status>((child, false))
     })
     .await
     .map_err(|error| Status::internal(format!("resume admission did not finish: {error}")))??;
+    if admitted {
+        return Ok(item);
+    }
     persist_resume_lifecycle(&ctx.engine, &item).await?;
     let admitted = item.clone();
     tokio::task::spawn_blocking(move || publish_resume_admission(&admission_path, admitted))
         .await
         .map_err(|error| Status::internal(format!("resume admission did not finish: {error}")))??;
     Ok(item)
+}
+
+/// Whether `item` is a continuation whose admission never finished.
+pub(super) fn is_staged(item: &WorkItem) -> bool {
+    item.state == WorkItemState::Failed && item.started_at.is_none() && item.reason == STAGED_REASON
+}
+
+/// The child an earlier call with this `trace` admitted. Another live
+/// continuation of `parent` refuses a new one.
+fn directed_child<'a>(
+    store: &'a WorkItemStore,
+    parent: &str,
+    trace: &str,
+) -> Result<Option<&'a WorkItem>, Status> {
+    if let Some(child) = store.items.iter().find(|item| item.trace_id.as_deref() == Some(trace)) {
+        return Ok(Some(child));
+    }
+    let continued = store.items.iter().any(|item| {
+        (item.state.is_waiting() || item.occupies_slot())
+            && (item.resumes.as_deref() == Some(parent)
+                || item.continues.iter().any(|id| id == parent))
+    });
+    if continued {
+        return Err(Status::failed_precondition("this work is already being continued"));
+    }
+    Ok(None)
 }
 
 /// Whether `parent` is a follow-up an owner may continue: one still open in
@@ -985,12 +1060,19 @@ fn continuation_child(
         .find_project(&parent.project)
         .cloned()
         .ok_or_else(|| Status::failed_precondition("project is no longer registered"))?;
-    let operator_origin = match source {
-        ResumeSource::Owner(origin) => Some(origin),
-        ResumeSource::Nightly { .. } => None,
+    let (operator_origin, directed) = match source {
+        ResumeSource::Owner(origin) => (Some(origin), None),
+        ResumeSource::Nightly { .. } => (None, None),
+        ResumeSource::Directed(directed) => (Some(directed.origin.clone()), Some(directed)),
+    };
+    let finish = |mut child: WorkItem| {
+        if let Some(directed) = &directed {
+            directed.apply(&mut child);
+        }
+        child
     };
     if follow_up {
-        return Ok(follow_up_child(parent, operator_origin));
+        return Ok(finish(follow_up_child(parent, operator_origin)));
     }
     let base = parent
         .disposition
@@ -1000,7 +1082,7 @@ fn continuation_child(
         .ok_or_else(|| Status::failed_precondition("preserved work has no preservation ref"))?
         .clone();
     validate_preservation(&entry.path, &base)?;
-    Ok(resume_child(parent, &base, operator_origin))
+    Ok(finish(resume_child(parent, &base, operator_origin)))
 }
 
 /// Claim the queued continuation only after its lifecycle events are durable.
@@ -1110,7 +1192,7 @@ fn resumed_finding_ids(
 fn staged_rejection(child: &WorkItem) -> WorkItem {
     let mut rejected = child.clone();
     rejected.state = WorkItemState::Failed;
-    rejected.reason = "resume admission incomplete; execution not dispatched".to_string();
+    rejected.reason = STAGED_REASON.to_string();
     rejected.started_at = None;
     rejected.settled_at = Some(foundry_sdk::time::UtcDateTime::now());
     rejected.pending_root = None;

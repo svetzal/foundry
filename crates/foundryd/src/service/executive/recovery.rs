@@ -12,33 +12,6 @@ struct Judgement {
     reason: String,
 }
 
-/// Per-daemon opt-in for the qualified campaign settlement recheck pattern.
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RemediationPolicy {
-    campaign_settlement_recheck_projects: Vec<String>,
-}
-
-impl FoundryService {
-    async fn allows_settlement_recheck(&self, project: &str) -> Result<bool, Status> {
-        let path = self.work_items_path.with_file_name("executive-policy.json");
-        let policy: RemediationPolicy = match foundry_sdk::files::nonblocking::read(path).await {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
-                Status::unavailable(format!("Cannot read executive-policy.json: {error}"))
-            })?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                RemediationPolicy::default()
-            }
-            Err(error) => {
-                return Err(Status::unavailable(format!(
-                    "Cannot read executive-policy.json: {error}"
-                )));
-            }
-        };
-        Ok(policy.campaign_settlement_recheck_projects.iter().any(|name| name == project))
-    }
-}
-
 impl FoundryService {
     pub(super) async fn try_campaign_recovery(
         &self,
@@ -104,7 +77,8 @@ impl FoundryService {
             }
             record.recommended_recheck = Some(recommendation.clone());
         }
-        if !self.allows_settlement_recheck(&record.view.project).await? {
+        let policy = self.executive_policy().await?;
+        if !policy.campaign_settlement_recheck_projects.contains(&record.view.project) {
             record.update("needs_attention", format!("Recommended campaign settlement recheck. Project {} has recommendation-only authority in executive-policy.json. Supply this evidence through the campaign recovery control: {}", record.view.project, candidate.evidence));
             return Ok(true);
         }

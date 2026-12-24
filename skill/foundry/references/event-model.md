@@ -31,8 +31,9 @@ Every event in Foundry has this shape:
 ## Executive updates
 
 An `executive_investigation_updated` event carries the investigation ID and
-state. Read `ListExecutiveInvestigations` for its instruction, recorded
-findings and linked work. The operator page uses the same record after a
+state. Read `ListExecutiveInvestigations` for its title, kind, question, outcome,
+history and linked work. `ReplyExecutiveInvestigation` answers a question with an
+`option_id`, text, or both. The operator page uses the same record after a
 browser reconnect or daemon restart.
 
 ## Naming Conventions

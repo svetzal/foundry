@@ -1,10 +1,117 @@
 # Executive
 
-Use the Executive page in ops-visualizer to investigate activity or request new
-work. Foundry keeps the instruction and its history when you close the browser.
-The daemon runs assessments through its local Codex CLI. On a Mac signed in to
-Codex with ChatGPT, the executive uses that login. You can check the login with
-`codex login status` under the account that runs the daemon.
+The executive looks for work that has stopped and settles it. It repairs what it
+can, decides what it may, and asks you the rest in plain words. It also carries
+out instructions you give it.
+
+Use the Executive page in ops-visualizer to read its records, answer its
+questions and submit instructions. Foundry keeps every record when you close the
+browser. The daemon runs assessments and decisions through its local Codex CLI.
+Check the login with `codex login status` under the account that runs the daemon.
+
+## What Foundry settles itself
+
+The daemon reads the work-item ledger, the campaigns, the registry and the
+policy when work changes, and at least once a minute. Each of these is one
+obligation, with one record:
+
+| What it finds | What it does |
+|---------------|--------------|
+| An open follow-up: work a landed task left over, or red CI on the main branch | Continues it |
+| A preserved task | Resumes it from where it stopped |
+| A failed task | Runs it again. Landing settles the failed one |
+| A project whose newest maintenance run failed | Repairs the gates that failed |
+| An escalated campaign outside an initiative | Decides, or asks you |
+
+Work and its continuations count as one obligation. A repair that fails is the
+next attempt of the same obligation, not a new record.
+
+The executive leaves these alone:
+
+- work of a live campaign or initiative, and the escalations of its members
+- work that is queued, running or held
+- major upgrades, which the nightly retries
+- projects that are skipped, unregistered or excluded by the policy
+- work that you cancelled or closed
+
+When something else settles an obligation first, its record completes. The
+record states an outcome only when the executive's own work, or your answer,
+changed something.
+
+### Repairs
+
+A repair is an ordinary task. The scheduler paces it, and its gates and review
+are the usual ones. The work item names **Foundry executive (standing
+authority)** as its origin.
+
+- The first attempt at follow-up or preserved work continues it as it is.
+- A later attempt also gets the reason the last one stopped.
+- After two attempts, the executive asks you.
+- When someone cancels a repair, the executive asks before it tries again.
+- At most two repairs wait or run at once. The oldest obligation goes first.
+
+### Failed maintenance
+
+A nightly run maintains a project first and iterates on it afterwards.
+Maintenance repairs red gates itself, so the executive acts only on what
+maintenance could not repair. It reads the trace of the failed run:
+
+- **Maintenance ran, and required gates still failed.** The executive queues a
+  repair. The task names each failed gate, its command and its output. It may
+  not weaken, skip or reconfigure a gate.
+- **The run stopped before maintenance ran.** The executive does nothing and
+  opens no record. The next nightly maintains the project first.
+- **The project has `maintain` disabled.** Nothing else would repair it. The
+  executive queues a repair for its failed gates straight away.
+- **No gate failed.** The cause is a login, the network or something similar.
+  The executive waits for the next nightly. After three such failures in a row
+  it asks you.
+
+When three or more projects fail in one nightly without a failed gate, the
+cause is on the host. The fleet observation reports it once.
+
+After a repair lands, the executive waits for the next maintenance run. Only a
+newer failure opens the record again.
+
+### Decisions
+
+For an escalated campaign, the executive reads the campaign record and the
+project's checkout. It cannot write. It decides only when the answer stays
+inside the mission, the done evidence and the recorded owner decisions, an
+ordinary commit can reverse it, and one option is clearly better.
+
+It asks you about more scope, public API or production behaviour, infrastructure,
+credentials, money, releases, deleting data, weaker gates or security findings,
+and anything you reserved. The daemon also makes it ask when:
+
+- the campaign has used all its cycles
+- the campaign has no `authorized_by` owner
+- two of its decisions have not led to a landed cycle
+
+A decision is recorded on the campaign with **Foundry executive (standing
+authority)** as its author, never your name. The campaign then advances. If the
+escalation changed in the meantime, nothing is recorded.
+
+## Answer a question
+
+A record that needs you shows one question, why Foundry did not settle it, and
+usually a few options. One option can be marked as recommended. Choose an option,
+write an answer, or do both.
+
+- **For a campaign,** the option's decision and your words are recorded as your
+  decision, and the campaign continues. If the campaign has used all its cycles,
+  your answer also adds 2. The question says so.
+- **For a repair,** **Try again** starts another repair with your words as
+  guidance and allows two attempts. **Leave it** closes the unfinished work. For
+  maintenance, a later failed night starts again.
+- **For an instruction that follows work,** your answer goes to that task,
+  campaign or initiative.
+- **For any other instruction or observation,** your answer starts a new
+  assessment with the original permission.
+
+You can also answer on the campaign's page or with the CLI. The question then
+completes itself. If Foundry cannot carry out an answer, the question comes back
+with the reason.
 
 ## Queue an instruction
 
@@ -16,91 +123,67 @@ Codex with ChatGPT, the executive uses that login. You can check the login with
    initiative.
 6. Select **Queue instruction**.
 
-For example, ask the executive to inspect a maintenance failure and identify
-which projects still need action. Select **Investigate only** for this request.
+Each instruction can start one task, campaign, or initiative. A campaign has two
+cycles. An initiative starts with a campaign in the selected project and a shared
+budget of two cycles.
 
-## Follow the work
+When you request work, the executive checks whether it can start the work or
+follow an existing item. If it returns advice alone, Foundry asks it to choose an
+action. A second advice-only response leaves the request open for attention and
+states that no work started. An instruction whose work Foundry is already
+repairing waits for that repair.
 
-Find the original instruction under **Investigations**. Open questions appear
-first, followed by active work. The latest update tells you what the executive found
-and what it is waiting for.
-Follow the link to manage the work in its own page.
-
-When the executive asks a question, enter evidence in the reply field.
-The reply wakes the same investigation with its original permission. If a
-linked campaign or initiative needs a decision, use its own controls.
-
-When you request a task, campaign, or initiative, the executive checks whether
-it can start the work or follow an existing item. If it returns advice alone,
-Foundry asks it to choose an action. A second advice-only response leaves the
-request open for attention and states that no work started.
-
-A retried submission with the same request ID returns the original
-investigation. A new submission with a new ID is a separate instruction.
+A retried submission with the same request ID returns the original record.
 
 ## Operational observations
 
-An anomaly in the ops digest can open an investigation. Foundry recognizes a
-repeated observation by the ID of its source event. The page marks these
-entries as operational observations.
+An urgent anomaly in the ops digest, such as a nightly that failed across the
+fleet, can open an investigation. Foundry recognizes a repeated observation by the
+ID of its source event. The executive reads the registry and recent records, and
+can request a provider check on the daemon host. Each check uses a live request
+and counts against the account's usage.
 
-The executive reads the registry and recent records for tasks, campaigns, and
-initiatives. It can request a provider check on the daemon host. Foundry
-records the result and gives it to Codex for assessment.
+Reports of the work reconciler and of campaign escalations or completions open
+no investigation. The executive reads the ledger and the campaigns instead.
 
-An observation of a campaign escalation closes itself when nobody waits for its
-answer any more: the campaign left `escalated`, or it escalated again with a new
-question. Its last update says which. A message that only repeats that the
-campaign is escalated replaces nothing. The investigation stays open when you
-have replied to it, when work or a maintenance run is linked to it, or when
-Foundry has no record of the campaign.
+## Policy
 
-Each check uses a live request and counts against the account's usage.
-
-Each operator instruction can start one task, campaign, or initiative.
-Select a single run for one task. A campaign has two cycles. An initiative
-starts with a campaign in the selected project and a shared budget of two cycles.
-
-## Reconciliation findings
-
-Each open finding identifies a project, a condition, and the affected work item
-or Git ref. The card shows how often Foundry saw it and when. **Assessed** means
-the executive has explained the evidence. The finding stays open until a
-successful, complete reconciliation shows the condition has cleared.
-
-An unchanged sighting updates the card without an assessment. Changed evidence
-starts another assessment on the same card. A recurrence after resolution
-links to the previous occurrence. Older report-level investigations remain
-in the history.
-
-## Campaign settlement rechecks
-
-Foundry can recommend supplying a missing cycle outcome when the delegated
-campaign's own ledger entry answers the entire recovery request. It checks
-the work item, the campaign, and the cycle. A failure before review can
-explain why no Git ref exists. A request that requires a preserved ref still
-needs that ref.
-
-By default the executive presents the evidence for the operator to use in
-the campaign recovery control. To authorize automatic rechecks for selected
-projects, set `executive-policy.json` beside the daemon's work-item ledger.
-For example:
+Set what the executive may do in `executive-policy.json`, beside the daemon's
+work-item ledger. Every field is optional:
 
 ```json
-{"campaign_settlement_recheck_projects": ["sample-rs"]}
+{
+  "self_heal": true,
+  "self_heal_excluded_projects": ["foundry"],
+  "max_active_repairs": 2,
+  "campaign_settlement_recheck_projects": ["sample-rs"]
+}
 ```
 
-The executive reads this policy before applying the remedy. Automatic action
-requires an exact project match, an active campaign delegated by this
-instruction, and remaining cycle budget. Its history records the authorization
-and whether the campaign accepted the evidence. Follow the campaign to verify
-the outcome. Another request for the same settlement stops the automatic
-retry. An unreadable policy prevents automatic action.
+| Field | Default | Meaning |
+|-------|---------|---------|
+| `self_heal` | `true` | Repair work and decide escalations without being asked |
+| `self_heal_excluded_projects` | `[]` | Projects the executive leaves alone |
+| `max_active_repairs` | `2` | Most executive repairs waiting or running at once |
+| `campaign_settlement_recheck_projects` | `[]` | Projects whose delegated campaigns may be rechecked from settled evidence |
 
-Use the source page to change its budget, pause a campaign, or answer a source
-question.
+A missing file means the defaults. When the file cannot be read, or names an
+unknown field, the executive takes no action of its own, logs a warning and
+leaves its records as they are. When you turn `self_heal` off or exclude a
+project, its open records complete. Repairs that are already queued stay queued.
 
-Foundry keeps `executive.json` and `executive-observations.json` beside
-the work-item ledger. By default, these files are in the Foundry home.
-The daemon publishes updates to the dashboard. If an assessment fails because
-the provider is unavailable, the daemon retries with increasing delays.
+Exclude `foundry` on a production daemon. Foundry must not change itself there.
+
+### Campaign settlement rechecks
+
+A campaign that an instruction started can ask for the outcome of its own cycle.
+When its ledger entry answers the whole request, the executive recommends that
+evidence. For projects listed in the policy it submits the evidence itself. This
+requires an exact project match, an active campaign and remaining cycles. Another
+request for the same outcome goes to you.
+
+## Files
+
+Foundry keeps `executive.json` and `executive-observations.json` beside the
+work-item ledger. If a check fails because a provider or a store is unavailable,
+the daemon retries it with increasing delays.

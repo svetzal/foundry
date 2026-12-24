@@ -2,23 +2,38 @@
 
 ## Executive investigations
 
-The Executive page queues an operator instruction with a stable request ID.
-Retries return its original receipt. An anomaly observed by the ops digest can
-also open an investigation with read-only authority.
+The executive senses stopped work in Foundry's own stores and settles it. One
+obligation has one record:
 
-The executive assesses Foundry records, can run a provider diagnostic, and
-follows linked work through its outcome. An operator can authorize one task,
-a campaign with two cycles, or an initiative with a shared two-cycle budget.
-Use the link in the investigation to manage the resulting work. Reply to an
-executive question on its original investigation.
+- It continues an open follow-up, resumes a preserved task, and runs a failed
+  task again as a new task that `continues` it.
+- It repairs a project whose maintenance ran and still left required gates red.
+  A run that stopped before maintenance ran is left to the next nightly. A
+  project with `maintain` disabled is repaired straight away. A failure without
+  a failed gate waits; three in a row become a question.
+- It decides an escalated standalone campaign, or asks the owner. It asks about
+  scope, public API, production, credentials, money, releases, data deletion and
+  weaker gates, and whenever the campaign's budget is spent.
 
-An investigation of a campaign escalation completes by itself once the campaign
-is no longer `escalated` or has escalated again with a new question. One with an
-operator reply or linked work is left alone.
+It makes two attempts at an obligation, then asks. At most `max_active_repairs`
+(2) of its repairs wait or run at once. It leaves alone live campaigns and
+initiatives, held or running work, major upgrades, skipped projects, and work an
+operator cancelled or closed. Its work items and decisions are recorded as
+`Foundry executive (standing authority)`.
 
-Reconciliation findings keep one investigation per project, category, and
-affected item or ref. Repeated evidence updates its sighting count. Only a
-complete scan can resolve it. A later recurrence links to the previous case.
+A question has options. Answer with an option, in words, or both. For a campaign
+the answer is recorded as the owner's decision. For a repair, `retry` allows two
+more attempts and `close` closes the unfinished work. An answer given on the
+campaign or through the queue CLI completes the question too.
+
+`executive-policy.json` beside the work-item ledger sets `self_heal`,
+`self_heal_excluded_projects` and `max_active_repairs`. A file that cannot be
+read stops every action the executive would take on its own.
+
+The Executive page also queues an operator instruction with a stable request ID.
+Retries return its original receipt. An operator can authorize one task, a
+campaign with two cycles, or an initiative with a shared two-cycle budget. An
+urgent anomaly in the ops digest opens an investigation with read-only authority.
 
 The campaign settlement recheck pattern defaults to a recommendation. The
 daemon can submit matching cycle evidence only for projects listed in

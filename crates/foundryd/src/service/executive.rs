@@ -1,12 +1,20 @@
-//! Operator instructions and evidence-driven follow-through share one durable journal.
+//! Operator instructions, observations and the obligations Foundry settles
+//! itself share one durable journal.
 mod assessment;
-mod escalations;
-mod findings;
+mod decisions;
+mod heal;
+mod maintenance;
+mod obligations;
 mod observations;
+mod policy;
 mod recovery;
 mod reply;
 mod store;
+mod wording;
 
+use heal::Survey;
+use obligations::Need;
+pub(super) use obligations::original_objective;
 pub(super) use store::Executive;
 use store::Record;
 
@@ -116,17 +124,14 @@ impl FoundryService {
                     .iter_mut()
                     .find(|r| r.view.id == record.view.id)
                     .ok_or_else(|| Status::not_found("investigation disappeared"))?;
-                if existing.finding.as_ref().map(|f| (&f.detail, f.resolved, f.revision))
-                    != record.finding.as_ref().map(|f| (&f.detail, f.resolved, f.revision))
-                {
-                    return Ok((false, false));
-                }
                 if existing.replies != record.replies {
                     return Err(Status::aborted(
                         "new operator evidence superseded this assessment",
                     ));
                 }
                 let changed = existing.view != record.view
+                    || existing.standing != record.standing
+                    || existing.answer != record.answer
                     || existing.dispatch_ready != record.dispatch_ready
                     || existing.probe != record.probe
                     || existing.retry_after != record.retry_after
@@ -136,9 +141,7 @@ impl FoundryService {
                     || existing.retry_count != record.retry_count
                     || existing.maintenance_project != record.maintenance_project;
                 if changed {
-                    let sighting = existing.finding.clone();
                     *existing = record.clone();
-                    existing.finding = sighting;
                 }
                 Ok((changed, changed))
             })
@@ -199,7 +202,6 @@ impl FoundryService {
             return Ok(());
         }
         match event.event_type {
-            EventType::WorkReconcileCompleted => self.observe_reconciliation(event).await?,
             EventType::OpsObserved => {
                 let evidence: OpsObservedPayload =
                     event.parse_payload().map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -209,8 +211,12 @@ impl FoundryService {
                             || (evidence.anomaly_ids.is_empty()
                                 && e.urgency.as_deref() == Some("P0"))
                     }) {
-                        if fact.event_type == "work_reconcile_anomaly" {
-                            continue; // The typed reconciliation completion owns these findings.
+                        // Foundry reads these from its own stores.
+                        if matches!(
+                            fact.event_type.as_str(),
+                            "work_reconcile_anomaly" | "campaign_escalated" | "campaign_completed"
+                        ) {
+                            continue;
                         }
                         self.queue_executive(ExecutiveInvestigation {
                             id: format!("obs-{}", fact.id),
@@ -247,48 +253,157 @@ impl FoundryService {
     }
 
     async fn executive_pass(&self, agent: &dyn AgentGateway) -> Result<(), Status> {
-        if let Err(error) = self.retire_settled_escalations().await {
-            // Best-effort: the investigations stay open and the next pass
-            // tries again; assessment of the others must not wait for it.
-            tracing::warn!(%error, "could not close settled escalation investigations");
+        self.carry_out_answers().await?;
+        let survey = match self.executive_policy().await {
+            Ok(policy) => match self.survey(&policy).await {
+                Ok(survey) => Some((survey, policy)),
+                Err(error) => {
+                    // Best-effort: nothing is sensed or changed, and the next
+                    // pass reads the stores again.
+                    tracing::warn!(%error, "executive could not read what Foundry owes");
+                    None
+                }
+            },
+            Err(error) => {
+                // Best-effort: an unreadable policy permits nothing, so
+                // standing records stay as they are until it is repaired.
+                tracing::warn!(%error, "executive takes no action of its own");
+                None
+            }
+        };
+        let Some((survey, policy)) = survey else {
+            return self.follow_records(agent, None).await;
+        };
+        let matched = self.follow_obligations(&survey).await?;
+        self.repair_obligations(&survey, &policy, &matched).await?;
+        self.follow_records(agent, Some(&survey)).await?;
+        // Last, because a judgement takes minutes.
+        self.decide_escalations(&survey, &matched, agent).await
+    }
+
+    async fn repair_obligations(
+        &self,
+        survey: &Survey,
+        policy: &policy::ExecutivePolicy,
+        matched: &[Option<String>],
+    ) -> Result<(), Status> {
+        let mut records = self.executive.records().await?;
+        let mut active = heal::active_repairs(&survey.ledger);
+        for (obligation, id) in survey.sensed.obligations.iter().zip(matched) {
+            if matches!(obligation.need, Need::Decide { .. }) {
+                continue;
+            }
+            let record = records
+                .iter_mut()
+                .find(|r| Some(&r.view.id) == id.as_ref() && r.answer.is_none());
+            let Some(record) = record.filter(|r| r.is_due()) else {
+                continue;
+            };
+            if let Err(error) = self.repair(record, obligation, survey, policy, &mut active).await {
+                self.retry_later(record, &error).await;
+            }
         }
+        Ok(())
+    }
+
+    async fn decide_escalations(
+        &self,
+        survey: &Survey,
+        matched: &[Option<String>],
+        agent: &dyn AgentGateway,
+    ) -> Result<(), Status> {
         for mut record in self.executive.records().await? {
-            let now = foundry_sdk::time::UtcDateTime::now();
-            if record.retry_after.is_some_and(|at| at > now) {
+            if !record.is_standing() || record.answer.is_some() || !record.is_due() {
+                continue;
+            }
+            let escalation = survey
+                .sensed
+                .obligations
+                .iter()
+                .zip(matched)
+                .find(|(_, id)| id.as_ref() == Some(&record.view.id))
+                .map(|(obligation, _)| &obligation.need);
+            let result = if record.standing.decision.is_some() {
+                self.record_decision(&mut record).await
+            } else if let Some(Need::Decide { campaign, .. }) = escalation
+                && record.view.state != "needs_attention"
+            {
+                self.judge(&mut record, campaign, survey, agent).await
+            } else {
+                Ok(())
+            };
+            if let Err(error) = result {
+                self.retry_later(&mut record, &error).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Leave `record` for a later pass, longer after each failure.
+    async fn retry_later(&self, record: &mut Record, error: &Status) {
+        tracing::warn!(investigation = %record.view.id, %error, "executive check failed");
+        let detail: String = error.message().chars().take(1500).collect();
+        record.retry_count = record.retry_count.saturating_add(1);
+        let delay = (1_i64 << record.retry_count.min(10)).min(360) * 60;
+        record.retry_after = Some(
+            foundry_sdk::time::UtcDateTime::now()
+                + foundry_sdk::time::SignedDuration::from_secs(delay),
+        );
+        let phase = if record.view.target_id.is_empty() || record.diagnosed_target_failure.is_some()
+        {
+            "investigating"
+        } else {
+            "waiting"
+        };
+        record.update(
+            phase,
+            format!("Could not complete this check: {detail}. Retrying in {} minutes.", delay / 60),
+        );
+        self.save_later(record).await;
+    }
+
+    async fn save_later(&self, record: &Record) {
+        if let Err(error) = self.persist_executive(record).await {
+            // Best-effort: the journal keeps the record as it was, and the
+            // next pass starts from there. The other records must not wait.
+            tracing::warn!(investigation = %record.view.id, %error, "could not record an executive check");
+        }
+    }
+
+    /// Whether Foundry is already settling what `record` follows.
+    fn is_covered(record: &Record, survey: &Survey) -> bool {
+        let target = &record.view.target_id;
+        matches!(record.view.state.as_str(), "waiting" | "needs_attention")
+            && survey.sensed.obligations.iter().any(|obligation| {
+                obligation.items.contains(target)
+                    || (record.view.authority == "campaign"
+                        && matches!(&obligation.need, Need::Decide { campaign, .. } if campaign == target))
+            })
+    }
+
+    /// Assess instructions and observations, and follow the work they started.
+    async fn follow_records(
+        &self,
+        agent: &dyn AgentGateway,
+        survey: Option<&Survey>,
+    ) -> Result<(), Status> {
+        for mut record in self.executive.records().await? {
+            if record.is_standing() || record.answer.is_some() || !record.is_due() {
+                continue;
+            }
+            if survey.is_some_and(|survey| Self::is_covered(&record, survey)) {
+                record.update("waiting", "Foundry is already working on this.".into());
+                self.save_later(&record).await;
                 continue;
             }
             if let Err(error) = self.advance_record(&mut record, agent).await {
-                tracing::warn!(investigation=%record.view.id, %error, "executive assessment failed");
-                let detail: String = error.message().chars().take(1500).collect();
-                if matches!(
-                    error.code(),
-                    tonic::Code::Unavailable
-                        | tonic::Code::DeadlineExceeded
-                        | tonic::Code::Aborted
-                        | tonic::Code::Internal
-                ) {
-                    record.retry_count = record.retry_count.saturating_add(1);
-                    let delay = (1_i64 << record.retry_count.min(10)).min(360) * 60;
-                    record.retry_after =
-                        Some(now + foundry_sdk::time::SignedDuration::from_secs(delay));
-                    let phase = if record.view.target_id.is_empty()
-                        || record.diagnosed_target_failure.is_some()
-                    {
-                        "investigating"
-                    } else {
-                        "waiting"
-                    };
-                    record.update(
-                        phase,
-                        format!(
-                            "Could not complete this check: {detail}. Retrying in {} minutes.",
-                            delay / 60
-                        ),
-                    );
+                if heal::is_transient(&error) {
+                    self.retry_later(&mut record, &error).await;
                 } else {
-                    record.update("failed", detail);
+                    tracing::warn!(investigation=%record.view.id, %error, "executive assessment failed");
+                    record.update("failed", error.message().chars().take(1500).collect());
+                    self.save_later(&record).await;
                 }
-                self.persist_executive(&record).await?;
             }
         }
         Ok(())
@@ -371,7 +486,19 @@ impl FoundryService {
                 record.diagnosed_target_failure = Some(detail);
                 self.persist_executive(record).await?;
             } else {
-                record.update(&state, detail);
+                if state == "needs_attention" && detail == executive_actions::CONFIRM_COMPLETION {
+                    let mut question = wording::open_question("Is this initiative finished?");
+                    question.background.clone_from(&detail);
+                    question.options = vec![wording::option(
+                        reply::CONFIRM,
+                        "Yes, it is finished",
+                        "The owner confirmed the recorded evidence.",
+                        true,
+                    )];
+                    record.ask(question);
+                } else {
+                    record.update(&state, detail);
+                }
                 return self.persist_executive(record).await;
             }
         }

@@ -7,12 +7,17 @@ use foundry_sdk::event::{Event, EventType, mint_span_id};
 use foundry_sdk::recovery::RecoveryState;
 use foundry_sdk::throttle::Throttle;
 use foundry_sdk::work_item::{WorkItemKind, WorkItemState, WorkItemStore};
+use foundry_sdk::work_source::WorkSource;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use tonic::{Request, Status};
 
 const CYCLE_BUDGET: u64 = 2;
+
+/// What an initiative waiting for its owner's confirmation asks.
+pub(super) const CONFIRM_COMPLETION: &str =
+    "The initiative has evidence ready for owner confirmation.";
 
 /// An operator's regular advance spawns its traced workflow. The executive
 /// waits only for the initial advance's durable admission receipt.
@@ -35,6 +40,57 @@ fn internal(error: impl std::fmt::Display) -> Status {
     Status::internal(error.to_string())
 }
 
+/// The one identifier `purpose` gives `subject`, on every run and restart.
+pub(super) fn identity(purpose: &[u8], subject: &[u8]) -> uuid::Uuid {
+    let digest = Sha256::new().chain_update(purpose).chain_update(subject).finalize();
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Uuid::from_bytes(bytes)
+}
+
+/// A new task from trunk, reserved in the executive's journal under `trace`.
+pub(super) struct TaskRequest {
+    pub(super) trace: String,
+    pub(super) project: String,
+    pub(super) objective: String,
+    pub(super) origin: String,
+    pub(super) provider: Option<&'static str>,
+    /// Open items its landing settles.
+    pub(super) continues: Vec<String>,
+    /// The work item it answers.
+    pub(super) parent: Option<String>,
+}
+
+/// Queue `request` once. Asking again, also after a restart or after the item
+/// was cancelled, returns the same item.
+pub(super) fn queue_task(
+    ledger: &Path,
+    ctx: &RuntimeContext,
+    request: &TaskRequest,
+) -> Result<String, Status> {
+    let items = work_item_ops::load_store(ledger)?;
+    if let Some(item) =
+        items.items.iter().find(|item| item.trace_id.as_deref() == Some(&request.trace))
+    {
+        return Ok(item.id.clone());
+    }
+    let mut payload = json!({"project":request.project,"workflow":"task",
+        "prompt":request.objective,"operator_origin":request.origin});
+    if let Some(provider) = request.provider {
+        payload["agent_provider"] = json!(provider);
+    }
+    if !request.continues.is_empty() {
+        payload["continues"] = json!(request.continues);
+    }
+    let mut root =
+        Event::new(EventType::ExecutionRequested, request.project.clone(), Throttle::Full, payload)
+            .with_trace_id(Some(request.trace.clone()))
+            .with_span_ids(Some(mint_span_id()), None)
+            .with_source(request.parent.as_ref().map(WorkSource::work_item));
+    root.id = format!("evt_executive_{}", request.trace);
+    ctx.engine.queue_work(&root).map_err(internal)
+}
+
 pub(super) async fn dispatch(
     service: &FoundryService,
     instruction_id: &str,
@@ -44,13 +100,9 @@ pub(super) async fn dispatch(
 ) -> Result<String, Status> {
     let uuid = uuid::Uuid::parse_str(instruction_id)
         .map_err(|_| Status::invalid_argument("delegation requires an operator instruction"))?;
-    let digest = Sha256::new()
-        .chain_update(b"foundry.executive.delegation/v1")
-        .chain_update(uuid.as_bytes())
-        .finalize();
-    let mut trace_bytes = [0; 16];
-    trace_bytes.copy_from_slice(&digest[..16]);
-    let trace = uuid::Uuid::from_bytes(trace_bytes).simple().to_string();
+    let trace = identity(b"foundry.executive.delegation/v1", uuid.as_bytes())
+        .simple()
+        .to_string();
     let req = Delegation {
         origin: format!("Executive instruction {instruction_id}"),
         project: project.into(),
@@ -92,18 +144,19 @@ impl Delegation {
         let existing =
             items.items.iter().find(|item| item.trace_id.as_deref() == Some(&self.trace));
         match self.kind.as_str() {
-            "task" => {
-                if let Some(item) = existing {
-                    return Ok(item.id.clone());
-                }
-                let mut root = Event::new(EventType::ExecutionRequested, self.project.clone(),
-                    Throttle::Full, json!({"project":self.project,"workflow":"task",
-                    "prompt":self.objective,"operator_origin":self.origin,"agent_provider":"codex"}))
-                    .with_trace_id(Some(self.trace.clone()))
-                    .with_span_ids(Some(mint_span_id()), None);
-                root.id = format!("evt_executive_{}", self.trace);
-                ctx.engine.queue_work(&root).map_err(internal)
-            }
+            "task" => queue_task(
+                ledger,
+                ctx,
+                &TaskRequest {
+                    trace: self.trace.clone(),
+                    project: self.project.clone(),
+                    objective: self.objective.clone(),
+                    origin: self.origin.clone(),
+                    provider: Some("codex"),
+                    continues: vec![],
+                    parent: None,
+                },
+            ),
             "campaign" | "initiative" => {
                 self.ensure_source(path, ctx)?;
                 if existing.is_none() {
@@ -338,10 +391,7 @@ fn child_state(
                 .find_initiative(target)
                 .ok_or_else(|| Status::not_found("unknown executive initiative"))?;
             if i.completion_proposal.is_some() && !i.status.is_terminal() {
-                return Ok((
-                    "needs_attention".into(),
-                    "The initiative has evidence ready for owner confirmation.".into(),
-                ));
+                return Ok(("needs_attention".into(), CONFIRM_COMPLETION.into()));
             }
             if !i.status.is_terminal()
                 && let Some(q) = i.open_questions.first()

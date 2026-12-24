@@ -7,11 +7,43 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- The executive settles stopped work itself. It continues open follow-ups,
+  resumes preserved tasks, repeats failed tasks, and repairs required gates that
+  maintenance ran and left red. It makes two attempts, then asks. At most two of
+  its repairs wait or run at once.
+- The executive decides the escalation of a standalone campaign when the answer
+  stays inside the mission and the owner's decisions, and asks the owner
+  otherwise. Its decisions name `Foundry executive (standing authority)` as
+  their author.
+- `executive-policy.json` accepts `self_heal` (default `true`),
+  `self_heal_excluded_projects` and `max_active_repairs` (default 2).
+- `ExecutiveInvestigation` has `title`, `question`, `outcome`, `kind` and
+  `campaign`. `ReplyExecutiveInvestigation` accepts `option_id`. The contract is
+  `contracts/executive-v2.json`.
+- `Campaign::record_executive_decision` and `EXECUTIVE_AUTHORITY` in
+  `foundry-sdk`.
+
+### Changed
+
+- Every executive record that needs attention carries a question and can be
+  answered there, also when it follows a task, campaign or initiative.
+
 ### Fixed
 
 - `foundry init` no longer reads the version of an installed agent named
   `foundry` as that of the skill, which could make it refuse, skip or update the
   skill for the wrong reason. foundry-cli now uses cmx-core 0.9.
+
+### Removed
+
+- Investigations of single reconciliation findings, and of escalation and
+  completion reports in the ops digest. Records of findings are dropped from
+  `executive.json` at its next write.
+- `ExecutiveInvestigation.finding` and the `ExecutiveFinding` message. Clients of
+  `contracts/executive-v1.json`, such as ops-visualizer, must move to version 2.
+- `EscalationEvent` and `find_escalation_events` from `foundry-sdk`.
 
 ## [0.67.0] - 2026-12-24
 

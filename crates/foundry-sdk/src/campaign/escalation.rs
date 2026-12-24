@@ -17,11 +17,6 @@
 //! newest `campaign_escalated` event for the campaign, and marks the result
 //! [`CampaignEscalation::from_event_log`]. It changes only the in-memory copy
 //! the reader holds. It never writes the store, so a read stays a read.
-//!
-//! A reader that holds only an event's id, such as the executive's
-//! investigation of one escalation, reads what the event asked with
-//! [`find_escalation_events`] and whether anyone still waits for the answer
-//! with [`EscalationEvent::settled_by`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -96,79 +91,6 @@ pub fn resolve_open_escalations(
         campaign.open_escalation = found.remove(&campaign.name);
     }
     Ok(())
-}
-
-/// One `campaign_escalated` event, read back by its id.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EscalationEvent {
-    /// The campaign that escalated.
-    pub campaign: String,
-    pub occurred_at: UtcDateTime,
-    /// The log also holds a newer escalation of the same campaign that asks
-    /// its own question. One that only restates the status
-    /// ([`REESCALATION_REASON`]) replaces nothing.
-    pub replaced: bool,
-}
-
-impl EscalationEvent {
-    /// Why nobody waits for this escalation's answer any more, or `None` while
-    /// it is `campaign`'s current one.
-    ///
-    /// Formation records [`Campaign::open_escalation`] just before it emits
-    /// the event, so a record newer than this event belongs to a later
-    /// escalation.
-    #[must_use]
-    pub fn settled_by(&self, campaign: &Campaign) -> Option<String> {
-        if campaign.status != CampaignStatus::Escalated {
-            return Some(format!(
-                "campaign {} is {} and no longer waits for this answer",
-                campaign.name, campaign.status
-            ));
-        }
-        let newer_record = campaign
-            .open_escalation
-            .as_ref()
-            .is_some_and(|open| open.escalated_at > self.occurred_at);
-        (self.replaced || newer_record)
-            .then(|| format!("a newer escalation of campaign {} replaced this one", campaign.name))
-    }
-}
-
-/// The `campaign_escalated` events in `events_dir` whose ids are in `ids`, by
-/// id. An id that names no such event is absent.
-///
-/// # Errors
-///
-/// Returns [`EventLogReadError`] on an I/O fault, as
-/// [`resolve_open_escalations`] describes.
-pub fn find_escalation_events(
-    events_dir: &Path,
-    ids: &BTreeSet<String>,
-) -> Result<BTreeMap<String, EscalationEvent>, EventLogReadError> {
-    let escalations: Vec<(Event, CampaignTerminalPayload)> = read_escalated_events(events_dir)?
-        .into_iter()
-        .filter_map(|event| {
-            let payload = event.parse_payload().ok()?;
-            Some((event, payload))
-        })
-        .collect();
-    Ok(escalations
-        .iter()
-        .filter(|(event, _)| ids.contains(&event.id))
-        .map(|(event, payload)| {
-            let replaced = escalations.iter().any(|(other, newer)| {
-                newer.campaign == payload.campaign
-                    && newer.reason != REESCALATION_REASON
-                    && other.occurred_at > event.occurred_at
-            });
-            let found = EscalationEvent {
-                campaign: payload.campaign.clone(),
-                occurred_at: event.occurred_at,
-                replaced,
-            };
-            (event.id.clone(), found)
-        })
-        .collect())
 }
 
 /// The newest escalation per named campaign in every `*.jsonl` file of
@@ -389,59 +311,6 @@ mod tests {
         let mut escalated = vec![campaign("c", CampaignStatus::Escalated)];
         resolve_open_escalations(&mut escalated, &dir.path().join("absent")).unwrap();
         assert!(escalated[0].open_escalation.is_none());
-    }
-
-    #[test]
-    fn an_escalation_is_settled_once_its_campaign_moves_on_or_asks_again() {
-        let dir = crate::test_support::MemoryDir::new();
-        let events = dir.path().join("events");
-        let first = escalated_event("c", "which port?", 100);
-        let second = escalated_event("c", "budget exhausted (6)", 200);
-        let restated = escalated_event("c", REESCALATION_REASON, 300);
-        write_log(&events, "2026-09.jsonl", std::slice::from_ref(&first));
-        write_log(
-            &events,
-            "2026-10.jsonl",
-            &[
-                second.clone(),
-                restated.clone(),
-                escalated_event("other", "unrelated", 400),
-            ],
-        );
-        let ids = names(&[&first.id, &second.id, &restated.id, "not-an-escalation"]);
-
-        let found = find_escalation_events(&events, &ids).unwrap();
-
-        assert_eq!(found.len(), 3, "an id with no escalation event is absent");
-        let mut held = campaign("c", CampaignStatus::Escalated);
-        assert_eq!(
-            found[&first.id].settled_by(&held).as_deref(),
-            Some("a newer escalation of campaign c replaced this one")
-        );
-        assert_eq!(found[&second.id].settled_by(&held), None, "a restatement replaces nothing");
-        assert_eq!(found[&restated.id].settled_by(&held), None);
-
-        let mut open = CampaignEscalation {
-            reason: "budget exhausted (6)".to_string(),
-            escalated_at: second.occurred_at,
-            cycles_completed: 3,
-            cycles_landed: 2,
-            question: None,
-            choices: vec![],
-            from_event_log: false,
-        };
-        held.open_escalation = Some(open.clone());
-        assert_eq!(found[&second.id].settled_by(&held), None, "its own record");
-        open.escalated_at = UtcDateTime::from_timestamp(500, 0).unwrap();
-        held.open_escalation = Some(open);
-        assert!(found[&second.id].settled_by(&held).is_some(), "a later record");
-
-        held.status = CampaignStatus::Active;
-        held.open_escalation = None;
-        assert_eq!(
-            found[&second.id].settled_by(&held).as_deref(),
-            Some("campaign c is active and no longer waits for this answer")
-        );
     }
 
     #[test]

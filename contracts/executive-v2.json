@@ -1,0 +1,84 @@
+{
+  "contract": "foundry.executive",
+  "version": 2,
+  "submit": {
+    "request_id": "ea510000-0000-4000-8000-000000000001",
+    "instruction": "Inspect the current maintenance outcome.",
+    "project": "sample",
+    "authority": ""
+  },
+  "receipt": {
+    "instruction": "Inspect the current maintenance outcome.",
+    "project": "sample",
+    "authority": "investigate",
+    "origin": "operator"
+  },
+  "conflicting_instruction": "Queue something different with the same receipt key.",
+  "invalid_authority": "unrestricted",
+  "attention": {
+    "id": "ea510000-0000-4000-8000-000000000002",
+    "origin": "standing",
+    "project": "sample",
+    "authority": "investigate",
+    "instruction": "Investigate the interrupted maintenance run.",
+    "state": "needs_attention",
+    "updates": [
+      {
+        "at": "2026-11-21T08:31:02Z",
+        "detail": "Can you verify that the provider login was restored?"
+      }
+    ],
+    "kind": "repair",
+    "title": "Maintenance keeps failing in sample",
+    "question": {
+      "text": "Should Foundry keep trying to repair sample?",
+      "background": "Two repairs failed because the provider login expired.",
+      "options": [
+        {
+          "id": "retry",
+          "label": "Try again",
+          "effect": "Start another repair from current trunk.",
+          "recommended": true
+        },
+        {
+          "id": "close",
+          "label": "Leave it",
+          "effect": "Close the failed item and stop trying.",
+          "recommended": false
+        }
+      ]
+    }
+  },
+  "reply": {
+    "investigation_id": "ea510000-0000-4000-8000-000000000002",
+    "request_id": "ea510000-0000-4000-8000-000000000003",
+    "attention_at": "2026-11-21T08:31:02Z",
+    "evidence": "The same-account probe passed. Please verify the maintenance outcome."
+  },
+  "choice": {
+    "investigation_id": "ea510000-0000-4000-8000-000000000002",
+    "request_id": "ea510000-0000-4000-8000-000000000004",
+    "attention_at": "2026-11-21T08:31:02Z",
+    "evidence": "",
+    "option_id": "close"
+  },
+  "unknown_option": "escalate",
+  "healed": {
+    "id": "ea510000-0000-4000-8000-000000000005",
+    "kind": "decision",
+    "origin": "standing",
+    "project": "sample",
+    "campaign": "sample-campaign",
+    "authority": "investigate",
+    "instruction": "",
+    "state": "completed",
+    "title": "sample-campaign asked whether to keep a security patch",
+    "outcome": "Kept the patched dependency and continued the campaign.",
+    "updates": [
+      {
+        "at": "2026-11-21T09:00:00Z",
+        "detail": "Recorded the decision under standing authority."
+      }
+    ]
+  }
+}

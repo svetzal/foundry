@@ -10,7 +10,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "#[derive(serde::Serialize, serde::Deserialize)] #[serde(default)]",
         )
         .type_attribute(
-            "foundry.ExecutiveFinding",
+            "foundry.ExecutiveQuestion",
+            "#[derive(serde::Serialize, serde::Deserialize)] #[serde(default)]",
+        )
+        .type_attribute(
+            "foundry.ExecutiveOption",
             "#[derive(serde::Serialize, serde::Deserialize)] #[serde(default)]",
         )
         .file_descriptor_set_path(format!("{out_dir}/foundry_descriptor.bin"))

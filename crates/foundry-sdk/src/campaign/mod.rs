@@ -10,7 +10,9 @@ pub mod escalation;
 pub mod report;
 pub mod transition;
 pub use escalation::CampaignEscalation;
-pub use transition::{OwnerOption, Transition, TransitionError, owner_options};
+pub use transition::{
+    EXECUTIVE_AUTHORITY, OwnerOption, Transition, TransitionError, owner_options,
+};
 
 /// How many recent objectives a campaign remembers.
 ///

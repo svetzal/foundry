@@ -1137,6 +1137,10 @@ Every later formation prompt includes every recorded owner decision as binding
 context, so the next objective follows the policy instead of re-deriving the
 choice you ruled out.
 
+The [executive](executive.md) can answer the escalation of a campaign outside an
+initiative. Its decision joins the same list with `Foundry executive (standing
+authority)` as its author. It never adds cycles.
+
 You do not have to wait for an escalation. When you rule on a question while the
 campaign is `active` or `paused`, record it at once:
 

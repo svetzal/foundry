@@ -1391,8 +1391,12 @@ message SubmitExecutiveInstructionRequest {
 message ReplyExecutiveInvestigationRequest {
     string investigation_id = 1;
     string request_id = 2;
+    // Free text. Required unless option_id is set.
     string evidence = 3;
     string attention_at = 4;
+    // One of the current question's option ids. Foundry carries out that option;
+    // evidence, when also given, is added to it.
+    string option_id = 5;
 }
 
 message ExecutiveUpdate {
@@ -1400,27 +1404,50 @@ message ExecutiveUpdate {
     string detail = 2;
 }
 
-message ExecutiveFinding {
-    string category = 1;
-    string identity = 2;
-    string first_seen = 3;
-    string last_seen = 4;
-    uint64 sightings = 5;
-    bool resolved = 6;
-    string previous_investigation = 7;
+// One answer the owner can give with a single action.
+message ExecutiveOption {
+    string id = 1;
+    // A few words, written as the button's text.
+    string label = 2;
+    // What Foundry records or does when this option is chosen.
+    string effect = 3;
+    // At most one option is recommended.
+    bool recommended = 4;
+}
+
+// A decision only the owner can make, readable without opening anything else.
+message ExecutiveQuestion {
+    // One plain question.
+    string text = 1;
+    // Why Foundry did not settle this itself, and what the owner needs to know.
+    string background = 2;
+    repeated ExecutiveOption options = 3;
 }
 
 message ExecutiveInvestigation {
+    reserved 10;
+    reserved "finding";
     string id = 1;
     string instruction = 2;
     string project = 3;
     string authority = 4;
+    // "operator", "observation" or "standing" (Foundry's own standing authority to heal).
     string origin = 5;
+    // "queued", "investigating", "waiting", "needs_attention", "completed" or "failed".
     string state = 6;
     repeated ExecutiveUpdate updates = 7;
     string work_item_id = 8;
     string target_id = 9;
-    ExecutiveFinding finding = 10;
+    // One line naming the problem or request in plain words.
+    string title = 11;
+    // Present only while state is needs_attention.
+    ExecutiveQuestion question = 12;
+    // One sentence saying what changed. Present only when work or a decision changed something.
+    string outcome = 13;
+    // "instruction", "repair", "decision" or "observation".
+    string kind = 14;
+    // The campaign a "decision" concerns; empty otherwise.
+    string campaign = 15;
 }
 
 message SubmitExecutiveInstructionResponse { ExecutiveInvestigation investigation = 1; }

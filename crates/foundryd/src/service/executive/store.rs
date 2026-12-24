@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, io::ErrorKind, path::PathBuf, sync::Arc};
 
-use crate::proto::{ExecutiveInvestigation, ExecutiveUpdate};
-use foundry_sdk::campaign::escalation::EscalationEvent;
+use super::{heal::Standing, maintenance::RunFailure, wording};
+use crate::proto::{ExecutiveInvestigation, ExecutiveQuestion, ExecutiveUpdate};
 use foundry_sdk::time::UtcDateTime;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Notify};
@@ -13,20 +13,26 @@ pub(in crate::service) struct Executive {
     path: PathBuf,
     gate: Arc<Mutex<()>>,
     pub(super) wake: Arc<Notify>,
-    /// What each observed event id was in the event log: a campaign
-    /// escalation, or `None` for any other event. Events never change, so an
-    /// id is looked up once per daemon process.
-    pub(super) escalations: Arc<Mutex<BTreeMap<String, Option<EscalationEvent>>>>,
+    /// Why each failed maintenance run failed, by work item id. A stored
+    /// trace never changes, so it is read once per daemon process.
+    pub(super) run_failures: Arc<Mutex<BTreeMap<String, RunFailure>>>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Record {
     pub view: ExecutiveInvestigation,
+    /// What Foundry has done about an obligation it found itself.
     #[serde(default)]
-    pub finding: Option<super::findings::Finding>,
+    pub standing: Standing,
+    /// The owner's accepted answer, until it has been carried out.
+    #[serde(default)]
+    pub answer: Option<Answer>,
     /// Map each accepted reply to its queued history entry for exact retry detection.
     #[serde(default)]
     pub replies: BTreeMap<String, usize>,
+    /// The option and words of each accepted reply.
+    #[serde(default)]
+    pub said: BTreeMap<String, (String, String)>,
     /// Written before dispatch, so a restart replays exactly the same admission.
     #[serde(default)]
     pub dispatch_ready: bool,
@@ -56,7 +62,75 @@ impl Record {
             ..Self::default()
         };
         record.update("queued", "Queued for investigation.".into());
-        record
+        record.upgraded()
+    }
+
+    pub(super) fn is_standing(&self) -> bool {
+        self.view.origin == "standing"
+    }
+
+    /// An observation nobody has answered and no work has been linked to.
+    pub(super) fn is_untouched_observation(&self) -> bool {
+        self.view.origin == "observation"
+            && self.view.target_id.is_empty()
+            && self.view.work_item_id.is_empty()
+            && self.replies.is_empty()
+            && self.maintenance_project.is_none()
+            && !self.dispatch_ready
+    }
+
+    /// Whether no earlier failure asks to wait longer.
+    pub(super) fn is_due(&self) -> bool {
+        self.retry_after.is_none_or(|at| at <= UtcDateTime::now())
+    }
+
+    pub(super) fn settle_retries(&mut self) {
+        self.retry_count = 0;
+        self.retry_after = None;
+    }
+
+    /// Wait for the owner's answer to `question`.
+    pub(super) fn ask(&mut self, question: ExecutiveQuestion) {
+        self.settle_retries();
+        self.update("needs_attention", question.text.clone());
+        self.view.question = Some(question);
+    }
+
+    /// Finish, saying what changed when something did.
+    pub(super) fn complete(&mut self, detail: &str, outcome: Option<String>) {
+        self.settle_retries();
+        self.update("completed", detail.to_owned());
+        self.view.outcome = outcome.unwrap_or_default();
+    }
+
+    /// A question belongs to `needs_attention` and an outcome to `completed`.
+    fn keep_state_fields(&mut self) {
+        if self.view.state != "completed" {
+            self.view.outcome.clear();
+        }
+        if self.view.state != "needs_attention" {
+            self.view.question = None;
+        } else if self.view.question.is_none() {
+            let detail = self.view.updates.last().map_or("", |update| update.detail.as_str());
+            self.view.question = Some(wording::open_question(detail));
+        }
+    }
+
+    /// Fill the fields a record written by an earlier version lacks.
+    fn upgraded(mut self) -> Self {
+        if self.view.kind.is_empty() {
+            self.view.kind = match self.view.origin.as_str() {
+                "observation" => "observation",
+                "standing" => "repair",
+                _ => "instruction",
+            }
+            .into();
+        }
+        if self.view.title.is_empty() {
+            self.view.title = wording::title(&self.view.instruction);
+        }
+        self.keep_state_fields();
+        self
     }
 
     pub fn update(&mut self, state: &str, detail: String) {
@@ -69,14 +143,56 @@ impl Record {
             at: UtcDateTime::now().to_rfc3339(),
             detail,
         });
+        self.view.question = None;
+        self.keep_state_fields();
+    }
+}
+
+/// An owner's answer to the question a record asked.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct Answer {
+    /// The chosen option, or empty for an answer in words alone.
+    pub option_id: String,
+    /// What that option records or does, as the owner read it.
+    pub effect: String,
+    pub text: String,
+    /// The question, to ask again when the answer cannot be carried out.
+    pub asked: Option<ExecutiveQuestion>,
+}
+
+impl Answer {
+    /// The answer as one text: what the option records, then the owner's words.
+    pub(super) fn words(&self) -> String {
+        match (self.effect.is_empty(), self.text.is_empty()) {
+            (true, _) => self.text.clone(),
+            (false, true) => self.effect.clone(),
+            (false, false) => format!("{}\n\n{}", self.effect, self.text),
+        }
     }
 }
 
 #[derive(Default, Serialize, Deserialize)]
-pub(super) struct Journal {
-    #[serde(default)]
-    pub last_reconciliation: Option<(UtcDateTime, String)>,
-    pub investigations: Vec<Record>,
+struct Journal {
+    #[serde(deserialize_with = "kept_records")]
+    investigations: Vec<Record>,
+}
+
+/// Read the journal, dropping records of single reconciliation findings that
+/// earlier versions kept.
+fn kept_records<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<Record>, D::Error> {
+    #[derive(Deserialize)]
+    struct Stored {
+        #[serde(default)]
+        finding: Option<serde::de::IgnoredAny>,
+        #[serde(flatten)]
+        record: Record,
+    }
+    let stored = Vec::<Stored>::deserialize(input)?;
+    Ok(stored
+        .into_iter()
+        .filter(|entry| entry.finding.is_none())
+        .map(|entry| entry.record.upgraded())
+        .collect())
 }
 
 impl Executive {
@@ -85,7 +201,7 @@ impl Executive {
             path,
             gate: Arc::default(),
             wake: Arc::default(),
-            escalations: Arc::default(),
+            run_failures: Arc::default(),
         }
     }
 
@@ -106,7 +222,7 @@ impl Executive {
             .investigations
             .into_iter()
             .rev()
-            .map(Record::display_view)
+            .map(|record| record.view)
             .collect();
         // Keep work that needs a person visible above routine activity and history.
         views.sort_by_key(|v| match v.state.as_str() {
@@ -126,16 +242,9 @@ impl Executive {
         &self,
         change: impl FnOnce(&mut Vec<Record>) -> Result<(T, bool), Status>,
     ) -> Result<T, Status> {
-        self.edit_journal(|journal| change(&mut journal.investigations)).await
-    }
-
-    pub(super) async fn edit_journal<T>(
-        &self,
-        change: impl FnOnce(&mut Journal) -> Result<(T, bool), Status>,
-    ) -> Result<T, Status> {
         let _guard = self.gate.lock().await;
         let mut journal = self.read().await?;
-        let (value, dirty) = change(&mut journal)?;
+        let (value, dirty) = change(&mut journal.investigations)?;
         if dirty {
             let temp = self.path.with_extension("json.tmp");
             let bytes =

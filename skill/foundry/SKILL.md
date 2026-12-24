@@ -68,9 +68,16 @@ chains. Every event and block execution is recorded in traces.
 
 ## Executive investigations
 
-Open Executive in ops-visualizer to submit an instruction and follow its
-evidence. Choose investigation access for diagnosis, or select a registered
-project and the type of work the executive may start. See the
+The executive repairs stopped work and decides campaign escalations under its own
+standing authority, and asks the owner only what needs the owner. Its work items
+and decisions say `Foundry executive (standing authority)`. Before you resume,
+repeat or close failed or preserved work, check with `foundry queue` that the
+executive has not already queued a continuation.
+
+Open Executive in ops-visualizer to answer a question, submit an instruction or
+follow its evidence. For an instruction, choose investigation access for
+diagnosis, or select a registered project and the type of work the executive may
+start. See the
 [workflow reference](references/workflows.md#executive-investigations).
 
 ## Common Workflows

@@ -1156,8 +1156,8 @@ prompts as binding context.
 
 | Field           | Type   | Description                                            |
 | --------------- | ------ | ------------------------------------------------------ |
-| `decision`      | string | Owner-authored decision text                           |
-| `authorized_by` | string | Owner identity copied from the campaign at record time |
+| `decision`      | string | Decision text                                          |
+| `authorized_by` | string | The campaign's owner at record time, or `Foundry executive (standing authority)` |
 | `decided_at`    | string | RFC 3339 timestamp recorded by the daemon              |
 
 ### `DoneEvidence`

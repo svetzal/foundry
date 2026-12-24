@@ -1,0 +1,513 @@
+//! Sense what Foundry owes, from the stores alone.
+//!
+//! One obligation is one thing to settle: a chain of work items under its
+//! root, a project whose maintenance is failing, or a campaign's escalation.
+use super::{
+    maintenance::{GateFailure, RunFailure},
+    policy::ExecutivePolicy,
+    wording,
+};
+use crate::service::work_item_ops::is_staged;
+use foundry_sdk::{
+    campaign::{CampaignStatus, CampaignStore, EXECUTIVE_AUTHORITY},
+    registry::{ProjectEntry, Registry},
+    time::UtcDateTime,
+    work_item::{FollowUpObligation, WorkItem, WorkItemKind, WorkItemState, WorkItemStore},
+    work_source::WorkSourceKind,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Starts the part of an objective the executive wrote, so that a later
+/// attempt replaces it instead of adding to it.
+pub(super) const GUIDANCE: &str = "\n\nGUIDANCE FROM FOUNDRY'S EXECUTIVE:\n";
+
+/// Failed nights without a gate result before the owner is asked.
+const UNEXPLAINED_RUNS: usize = 3;
+/// Projects that fail one nightly together, without a gate result, are one
+/// fault on the host. The fleet observation reports it.
+const FLEET: usize = 3;
+
+pub(super) struct Facts<'a> {
+    pub ledger: &'a WorkItemStore,
+    pub campaigns: &'a CampaignStore,
+    pub registry: &'a Registry,
+    pub policy: &'a ExecutivePolicy,
+    /// Why failed maintenance runs failed, by work item id. A run is absent
+    /// while its trace is still being stored.
+    pub runs: &'a BTreeMap<String, RunFailure>,
+}
+
+/// What would settle an obligation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Need {
+    /// Continue this open item: preserved work from its ref, a follow-up from trunk.
+    Resume { item: String },
+    /// Run this objective again from trunk.
+    Restart { objective: String },
+    /// Make these required gates pass.
+    Gates {
+        run: String,
+        gates: Vec<GateFailure>,
+    },
+    /// Maintenance keeps failing and no gate says why.
+    Unexplained { run: String, reason: String },
+    /// Only another maintenance run can say what a stopped repair still owes.
+    NextRun,
+    /// Answer the campaign's escalation.
+    Decide {
+        campaign: String,
+        escalated_at: Option<UtcDateTime>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Obligation {
+    /// Names the obligation for as long as it lasts.
+    pub key: String,
+    pub project: String,
+    pub title: String,
+    pub opened_at: Option<UtcDateTime>,
+    /// Every work item that belongs to it.
+    pub items: BTreeSet<String>,
+    /// Its open items: what closing it closes.
+    pub open: Vec<String>,
+    /// The open tasks a new attempt continues, so that its landing settles them.
+    pub continues: Vec<String>,
+    /// Work on it is waiting or running.
+    pub busy: bool,
+    /// Why the last attempt stopped.
+    pub stopped: Option<String>,
+    pub need: Need,
+}
+
+#[derive(Default)]
+pub(super) struct Sensed {
+    /// Oldest first.
+    pub obligations: Vec<Obligation>,
+    /// The executive's own stopped maintenance repairs, made moot by a run
+    /// that has passed since.
+    pub leftovers: Vec<String>,
+}
+
+/// Whether the executive started `item` under its standing authority.
+pub(super) fn is_executive_work(item: &WorkItem) -> bool {
+    item.origin.contains(EXECUTIVE_AUTHORITY)
+        || item
+            .operator_action
+            .as_ref()
+            .is_some_and(|action| action.origin == EXECUTIVE_AUTHORITY)
+}
+
+pub(super) fn is_active(item: &WorkItem) -> bool {
+    item.state.is_waiting() || item.occupies_slot()
+}
+
+/// The objective a person or a campaign wrote.
+pub(in crate::service) fn original_objective(objective: &str) -> &str {
+    objective.split(GUIDANCE).next().unwrap_or(objective)
+}
+
+/// The items `item` directly follows.
+fn parents(item: &WorkItem) -> impl Iterator<Item = &str> {
+    item.resumes
+        .as_deref()
+        .into_iter()
+        .chain(item.continues.iter().map(String::as_str))
+        .chain(item.follow_up.iter().map(|owed| owed.of.as_str()))
+        .chain(
+            item.source
+                .iter()
+                .filter(|source| source.kind == WorkSourceKind::WorkItem)
+                .map(|source| source.reference.as_str()),
+        )
+}
+
+/// Group task work into chains of continuations, each oldest first.
+fn chains(ledger: &WorkItemStore) -> Vec<Vec<&WorkItem>> {
+    let work: Vec<&WorkItem> = ledger
+        .items
+        .iter()
+        .filter(|item| item.kind.is_task_shaped() || item.kind == WorkItemKind::FollowUp)
+        .collect();
+    let index: BTreeMap<&str, usize> =
+        work.iter().enumerate().map(|(at, item)| (item.id.as_str(), at)).collect();
+    let mut group: Vec<usize> = (0..work.len()).collect();
+    let root = |group: &[usize], mut at: usize| {
+        while group[at] != at {
+            at = group[at];
+        }
+        at
+    };
+    for (at, item) in work.iter().enumerate() {
+        for parent in parents(item).filter_map(|id| index.get(id)) {
+            if work[*parent].project == item.project {
+                let (from, to) = (root(&group, at), root(&group, *parent));
+                group[from] = to;
+            }
+        }
+    }
+    let mut chains: BTreeMap<usize, Vec<&WorkItem>> = BTreeMap::new();
+    for (at, item) in work.iter().enumerate() {
+        chains.entry(root(&group, at)).or_default().push(item);
+    }
+    let mut chains: Vec<_> = chains.into_values().collect();
+    for chain in &mut chains {
+        chain.sort_by_key(|item| (item.submitted_at, item.id.clone()));
+    }
+    chains
+}
+
+/// Whether a repair, or the owner through one, may take this open item on.
+fn is_owed(item: &WorkItem) -> bool {
+    if item.kept_by_campaign_cancel() || is_staged(item) {
+        return false;
+    }
+    match (item.kind, item.state) {
+        (WorkItemKind::FollowUp, state) => state.is_open(),
+        (WorkItemKind::Task, WorkItemState::Preserved | WorkItemState::Failed) => true,
+        // A blocked repair is the same obligation, still open.
+        (WorkItemKind::Task, WorkItemState::NeedsDecision) => {
+            is_executive_work(item) && item.pending_root.is_none()
+        }
+        _ => false,
+    }
+}
+
+/// How a chain continues: from the newest preserved work, else from its
+/// follow-up, else from trunk. Preserved work that no longer rebases onto
+/// trunk starts again from trunk.
+fn continuation(owed: &[&WorkItem]) -> Option<Need> {
+    let newest = owed.last()?;
+    let conflicted = newest.state != WorkItemState::Preserved && newest.reason.contains("conflict");
+    let resumable = owed
+        .iter()
+        .rev()
+        .find(|item| item.state == WorkItemState::Preserved && !conflicted)
+        .or_else(|| owed.iter().rev().find(|item| item.kind == WorkItemKind::FollowUp));
+    Some(resumable.map_or_else(
+        || Need::Restart {
+            objective: original_objective(&newest.objective).to_owned(),
+        },
+        |item| Need::Resume {
+            item: item.id.clone(),
+        },
+    ))
+}
+
+fn stopped_reason(owed: &[&WorkItem]) -> Option<String> {
+    let last = owed.iter().rev().find(|item| item.kind != WorkItemKind::FollowUp)?;
+    let kept = last
+        .disposition
+        .as_ref()
+        .and_then(|kept| kept.preservation_ref.as_deref())
+        .map_or_else(String::new, |at| format!(" Its work is kept at {at}."));
+    Some(format!("{}.{kept}", last.reason.trim_end_matches('.')))
+}
+
+fn chain_title(project: &str, root: &WorkItem, owed: &[&WorkItem]) -> String {
+    let red = owed.iter().any(|item| {
+        item.follow_up
+            .as_ref()
+            .is_some_and(|owed| matches!(owed.obligation, FollowUpObligation::TrunkCi { .. }))
+    });
+    let title = if red {
+        format!("CI is failing on the main branch of {project}")
+    } else {
+        let what = if owed.iter().any(|item| item.kind == WorkItemKind::FollowUp) {
+            "Work left over"
+        } else {
+            "Unfinished work"
+        };
+        format!(
+            "{what} in {project}: {}",
+            wording::headline(original_objective(&root.objective))
+        )
+    };
+    wording::brief(&title, wording::TITLE_LIMIT)
+}
+
+fn ids(items: &[&WorkItem]) -> Vec<String> {
+    items.iter().map(|item| item.id.clone()).collect()
+}
+
+/// What a chain owes through its `owed` open items, if anything.
+fn chain_obligation(chain: &[&WorkItem], owed: &[&WorkItem]) -> Option<Obligation> {
+    let root = chain.first()?;
+    let need = continuation(owed)?;
+    Some(Obligation {
+        key: format!("work:{}", root.id),
+        project: root.project.clone(),
+        title: chain_title(&root.project, root, owed),
+        opened_at: Some(root.submitted_at),
+        items: chain.iter().map(|item| item.id.clone()).collect(),
+        continues: ids(owed),
+        open: ids(owed),
+        busy: chain.iter().any(|item| is_active(item)),
+        stopped: stopped_reason(owed),
+        need,
+    })
+}
+
+/// A project whose newest finished maintenance run failed.
+struct Failing<'a> {
+    /// Consecutive failed runs, newest first.
+    runs: Vec<&'a WorkItem>,
+    running: bool,
+}
+
+impl Facts<'_> {
+    fn healable(&self, project: &str) -> Option<&ProjectEntry> {
+        self.registry
+            .find_project(project)
+            .filter(|entry| entry.skip.is_none() && self.policy.heals(project))
+    }
+
+    /// Whether a live campaign or initiative will act on this chain itself.
+    fn is_steered(&self, chain: &[&WorkItem]) -> bool {
+        chain.iter().any(|item| {
+            let campaign = item
+                .campaign_name()
+                .and_then(|name| self.campaigns.find(name))
+                .is_some_and(|campaign| !campaign.status.is_terminal());
+            let initiative = item
+                .source
+                .as_ref()
+                .filter(|source| source.kind == WorkSourceKind::Initiative)
+                .and_then(|source| self.campaigns.find_initiative(&source.reference))
+                .is_some_and(|initiative| !initiative.status.is_terminal());
+            campaign || initiative
+        })
+    }
+
+    /// Finished maintenance runs of `project` that could change it, newest first.
+    fn finished_runs(&self, project: &str) -> Vec<&WorkItem> {
+        let mut runs: Vec<_> = self
+            .ledger
+            .items
+            .iter()
+            .filter(|item| {
+                item.kind == WorkItemKind::Maintenance
+                    && item.project == project
+                    && matches!(item.state, WorkItemState::Landed | WorkItemState::Failed)
+                    && item
+                        .started_root
+                        .as_ref()
+                        .is_none_or(|root| root.throttle.permits_mutation())
+            })
+            .collect();
+        runs.sort_by_key(|item| std::cmp::Reverse((item.submitted_at, item.id.clone())));
+        runs
+    }
+
+    fn failing_maintenance(&self) -> BTreeMap<&str, Failing<'_>> {
+        self.registry
+            .projects
+            .iter()
+            .filter(|entry| self.healable(&entry.name).is_some())
+            .filter_map(|entry| {
+                let runs: Vec<_> = self
+                    .finished_runs(&entry.name)
+                    .into_iter()
+                    .take_while(|run| run.state == WorkItemState::Failed)
+                    .collect();
+                let running = self.ledger.items.iter().any(|item| {
+                    item.kind == WorkItemKind::Maintenance
+                        && item.project == entry.name
+                        && is_active(item)
+                });
+                (!runs.is_empty()).then_some((entry.name.as_str(), Failing { runs, running }))
+            })
+            .collect()
+    }
+
+    /// Whether `run` is one of several projects the same nightly failed
+    /// without a gate result.
+    fn is_fleet_failure(&self, run: &WorkItem) -> bool {
+        let night =
+            |item: &WorkItem| item.started_root.as_ref().and_then(|root| root.gather_id.clone());
+        let Some(this) = night(run) else {
+            return false;
+        };
+        let projects: BTreeSet<&str> = self
+            .ledger
+            .items
+            .iter()
+            .filter(|item| {
+                item.kind == WorkItemKind::Maintenance
+                    && item.state == WorkItemState::Failed
+                    && night(item).as_ref() == Some(&this)
+                    && self.runs.get(&item.id) == Some(&RunFailure::NoGate)
+            })
+            .map(|item| item.project.as_str())
+            .collect();
+        projects.len() >= FLEET
+    }
+
+    /// What the failing runs of `project` ask for, or `None` while the next
+    /// nightly may still settle them.
+    fn maintenance_need(&self, project: &str, failing: &Failing<'_>) -> Option<Need> {
+        let maintains = self.healable(project)?.actions.maintain;
+        let newest = failing.runs.first()?;
+        let gates = match self.runs.get(&newest.id)? {
+            // The next run maintains the project first and may repair this.
+            RunFailure::WithoutMaintenance(_) if maintains => return None,
+            RunFailure::AfterMaintenance(gates) | RunFailure::WithoutMaintenance(gates) => {
+                Some(gates)
+            }
+            RunFailure::NoGate => None,
+        };
+        if let Some(gates) = gates {
+            return Some(Need::Gates {
+                run: newest.id.clone(),
+                gates: gates.clone(),
+            });
+        }
+        let nights = failing.runs.get(..UNEXPLAINED_RUNS)?;
+        let unexplained =
+            nights.iter().all(|run| self.runs.get(&run.id) == Some(&RunFailure::NoGate));
+        (unexplained && !self.is_fleet_failure(newest)).then(|| Need::Unexplained {
+            run: newest.id.clone(),
+            reason: newest.reason.clone(),
+        })
+    }
+
+    fn maintenance_obligation(
+        &self,
+        project: &str,
+        failing: &Failing<'_>,
+        repairs: &[&Vec<&WorkItem>],
+    ) -> Option<Obligation> {
+        let newest = failing.runs.first()?;
+        let first = failing.runs.last()?;
+        let work = || repairs.iter().flat_map(|chain| chain.iter().copied());
+        // A landed repair stands until a newer run fails.
+        if work().any(|item| {
+            item.kind == WorkItemKind::Task
+                && item.state == WorkItemState::Landed
+                && item.settled_at >= newest.settled_at
+        }) {
+            return None;
+        }
+        let need = match self.maintenance_need(project, failing) {
+            None if !repairs.is_empty() => Need::NextRun,
+            need => need?,
+        };
+        let mut owed: Vec<_> = work().filter(|item| is_owed(item)).collect();
+        owed.sort_by_key(|item| item.submitted_at);
+        let continues = ids(&owed);
+        let mut open = ids(&failing.runs);
+        open.extend(continues.iter().cloned());
+        Some(Obligation {
+            key: format!("maintenance:{}", first.id),
+            project: project.to_owned(),
+            title: if failing.runs.len() > 1 {
+                format!("Maintenance keeps failing in {project}")
+            } else {
+                format!("Maintenance failed in {project}")
+            },
+            opened_at: Some(first.submitted_at),
+            items: open.iter().cloned().chain(work().map(|item| item.id.clone())).collect(),
+            open,
+            continues,
+            busy: failing.running || work().any(is_active),
+            stopped: stopped_reason(&owed),
+            need,
+        })
+    }
+
+    fn escalations(&self) -> impl Iterator<Item = Obligation> {
+        self.campaigns
+            .campaigns
+            .iter()
+            .filter(|campaign| {
+                campaign.status == CampaignStatus::Escalated
+                    && campaign.initiative.is_none()
+                    && self.healable(&campaign.project).is_some()
+            })
+            .map(|campaign| {
+                let escalated_at = campaign.open_escalation.as_ref().map(|open| open.escalated_at);
+                let when = escalated_at.map_or_else(
+                    || format!("cycle {}", campaign.cycles_completed),
+                    |at| at.to_rfc3339(),
+                );
+                Obligation {
+                    key: format!("escalation:{}:{when}", campaign.name),
+                    project: campaign.project.clone(),
+                    title: format!("{} needs a decision", campaign.name),
+                    opened_at: escalated_at,
+                    items: BTreeSet::new(),
+                    open: Vec::new(),
+                    continues: Vec::new(),
+                    busy: false,
+                    stopped: None,
+                    need: Need::Decide {
+                        campaign: campaign.name.clone(),
+                        escalated_at,
+                    },
+                }
+            })
+    }
+
+    /// The maintenance run a chain of the executive's repairs answers.
+    fn answered_run(&self, chain: &[&WorkItem]) -> Option<&WorkItem> {
+        chain
+            .iter()
+            .filter(|item| is_executive_work(item))
+            .flat_map(|item| parents(item))
+            .filter_map(|id| self.ledger.find(id))
+            .find(|parent| parent.kind == WorkItemKind::Maintenance)
+    }
+
+    /// Everything Foundry owes that nobody else is about to settle.
+    pub(super) fn sense(&self) -> Sensed {
+        let failing = self.failing_maintenance();
+        let all = chains(self.ledger);
+        let mut repairs: BTreeMap<&str, Vec<&Vec<&WorkItem>>> = BTreeMap::new();
+        let mut sensed = Sensed::default();
+        for chain in &all {
+            let Some(root) = chain.first() else { continue };
+            if self.healable(&root.project).is_none() || self.is_steered(chain) {
+                continue;
+            }
+            let mut owed: Vec<_> = chain.iter().copied().filter(|item| is_owed(item)).collect();
+            if let Some(run) = self.answered_run(chain) {
+                if failing
+                    .get(root.project.as_str())
+                    .is_some_and(|failing| failing.runs.iter().any(|failed| failed.id == run.id))
+                {
+                    repairs.entry(root.project.as_str()).or_default().push(chain);
+                    continue;
+                }
+                // Maintenance passed since. Only what a landed repair left
+                // over is still owed.
+                let (left, moot): (Vec<_>, Vec<_>) =
+                    owed.into_iter().partition(|item| item.kind == WorkItemKind::FollowUp);
+                sensed.leftovers.extend(
+                    moot.iter().filter(|item| !is_active(item)).map(|item| item.id.clone()),
+                );
+                owed = left;
+            }
+            sensed.obligations.extend(chain_obligation(chain, &owed));
+        }
+        for (project, failing) in &failing {
+            let repairs = repairs.get(project).map_or(&[][..], Vec::as_slice);
+            if let Some(obligation) = self.maintenance_obligation(project, failing, repairs) {
+                sensed.obligations.push(obligation);
+                continue;
+            }
+            for chain in repairs {
+                let left: Vec<_> = chain
+                    .iter()
+                    .copied()
+                    .filter(|item| item.kind == WorkItemKind::FollowUp && is_owed(item))
+                    .collect();
+                sensed.obligations.extend(chain_obligation(chain, &left));
+            }
+        }
+        sensed.obligations.extend(self.escalations());
+        sensed
+            .obligations
+            .sort_by(|a, b| (a.opened_at, &a.key).cmp(&(b.opened_at, &b.key)));
+        sensed
+    }
+}
