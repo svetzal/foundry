@@ -7,6 +7,12 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `foundry init` no longer reads the version of an installed agent named
+  `foundry` as that of the skill, which could make it refuse, skip or update the
+  skill for the wrong reason. foundry-cli now uses cmx-core 0.9.
+
 ## [0.67.0] - 2026-12-24
 
 ### Added
