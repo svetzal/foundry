@@ -7,6 +7,8 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.69.0] - 2026-12-24
+
 ### Added
 
 - `WorkItem.care` says who settles each stopped item: `foundry`, `owner` or
