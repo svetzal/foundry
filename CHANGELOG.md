@@ -7,6 +7,8 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.68.0] - 2026-12-24
+
 ### Added
 
 - The executive settles stopped work itself. It continues open follow-ups,
