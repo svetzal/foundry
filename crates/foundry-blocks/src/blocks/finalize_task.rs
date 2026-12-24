@@ -1,6 +1,6 @@
 use foundry_sdk::files::FileProbe as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use anyhow::Result;
 use foundry_sdk::event::{Event, EventType};
@@ -22,16 +22,44 @@ use crate::workspace::{
 
 use super::SimulatedSuccess;
 
-task_block_new! {
-    /// Commits every task result before terminal state, pushes non-complete work
-    /// to a durable preservation ref (or bundle), and fast-forwards complete
-    /// work onto the project's trunk branch — rebasing it onto trunk and
-    /// re-running the required gates first when trunk moved during the run.
-    ///
-    /// A landing that is still blocked never rewrites the reviewer's verdict:
-    /// the result keeps it and records a typed `land_blocked` reason instead.
-    pub struct FinalizeTask {
-        shell: ShellGateway = ProcessShellGateway
+/// Commits every task result before terminal state, pushes non-complete work
+/// to a durable preservation ref (or bundle), and fast-forwards complete
+/// work onto the project's trunk branch — rebasing it onto trunk and
+/// re-running the required gates first when trunk moved during the run.
+///
+/// A landing that is still blocked never rewrites the reviewer's verdict:
+/// the result keeps it and records a typed `land_blocked` reason instead.
+pub struct FinalizeTask {
+    registry: Arc<RwLock<Registry>>,
+    shell: Arc<dyn ShellGateway>,
+    /// Where work that cannot be pushed is bundled.
+    preserved: PathBuf,
+}
+
+impl FinalizeTask {
+    pub fn new(registry: Arc<RwLock<Registry>>) -> Self {
+        Self::with_shell(registry, Arc::new(ProcessShellGateway))
+    }
+
+    fn with_shell(registry: Arc<RwLock<Registry>>, shell: Arc<dyn ShellGateway>) -> Self {
+        Self {
+            registry,
+            shell,
+            preserved: crate::run_home::preserved_dir(),
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_gateways(registry: Arc<RwLock<Registry>>, shell: Arc<dyn ShellGateway>) -> Self {
+        Self::with_shell(registry, shell)
+    }
+
+    /// Bundle work that cannot be pushed under `preserved`.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn with_preserved(mut self, preserved: PathBuf) -> Self {
+        self.preserved = preserved;
+        self
     }
 }
 
@@ -707,7 +735,7 @@ struct Committed {
 /// that is blocked preserves the branch then, from the worktree that is
 /// still in place, after [`land_with_rebase`] restored the reviewed head.
 async fn commit_and_preserve_if_needed(
-    shell: &dyn ShellGateway,
+    (shell, preserved): (&dyn ShellGateway, &Path),
     entry: &ProjectEntry,
     worktree: &Path,
     project: &str,
@@ -720,7 +748,7 @@ async fn commit_and_preserve_if_needed(
     let deliverable = branch_has_deliverable(shell, checkout, &entry.branch, branch).await?;
     let lands = offered_to_trunk && deliverable;
     let preservation_ref = if !lands && (deliverable || !verdict.is_complete()) {
-        Some(preserve(shell, worktree, project, branch).await?)
+        Some(preserve(shell, preserved, worktree, project, branch).await?)
     } else {
         None
     };
@@ -748,7 +776,7 @@ async fn commit_and_preserve_if_needed(
 /// reconciled. When preservation fails, the local task branch still holds the
 /// work and the worktree stays, so nothing is lost.
 async fn blocked_landing(
-    shell: &dyn ShellGateway,
+    (shell, preserved): (&dyn ShellGateway, &Path),
     checkout: &Path,
     worktree: &Path,
     (project, branch): (&str, &str),
@@ -757,7 +785,7 @@ async fn blocked_landing(
     context: LoopContext,
 ) -> TaskRunCompletedPayload {
     let summary = blocked_summary(&verdict, reason, detail);
-    let preservation_ref = match preserve(shell, worktree, project, branch).await {
+    let preservation_ref = match preserve(shell, preserved, worktree, project, branch).await {
         Ok(reference) => reference,
         Err(error) => {
             return runner_error(
@@ -834,6 +862,7 @@ impl TaskBlock for FinalizeTask {
         let throttle = trigger.throttle;
         let registry = Arc::clone(&self.registry);
         let shell = Arc::clone(&self.shell);
+        let preserved = self.preserved.clone();
 
         Box::pin(async move {
             let entry = super::read_registry(&registry)?
@@ -866,7 +895,7 @@ impl TaskBlock for FinalizeTask {
                 deliverable,
                 preservation_ref,
             } = match commit_and_preserve_if_needed(
-                &*shell,
+                (&*shell, &preserved),
                 &entry,
                 &worktree,
                 &project,
@@ -902,7 +931,7 @@ impl TaskBlock for FinalizeTask {
                 if let Some((reason, detail)) = landing.blocked {
                     let branch = branch.to_owned();
                     let mut result = blocked_landing(
-                        &*shell,
+                        (&*shell, &preserved),
                         checkout,
                         &worktree,
                         (&project, &branch),
@@ -1554,6 +1583,13 @@ mod tests {
         start: WorkspaceBase,
     }
 
+    impl SharedTrunk {
+        /// Where real Git writes a preservation bundle, beside the checkout.
+        fn preserved(&self) -> std::path::PathBuf {
+            self.checkout.with_file_name("preserved")
+        }
+    }
+
     fn shared_trunk(dir: &Path, branch: &str, required_gate: &str) -> SharedTrunk {
         let remote = dir.join("remote.git");
         let remote_url = format!("file://{}", remote.display());
@@ -1637,7 +1673,8 @@ mod tests {
         let registry =
             super::super::test_helpers::registry_with_entry(pushing_entry(&shared.checkout));
         let block =
-            FinalizeTask::with_gateways(registry, std::sync::Arc::new(CleanProcessShellGateway));
+            FinalizeTask::with_gateways(registry, std::sync::Arc::new(CleanProcessShellGateway))
+                .with_preserved(shared.preserved());
         let mut trigger = task_trigger(&shared.worktree, branch, TaskVerdict::Complete);
         if let Some(start) = start {
             trigger.payload["workspace_base"] = serde_json::to_value(start).unwrap();
@@ -2473,7 +2510,7 @@ mod tests {
     ) -> serde_json::Value {
         let registry =
             super::super::test_helpers::registry_with_entry(pushing_entry(&shared.checkout));
-        let block = FinalizeTask::with_gateways(registry, shell);
+        let block = FinalizeTask::with_gateways(registry, shell).with_preserved(shared.preserved());
         let mut trigger =
             task_trigger_with_gates(&shared.worktree, branch, verdict, vec![required_gate(true)]);
         trigger.payload["workspace_base"] = serde_json::to_value(shared.start.clone()).unwrap();
@@ -2757,7 +2794,5 @@ mod tests {
             [(format!("push -u origin {branch}"), Some(hook_gates_limit()))]
         );
         assert!(git(&shared.checkout, &["bundle", "list-heads", bundle]).contains(branch));
-        // Test fixture owns this preservation bundle.
-        foundry_sdk::files::remove_file(bundle).unwrap();
     }
 }

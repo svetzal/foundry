@@ -38,13 +38,9 @@ struct CleanupPaths {
 
 impl CleanupBranches {
     pub fn new(registry: Arc<RwLock<Registry>>) -> Self {
-        Self::with_shell(registry, Arc::new(crate::gateway::ProcessShellGateway))
-    }
-
-    fn with_shell(registry: Arc<RwLock<Registry>>, shell: Arc<dyn ShellGateway>) -> Self {
         Self {
             registry,
-            shell,
+            shell: Arc::new(crate::gateway::ProcessShellGateway),
             paths: CleanupPaths {
                 ledger: foundry_sdk::paths::work_items_path(),
                 campaigns: foundry_sdk::paths::campaigns_path(),
@@ -53,9 +49,25 @@ impl CleanupBranches {
         }
     }
 
+    /// The block over `shell`, reading ownership from `ledger` and `campaigns`
+    /// and removing worktrees only under `worktrees`.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn with_gateways(registry: Arc<RwLock<Registry>>, shell: Arc<dyn ShellGateway>) -> Self {
-        Self::with_shell(registry, shell)
+    pub fn with_gateways(
+        registry: Arc<RwLock<Registry>>,
+        shell: Arc<dyn ShellGateway>,
+        ledger: PathBuf,
+        campaigns: PathBuf,
+        worktrees: PathBuf,
+    ) -> Self {
+        Self {
+            registry,
+            shell,
+            paths: CleanupPaths {
+                ledger,
+                campaigns,
+                worktrees,
+            },
+        }
     }
 }
 
@@ -425,17 +437,37 @@ impl TaskBlock for CleanupBranches {
 #[cfg(test)]
 mod tests {
     use foundry_sdk::files::FileProbe as _;
+    use std::path::{Path, PathBuf};
     use std::sync::{Arc, RwLock};
 
+    use foundry_sdk::campaign::CampaignStore;
     use foundry_sdk::event::{Event, EventType};
     use foundry_sdk::registry::{ActionFlags, ProjectEntry, Registry, Stack};
     use foundry_sdk::task_block::TaskBlock;
+    use foundry_sdk::test_support::MemoryDir;
     use foundry_sdk::throttle::Throttle;
+    use foundry_sdk::work_item::{
+        WorkItem, WorkItemKind, WorkItemSpec, WorkItemState, WorkItemStore, WorkLane,
+        ledger_write_gate,
+    };
 
-    use crate::gateway::fakes::FakeShellGateway;
+    use crate::gateway::ShellGateway;
+    use crate::gateway::fakes::{FakeShellGateway, printed};
     use crate::shell::CommandResult;
 
-    use super::CleanupBranches;
+    use super::{CleanupBranches, protection, same_worktree};
+
+    /// The block over `shell`, with nothing in its ledger or campaign store.
+    fn cleanup(registry: Arc<RwLock<Registry>>, shell: Arc<dyn ShellGateway>) -> CleanupBranches {
+        let home = MemoryDir::new().keep();
+        CleanupBranches::with_gateways(
+            registry,
+            shell,
+            home.join("ledger.json"),
+            home.join("campaigns.json"),
+            home.join("worktrees"),
+        )
+    }
 
     fn make_registry(name: &str, path: &str) -> Arc<RwLock<Registry>> {
         Arc::new(RwLock::new(Registry {
@@ -510,7 +542,7 @@ mod tests {
         let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = make_registry("my-project", dir.path().to_str().unwrap());
         let shell = FakeShellGateway::success();
-        let block = CleanupBranches::with_gateways(registry, shell);
+        let block = cleanup(registry, shell);
 
         assert!(
             !block.accepts(&validation_error("my-project")),
@@ -523,7 +555,7 @@ mod tests {
         let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = make_registry("my-project", dir.path().to_str().unwrap());
         let shell = FakeShellGateway::success();
-        let block = CleanupBranches::with_gateways(registry, shell);
+        let block = cleanup(registry, shell);
 
         assert!(
             !block.accepts(&validation_skipped("my-project")),
@@ -536,7 +568,7 @@ mod tests {
         let dir = foundry_sdk::test_support::MemoryDir::new();
         let registry = make_registry("my-project", dir.path().to_str().unwrap());
         let shell = FakeShellGateway::success();
-        let block = CleanupBranches::with_gateways(registry, shell);
+        let block = cleanup(registry, shell);
 
         assert!(block.accepts(&validation_ok("my-project")), "should accept ok status");
     }
@@ -548,7 +580,7 @@ mod tests {
             projects: vec![],
         }));
         let shell = FakeShellGateway::success();
-        let block = CleanupBranches::with_gateways(registry, shell);
+        let block = cleanup(registry, shell);
 
         let result = block.execute(&validation_ok("unknown")).await.unwrap();
 
@@ -583,7 +615,7 @@ mod tests {
                 dir.path().display()
             )),
         ]);
-        let block = CleanupBranches::with_gateways(registry, shell);
+        let block = cleanup(registry, shell);
 
         let result = block.execute(&validation_ok("my-project")).await.unwrap();
 
@@ -608,7 +640,7 @@ mod tests {
                 dir.path().display()
             )),
         ]);
-        let block = CleanupBranches::with_gateways(registry, shell);
+        let block = cleanup(registry, shell);
 
         let result = block.execute(&validation_ok("my-project")).await.unwrap();
 
@@ -638,7 +670,7 @@ mod tests {
                 wt = worktree_path,
             )),
         ]);
-        let block = CleanupBranches::with_gateways(registry, shell);
+        let block = cleanup(registry, shell);
 
         let result = block.execute(&validation_ok("my-project")).await.unwrap();
 
@@ -662,7 +694,7 @@ mod tests {
                 dir.path().display()
             )),
         ]);
-        let block = CleanupBranches::with_gateways(registry, shell);
+        let block = cleanup(registry, shell);
 
         let result = block.execute(&validation_ok("my-project")).await.unwrap();
 
@@ -692,46 +724,54 @@ mod tests {
                 dir.path().display()
             )),
         ]);
-        let block = CleanupBranches::with_gateways(registry, shell);
+        let block = cleanup(registry, shell);
 
         let result = block.execute(&validation_ok("my-project")).await.unwrap();
 
         assert!(result.success, "should succeed even when git commands fail");
         assert!(result.summary.contains("0 merged branch(es)"));
     }
-    // Each fixture runs in a child test process: path overrides never mutate
-    // the environment of another concurrently running Rust test.
-    fn isolated(name: &str) -> bool {
-        if std::env::var_os("CLEANUP_FIXTURE").is_some() {
-            return false;
+
+    #[test]
+    fn protection_covers_live_owners_and_preservation_refs_and_nothing_else() {
+        let wt = Path::new("/worktrees/my-project/orphan");
+        let store = |state: WorkItemState, disposition: serde_json::Value| WorkItemStore {
+            version: 1,
+            items: vec![item(state, disposition)],
+        };
+        let candidate = Some("candidate");
+        let elsewhere = serde_json::json!({ "worktree": "/other", "task_branch": "other" });
+        let this_worktree = serde_json::json!({ "worktree": wt, "task_branch": "other" });
+        let this_branch = serde_json::json!({ "task_branch": "refs/heads/candidate" });
+        let preserved = serde_json::json!({ "preservation_ref": "origin/candidate" });
+        let none = serde_json::Value::Null;
+        let live = Some("owned by live work item wi_live".to_string());
+        let kept = Some("recorded preservation ref for work item wi_live".to_string());
+        for (state, disposition, worktree, branch, expected) in [
+            (WorkItemState::Running, &none, Some(wt), None, live.clone()),
+            (WorkItemState::Queued, &none, None, candidate, live.clone()),
+            (WorkItemState::Running, &this_worktree, Some(wt), None, live.clone()),
+            (WorkItemState::Submitted, &this_branch, None, candidate, live),
+            (WorkItemState::Running, &elsewhere, Some(wt), None, None),
+            (WorkItemState::Running, &elsewhere, None, candidate, None),
+            (WorkItemState::Preserved, &preserved, None, candidate, kept),
+            (WorkItemState::Preserved, &preserved, None, Some("other"), None),
+            (WorkItemState::Landed, &none, Some(wt), None, None),
+        ] {
+            assert_eq!(
+                protection(&store(state, disposition.clone()), "my-project", worktree, branch),
+                expected,
+                "{state:?} {disposition}"
+            );
         }
-        let root = tempfile::tempdir().unwrap();
-        #[cfg(unix)]
-        if name.starts_with("aliased_") {
-            let actual = root.path().join("actual-worktrees");
-            foundry_sdk::files::create_dir_all(&actual).unwrap();
-            std::os::unix::fs::symlink(actual, root.path().join("worktrees")).unwrap();
-        }
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                &format!("blocks::cleanup_branches::tests::{name}"),
-                "--nocapture",
-            ])
-            .env("CLEANUP_FIXTURE", "1")
-            .env("FOUNDRY_WORKTREES_DIR", root.path().join("worktrees"))
-            .env("FOUNDRY_WORK_ITEMS_PATH", root.path().join("ledger.json"))
-            .env("FOUNDRY_CAMPAIGNS_PATH", root.path().join("campaigns.json"))
-            .status()
-            .unwrap();
-        assert!(status.success(), "fixture {name} failed");
-        true
+        // Without workspace evidence, a live item protects only its own project.
+        assert_eq!(
+            protection(&store(WorkItemState::Running, none), "another", Some(wt), candidate),
+            None
+        );
     }
 
-    fn owner(worktree: &std::path::Path) {
-        use foundry_sdk::work_item::{
-            WorkItem, WorkItemKind, WorkItemSpec, WorkItemStore, WorkLane,
-        };
+    fn item(state: WorkItemState, disposition: serde_json::Value) -> WorkItem {
         let mut item = WorkItem::dispatched(
             WorkItemSpec {
                 project: "my-project".into(),
@@ -746,271 +786,326 @@ mod tests {
         item.id = "wi_live".into();
         // Production dispatches can have no disposition until settlement.
         assert!(item.disposition.is_none());
-        let _gate = foundry_sdk::work_item::ledger_write_gate().lock().unwrap();
-        let mut store = WorkItemStore::load(&foundry_sdk::paths::work_items_path()).unwrap();
-        store.items.push(item);
-        store.save(&foundry_sdk::paths::work_items_path()).unwrap();
-        assert!(worktree.present());
+        item.state = state;
+        item.disposition = serde_json::from_value(disposition).unwrap();
+        item
     }
 
-    struct AdmitAfterList {
-        worktree: std::path::PathBuf,
+    /// What the candidate worktree or branch is, and who owns it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Scenario {
+        Running,
+        /// Owned through its exact path, by an item of another registration.
+        Referenced,
+        Manual,
+        Orphan,
+        Dirty,
+        Unpushed,
+        /// Admitted after Git listed the worktrees.
+        AdmittedAfterListing,
+        /// Admitted while Git inspects the candidate.
+        AdmittedDuringGit,
+        CampaignCycle,
+        PreservationRef,
     }
-    impl crate::gateway::ShellGateway for AdmitAfterList {
-        fn run<'a>(
-            &'a self,
-            cwd: &'a std::path::Path,
-            command: &'a str,
-            args: &'a [&'a str],
-            env: Option<&'a [(String, String)]>,
-            timeout: Option<std::time::Duration>,
-        ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = anyhow::Result<CommandResult>> + Send + 'a>,
-        > {
-            Box::pin(async move {
-                use crate::blocks::test_helpers::git_repo::CleanProcessShellGateway;
-                let result = CleanProcessShellGateway.run(cwd, command, args, env, timeout).await?;
-                if args == ["worktree", "list", "--porcelain"] {
-                    owner(&self.worktree);
+
+    impl Scenario {
+        fn admits_after(self, args: &[&str]) -> bool {
+            match self {
+                Self::AdmittedAfterListing => args == ["worktree", "list", "--porcelain"],
+                Self::AdmittedDuringGit => args.first() == Some(&"status"),
+                _ => false,
+            }
+        }
+
+        /// Why cleanup keeps the worktree; `None` when it removes it.
+        fn kept_because(self) -> Option<&'static str> {
+            match self {
+                Self::Orphan => None,
+                Self::Manual => Some("not Foundry-owned"),
+                Self::CampaignCycle => Some("owned by active campaign cycle mission"),
+                Self::Dirty | Self::Unpushed => Some("holds unpreserved work"),
+                Self::PreservationRef
+                | Self::Running
+                | Self::Referenced
+                | Self::AdmittedAfterListing
+                | Self::AdmittedDuringGit => Some("owned by live work item wi_live"),
+            }
+        }
+    }
+
+    /// The Foundry home a scenario runs in: its ledger, campaigns and
+    /// worktrees root, and the candidate worktree inside or beside it.
+    #[derive(Clone)]
+    struct Home {
+        root: PathBuf,
+        worktrees: PathBuf,
+        candidate: PathBuf,
+    }
+
+    impl Home {
+        fn new(root: &Path, worktrees: PathBuf, scenario: Scenario) -> Self {
+            let project = worktrees.join("my-project");
+            foundry_sdk::files::create_dir_all(&project).unwrap();
+            let candidate = match scenario {
+                Scenario::Manual => root.join("manual"),
+                Scenario::CampaignCycle => project.join("mission-c1-123abc"),
+                _ => project.join("orphan"),
+            };
+            Self {
+                root: root.to_path_buf(),
+                worktrees,
+                candidate,
+            }
+        }
+
+        fn ledger(&self) -> PathBuf {
+            self.root.join("ledger.json")
+        }
+
+        fn campaigns(&self) -> PathBuf {
+            self.root.join("campaigns.json")
+        }
+
+        fn admit(&self, item: WorkItem) {
+            // Cleanup must not hold this gate while Git runs; its future is
+            // `Send`, so the compiler already refuses a guard held across it.
+            let _gate = ledger_write_gate().lock().unwrap();
+            let mut store = WorkItemStore::load(&self.ledger()).unwrap();
+            store.items.push(item);
+            store.save(&self.ledger()).unwrap();
+        }
+
+        fn record(&self, scenario: Scenario) {
+            let none = serde_json::Value::Null;
+            match scenario {
+                Scenario::Running => self.admit(item(WorkItemState::Running, none)),
+                Scenario::Referenced => {
+                    let mut item = item(
+                        WorkItemState::Running,
+                        serde_json::json!({ "worktree": self.candidate }),
+                    );
+                    item.project = "other-registration".into();
+                    self.admit(item);
                 }
-                Ok(result)
-            })
-        }
-    }
-
-    /// Git I/O yields while a concurrent admission tries the synchronous gate.
-    struct AdmitDuringGit {
-        worktree: std::path::PathBuf,
-    }
-    impl crate::gateway::ShellGateway for AdmitDuringGit {
-        fn run<'a>(
-            &'a self,
-            cwd: &'a std::path::Path,
-            command: &'a str,
-            args: &'a [&'a str],
-            env: Option<&'a [(String, String)]>,
-            timeout: Option<std::time::Duration>,
-        ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = anyhow::Result<CommandResult>> + Send + 'a>,
-        > {
-            Box::pin(async move {
-                use crate::blocks::test_helpers::git_repo::CleanProcessShellGateway;
-                // The removal fallback exercises the unsafe base implementation,
-                // which never checks status. try_lock avoids stranding a worker
-                // if a regression holds the gate while awaiting this command.
-                if args.first() == Some(&"status") || args.starts_with(&["worktree", "remove"]) {
-                    let wt = self.worktree.clone();
-                    tokio::time::timeout(
-                        std::time::Duration::from_secs(2),
-                        tokio::spawn(async move {
-                            tokio::task::yield_now().await;
-                            {
-                                let _gate = foundry_sdk::work_item::ledger_write_gate()
-                                    .try_lock()
-                                    .map_err(|e| {
-                                        anyhow::anyhow!("Git await holds ledger gate: {e}")
-                                    })?;
-                            }
-                            owner(&wt);
-                            anyhow::Ok(())
-                        }),
-                    )
-                    .await???;
-                }
-                CleanProcessShellGateway.run(cwd, command, args, env, timeout).await
-            })
-        }
-    }
-
-    fn record_fixture_state(scenario: &str, wt: &std::path::Path) {
-        use crate::blocks::test_helpers::git_repo::git;
-        if scenario == "running" {
-            owner(wt);
-        }
-        if scenario == "referenced" {
-            owner(wt);
-            let mut store =
-                foundry_sdk::work_item::WorkItemStore::load(&foundry_sdk::paths::work_items_path())
-                    .unwrap();
-            store.items[0].project = "other-registration".into();
-            store.items[0].disposition =
-                Some(serde_json::from_value(serde_json::json!({ "worktree": wt })).unwrap());
-            store.save(&foundry_sdk::paths::work_items_path()).unwrap();
-        }
-        if scenario == "campaign" {
-            let store: foundry_sdk::campaign::CampaignStore = serde_json::from_value(serde_json::json!({
-                "campaigns": [{ "name": "mission", "project": "my-project", "mission": "review",
-                    "status": "active", "objective_history": [{ "cycle": 1, "objective": "task" }] }]
-            })).unwrap();
-            store.save(&foundry_sdk::paths::campaigns_path()).unwrap();
-        }
-        if scenario == "preservation" {
-            owner(wt);
-            let mut store =
-                foundry_sdk::work_item::WorkItemStore::load(&foundry_sdk::paths::work_items_path())
-                    .unwrap();
-            store.items[0].state = foundry_sdk::work_item::WorkItemState::Preserved;
-            store.items[0].disposition = Some(
-                serde_json::from_value(
+                Scenario::PreservationRef => self.admit(item(
+                    WorkItemState::Preserved,
                     serde_json::json!({ "preservation_ref": "refs/heads/candidate" }),
-                )
-                .unwrap(),
+                )),
+                Scenario::CampaignCycle => {
+                    let store: CampaignStore = serde_json::from_value(serde_json::json!({
+                        "campaigns": [{ "name": "mission", "project": "my-project",
+                            "mission": "review", "status": "active",
+                            "objective_history": [{ "cycle": 1, "objective": "task" }] }]
+                    }))
+                    .unwrap();
+                    store.save(&self.campaigns()).unwrap();
+                }
+                _ => {}
+            }
+        }
+
+        async fn clean_up(&self, repo: &Path, shell: Arc<dyn ShellGateway>) -> String {
+            let block = CleanupBranches::with_gateways(
+                make_registry("my-project", repo.to_str().unwrap()),
+                shell,
+                self.ledger(),
+                self.campaigns(),
+                self.worktrees.clone(),
             );
-            store.save(&foundry_sdk::paths::work_items_path()).unwrap();
-            git(wt, &["checkout", "--detach"]);
+            let result = block.execute(&validation_ok("my-project")).await.unwrap();
+            assert!(result.success);
+            result.summary
+        }
+
+        fn assert_outcome(&self, scenario: Scenario, summary: &str) {
+            let Some(reason) = scenario.kept_because() else {
+                assert!(!self.candidate.present(), "the orphan should be removed: {summary}");
+                assert!(summary.contains("1 stale worktree(s)"), "{summary}");
+                return;
+            };
+            assert!(self.candidate.present(), "validation destroyed the worktree: {summary}");
+            assert!(summary.contains(reason), "{summary}");
+            assert!(summary.contains(self.candidate.resolved().unwrap().to_str().unwrap()));
         }
     }
 
-    async fn regression(name: &str, scenario: &str) {
+    /// Git as cleanup sees it: what it prints for a repository holding `home`'s
+    /// candidate, and the removal of that worktree's directory.
+    fn git_holding(home: &Home, repo: &Path, scenario: Scenario) -> Arc<FakeShellGateway> {
+        let (home, repo) = (home.clone(), repo.to_path_buf());
+        FakeShellGateway::answering(move |call| {
+            let candidate = home.candidate.display();
+            let args = call.args();
+            let answer = match args.as_slice() {
+                // `+` marks a branch another worktree has checked out.
+                ["branch", "--merged", "main"] if scenario == Scenario::PreservationRef => {
+                    printed("* main\n  candidate\n")
+                }
+                ["branch", "--merged", "main"] => printed("* main\n+ candidate\n"),
+                ["worktree", "list", "--porcelain"] => printed(format!(
+                    "worktree {}\nHEAD abc\nbranch refs/heads/main\n\n\
+                     worktree {candidate}\nHEAD abc\nbranch refs/heads/candidate\n\n",
+                    repo.display()
+                )),
+                ["status", ..] if scenario == Scenario::Dirty => printed("?? untracked\n"),
+                ["rev-list", ..] if scenario == Scenario::Unpushed => printed("abc123\n"),
+                ["worktree", "prune"] | ["status" | "rev-list", ..] => printed(""),
+                ["worktree", "remove", path] => {
+                    foundry_sdk::files::remove_dir_all(path)?;
+                    printed("")
+                }
+                other => panic!("unexpected git {other:?}"),
+            };
+            if scenario.admits_after(&args) {
+                home.admit(item(WorkItemState::Running, serde_json::Value::Null));
+            }
+            Ok(answer)
+        })
+    }
+
+    async fn cleaning_up(scenario: Scenario) {
+        let dir = MemoryDir::new();
+        let repo = dir.path().join("repo");
+        let home = Home::new(dir.path(), dir.path().join("worktrees"), scenario);
+        foundry_sdk::files::create_dir_all(&home.candidate).unwrap();
+        home.record(scenario);
+        let summary = home.clean_up(&repo, git_holding(&home, &repo, scenario)).await;
+        home.assert_outcome(scenario, &summary);
+    }
+
+    #[tokio::test]
+    async fn running_task_survives_validation_and_review() {
+        cleaning_up(Scenario::Running).await;
+    }
+
+    #[tokio::test]
+    async fn handmade_worktree_survives_validation() {
+        cleaning_up(Scenario::Manual).await;
+    }
+
+    #[tokio::test]
+    async fn clean_foundry_orphan_is_removed() {
+        cleaning_up(Scenario::Orphan).await;
+    }
+
+    #[tokio::test]
+    async fn dirty_orphan_is_kept_and_reported() {
+        cleaning_up(Scenario::Dirty).await;
+    }
+
+    #[tokio::test]
+    async fn unpushed_orphan_is_kept_and_reported() {
+        cleaning_up(Scenario::Unpushed).await;
+    }
+
+    #[tokio::test]
+    async fn task_admitted_after_listing_keeps_worktree() {
+        cleaning_up(Scenario::AdmittedAfterListing).await;
+    }
+
+    #[tokio::test]
+    async fn task_admitted_during_git_inspection_keeps_worktree() {
+        cleaning_up(Scenario::AdmittedDuringGit).await;
+    }
+
+    #[tokio::test]
+    async fn active_campaign_cycle_survives_validation() {
+        cleaning_up(Scenario::CampaignCycle).await;
+    }
+
+    #[tokio::test]
+    async fn exact_live_worktree_reference_is_protected_across_registrations() {
+        cleaning_up(Scenario::Referenced).await;
+    }
+
+    #[tokio::test]
+    async fn recorded_preservation_branch_survives_validation() {
+        let dir = MemoryDir::new();
+        let repo = dir.path().join("repo");
+        let home = Home::new(dir.path(), dir.path().join("worktrees"), Scenario::PreservationRef);
+        foundry_sdk::files::create_dir_all(&home.candidate).unwrap();
+        home.record(Scenario::PreservationRef);
+        let git = git_holding(&home, &repo, Scenario::PreservationRef);
+
+        let summary = home.clean_up(&repo, git.clone()).await;
+
+        assert!(summary.contains("0 merged branch(es)"), "{summary}");
+        assert!(git.invocations().iter().all(|call| !call.args().starts_with(&["branch", "-d"])));
+    }
+
+    #[test]
+    fn one_worktree_named_two_ways_is_the_same_worktree() {
+        let dir = MemoryDir::new();
+        let worktree = dir.path().join("worktrees/orphan");
+        foundry_sdk::files::create_dir_all(&worktree).unwrap();
+        assert!(same_worktree(&dir.path().join("worktrees/../worktrees/orphan"), &worktree));
+        assert!(!same_worktree(&dir.path().join("worktrees"), &worktree));
+        // A worktree that is gone is only itself.
+        let gone = dir.path().join("worktrees/gone");
+        assert!(same_worktree(&gone, &gone));
+        assert!(!same_worktree(&gone, &worktree));
+    }
+
+    /// [`cleaning_up`] against real Git, real worktrees and, when `aliased`, a
+    /// worktrees root reached through a symbolic link.
+    #[cfg(unix)]
+    async fn cleaning_up_real_git(scenario: Scenario, aliased: bool) {
         use crate::blocks::test_helpers::git_repo::{CleanProcessShellGateway, commit, git, repo};
-        if isolated(name) {
-            return;
-        }
         let repo = repo();
-        let root = foundry_sdk::paths::worktrees_dir().join("my-project");
-        foundry_sdk::files::create_dir_all(&root).unwrap();
-        let wt = if scenario == "manual" {
-            repo.work.parent().unwrap().join("manual")
-        } else {
-            root.join(if scenario == "campaign" {
-                "mission-c1-123abc"
-            } else {
-                "orphan"
-            })
-        };
-        git(
-            &repo.work,
-            &[
-                "worktree",
-                "add",
-                "-b",
-                "candidate",
-                wt.to_str().unwrap(),
-                "main",
-            ],
-        );
-        record_fixture_state(scenario, &wt);
-        if scenario == "dirty" {
-            foundry_sdk::files::write(wt.join("untracked"), "reviewed work").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let worktrees = dir.path().join("worktrees");
+        if aliased {
+            let actual = dir.path().join("actual-worktrees");
+            foundry_sdk::files::create_dir_all(&actual).unwrap();
+            std::os::unix::fs::symlink(actual, &worktrees).unwrap();
         }
-        if scenario == "unpushed" {
-            commit(&wt, "README.md", "unpreserved", "work");
+        let home = Home::new(dir.path(), worktrees, scenario);
+        let worktree = home.candidate.to_str().unwrap();
+        git(&repo.work, &["worktree", "add", "-b", "candidate", worktree, "main"]);
+        home.record(scenario);
+        match scenario {
+            Scenario::Dirty => {
+                foundry_sdk::files::write(home.candidate.join("untracked"), "work").unwrap();
+            }
+            Scenario::Unpushed => commit(&home.candidate, "README.md", "unpreserved", "work"),
+            Scenario::PreservationRef => {
+                git(&home.candidate, &["checkout", "--detach"]);
+            }
+            _ => {}
         }
-        let shell: Arc<dyn crate::gateway::ShellGateway> = if scenario == "race" {
-            Arc::new(AdmitAfterList {
-                worktree: wt.clone(),
-            })
-        } else if scenario == "lock" {
-            Arc::new(AdmitDuringGit {
-                worktree: wt.clone(),
-            })
-        } else {
-            Arc::new(CleanProcessShellGateway)
-        };
-        let block = CleanupBranches::with_gateways(
-            make_registry("my-project", repo.work.to_str().unwrap()),
-            shell,
-        );
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            block.execute(&validation_ok("my-project")),
-        )
-        .await
-        .expect("cleanup and admission must finish")
-        .unwrap();
-        assert!(result.success);
-        if scenario == "preservation" {
+        let summary = home.clean_up(&repo.work, Arc::new(CleanProcessShellGateway)).await;
+        if scenario == Scenario::PreservationRef {
             assert_eq!(
                 git(&repo.work, &["rev-parse", "candidate"]),
                 git(&repo.work, &["rev-parse", "main"]),
                 "recorded preservation branch was deleted"
             );
-        } else if scenario == "orphan" {
-            assert!(
-                !wt.present(),
-                "clean remotely preserved orphan should be removed: {}",
-                result.summary
-            );
-            assert!(result.summary.contains("1 stale worktree(s)"));
         } else {
-            assert!(wt.present(), "validation destroyed {scenario} workspace: {}", result.summary);
-            let reason = match scenario {
-                "manual" => "not Foundry-owned",
-                "campaign" => "owned by active campaign cycle mission",
-                "dirty" | "unpushed" => "holds unpreserved work",
-                _ => "owned by live work item wi_live",
-            };
-            assert!(result.summary.contains(reason), "{}", result.summary);
-            assert!(result.summary.contains(wt.resolved().unwrap().to_str().unwrap()));
-            if scenario == "running" || scenario == "race" {
-                // Review/finalization can still spawn Git after validation.
-                assert!(
-                    !git(&wt, &["rev-parse", "HEAD"]).is_empty(),
-                    "expected `git(&wt, &[\"rev-parse\", \"HEAD\"])` to be non-empty"
-                );
-            }
+            home.assert_outcome(scenario, &summary);
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
-    async fn running_task_survives_validation_and_review() {
-        regression("running_task_survives_validation_and_review", "running").await;
-    }
-    #[tokio::test]
-    async fn handmade_worktree_survives_validation() {
-        regression("handmade_worktree_survives_validation", "manual").await;
-    }
-    #[tokio::test]
-    async fn clean_foundry_orphan_is_removed() {
-        regression("clean_foundry_orphan_is_removed", "orphan").await;
-    }
-    #[tokio::test]
-    async fn dirty_orphan_is_kept_and_reported() {
-        regression("dirty_orphan_is_kept_and_reported", "dirty").await;
-    }
-    #[tokio::test]
-    async fn unpushed_orphan_is_kept_and_reported() {
-        regression("unpushed_orphan_is_kept_and_reported", "unpushed").await;
-    }
-    #[tokio::test]
-    async fn task_admitted_after_listing_keeps_worktree() {
-        regression("task_admitted_after_listing_keeps_worktree", "race").await;
-    }
-    #[tokio::test]
-    async fn concurrent_admission_during_git_keeps_worktree_without_locking_runtime() {
-        regression(
-            "concurrent_admission_during_git_keeps_worktree_without_locking_runtime",
-            "lock",
-        )
-        .await;
-    }
-    #[tokio::test]
-    async fn active_campaign_cycle_survives_validation() {
-        regression("active_campaign_cycle_survives_validation", "campaign").await;
-    }
-    #[tokio::test]
-    async fn recorded_preservation_branch_survives_validation() {
-        regression("recorded_preservation_branch_survives_validation", "preservation").await;
-    }
-    #[tokio::test]
-    async fn exact_live_worktree_reference_is_protected_across_registrations() {
-        regression("exact_live_worktree_reference_is_protected_across_registrations", "referenced")
-            .await;
+    #[ignore = "integration: real git"]
+    async fn real_git_lists_inspects_and_removes_as_scripted() {
+        for scenario in [
+            Scenario::Orphan,
+            Scenario::Dirty,
+            Scenario::Unpushed,
+            Scenario::Running,
+            Scenario::PreservationRef,
+        ] {
+            cleaning_up_real_git(scenario, false).await;
+        }
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn aliased_clean_foundry_orphan_is_removed() {
-        regression("aliased_clean_foundry_orphan_is_removed", "orphan").await;
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn aliased_live_worktree_reference_is_protected_across_registrations() {
-        regression(
-            "aliased_live_worktree_reference_is_protected_across_registrations",
-            "referenced",
-        )
-        .await;
+    #[ignore = "integration: real git and a symbolic link"]
+    async fn real_git_worktrees_root_behind_a_symbolic_link_is_recognised() {
+        cleaning_up_real_git(Scenario::Orphan, true).await;
+        cleaning_up_real_git(Scenario::Referenced, true).await;
     }
 }

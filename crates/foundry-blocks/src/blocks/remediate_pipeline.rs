@@ -373,15 +373,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_pipeline_fix_that_ignores_an_advisory_needs_review() {
-        use crate::blocks::test_helpers::git_repo::{commit, repo};
+        use crate::gateway::fakes::{FakeShellGateway, printed};
+        use foundry_sdk::files::FileProbe as _;
 
-        let repo = repo();
-        commit(&repo.work, "AGENTS.md", "# Agent guidance", "docs");
-        crate::blocks::test_helpers::git_repo::git(&repo.work, &["push", "-q", "origin", "main"]);
-        let registry = test_helpers::registry_with_entry(test_helpers::project_entry(
-            "my-project",
-            repo.work.to_str().unwrap(),
-        ));
+        let (entry, _dir) = test_helpers::project_entry_with_agents_md("my-project", true);
+        let registry = test_helpers::registry_with_entry(entry);
         // The audit job fails; the agent silences it instead of upgrading.
         let agent = Arc::new(test_helpers::ActingAgent {
             act: |dir: &std::path::Path| {
@@ -392,11 +388,25 @@ mod tests {
                 .unwrap();
             },
         });
-        let block = RemediatePipeline::with_gateways(
-            agent,
-            registry,
-            Arc::new(test_helpers::git_repo::CleanProcessShellGateway),
-        );
+        // Nothing is committed or pushed; the new file is the agent's change.
+        let git = FakeShellGateway::answering(|call| {
+            let dir = std::path::Path::new(&call.working_dir);
+            Ok(match call.args().as_slice() {
+                ["rev-parse", ..] | ["merge-base", "start", "start"] => printed("start\n"),
+                ["fetch", "-q", "origin", "main"]
+                | ["merge-base", "--is-ancestor", "start", "HEAD"]
+                | ["diff", "-U0", "--no-color", "start"] => printed(""),
+                ["ls-files", "--others", "--exclude-standard", "-z"] => {
+                    printed(if dir.join("deny.toml").present() {
+                        "deny.toml\0"
+                    } else {
+                        ""
+                    })
+                }
+                other => panic!("unexpected git {other:?}"),
+            })
+        });
+        let block = RemediatePipeline::with_gateways(agent, registry, git);
         let t = test_event!(EventType::PipelineChecked, "my-project", {
             "passing": false,
             "conclusion": "failure",

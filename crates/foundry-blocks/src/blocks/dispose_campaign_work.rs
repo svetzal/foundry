@@ -52,6 +52,10 @@ pub struct DisposeCampaignWork {
     shell: Arc<dyn ShellGateway>,
     /// The work-item ledger this cancellation settles the cycle's item in.
     work_items_path: PathBuf,
+    /// The Foundry worktrees root the cycle's worktree is looked for in.
+    worktrees: PathBuf,
+    /// Where work that cannot be pushed is bundled.
+    preserved: PathBuf,
 }
 
 impl DisposeCampaignWork {
@@ -63,6 +67,8 @@ impl DisposeCampaignWork {
             registry,
             shell: Arc::new(crate::gateway::ProcessShellGateway),
             work_items_path,
+            worktrees: crate::run_home::worktrees_dir(),
+            preserved: crate::run_home::preserved_dir(),
         }
     }
 
@@ -78,7 +84,18 @@ impl DisposeCampaignWork {
             registry,
             shell,
             work_items_path,
+            worktrees: crate::run_home::worktrees_dir(),
+            preserved: crate::run_home::preserved_dir(),
         }
+    }
+
+    /// Dispose of worktrees under `worktrees` and bundle under `preserved`.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn with_home(mut self, worktrees: PathBuf, preserved: PathBuf) -> Self {
+        self.worktrees = worktrees;
+        self.preserved = preserved;
+        self
     }
 }
 
@@ -102,7 +119,7 @@ fn surviving_workspaces(
         .filter_map(|entry| {
             let id = entry.ok()?.file_name().into_string().ok()?;
             workspace::is_campaign_workspace(campaign, &id)
-                .then(|| workspace::task_workspace_paths_in(worktrees_root, project_name, &id))
+                .then(|| workspace::task_workspace_paths(worktrees_root, project_name, &id))
         })
         .collect();
     // Deterministic order so the summary reads the same way across runs.
@@ -132,6 +149,7 @@ struct Disposal {
 
 async fn preserve_one(
     shell: &dyn ShellGateway,
+    preserved: &Path,
     checkout: &Path,
     worktree: &Path,
     project: &str,
@@ -141,7 +159,7 @@ async fn preserve_one(
         tracing::warn!(%branch, error = %error, "could not commit cancelled campaign work");
         return (format!("{branch}: could not commit ({error})"), None);
     }
-    match workspace::preserve(shell, worktree, project, branch).await {
+    match workspace::preserve(shell, preserved, worktree, project, branch).await {
         Ok(reference) => {
             // DisposeCampaignWork owns this cancelled campaign cycle workspace.
             workspace::remove_workspace(shell, checkout, worktree).await;
@@ -165,7 +183,7 @@ async fn preserve_one(
 
 async fn dispose(
     shell: &dyn ShellGateway,
-    worktrees_root: &Path,
+    (worktrees_root, preserved): (&Path, &Path),
     checkout: &Path,
     project: &str,
     campaign: &str,
@@ -189,7 +207,7 @@ async fn dispose(
             None
         } else {
             let (note, preservation_ref) =
-                preserve_one(shell, checkout, &worktree, project, &branch).await;
+                preserve_one(shell, preserved, checkout, &worktree, project, &branch).await;
             outcomes.push(note);
             preservation_ref
         };
@@ -389,7 +407,8 @@ impl TaskBlock for DisposeCampaignWork {
         let registry = Arc::clone(&self.registry);
         let shell = Arc::clone(&self.shell);
         let work_items_path = self.work_items_path.clone();
-        let worktrees_root = foundry_sdk::paths::worktrees_dir();
+        let worktrees_root = self.worktrees.clone();
+        let preserved = self.preserved.clone();
         let throttle = trigger.throttle;
 
         Box::pin(async move {
@@ -401,7 +420,7 @@ impl TaskBlock for DisposeCampaignWork {
 
             let disposal = dispose(
                 &*shell,
-                &worktrees_root,
+                (&worktrees_root, &preserved),
                 Path::new(&entry.path),
                 &project_name,
                 &payload.terminal.campaign,
@@ -498,7 +517,7 @@ mod tests {
 
         let summary = dispose(
             &*shell,
-            &dir.path().join("missing"),
+            (&dir.path().join("missing"), &dir.path().join("preserved")),
             dir.path(),
             "demo",
             "ship-billing",
@@ -517,8 +536,9 @@ mod tests {
         let root = worktrees_root_with(dir.path(), &["ship-billing-c2-abcdef"]);
 
         let shell = FakeShellGateway::success();
-        let summary =
-            dispose(&*shell, &root, dir.path(), "demo", "ship-billing", true).await.summary;
+        let summary = dispose(&*shell, (&root, &root), dir.path(), "demo", "ship-billing", true)
+            .await
+            .summary;
 
         let issued: Vec<String> =
             shell.invocations().iter().map(|inv| inv.args.join(" ")).collect();
@@ -569,8 +589,9 @@ mod tests {
             },
             success,
         ]);
-        let summary =
-            dispose(&*shell, &root, dir.path(), "demo", "ship-billing", false).await.summary;
+        let summary = dispose(&*shell, (&root, &root), dir.path(), "demo", "ship-billing", false)
+            .await
+            .summary;
 
         let issued: Vec<String> =
             shell.invocations().iter().map(|inv| inv.args.join(" ")).collect();
@@ -615,8 +636,9 @@ mod tests {
         );
 
         let shell = FakeShellGateway::success();
-        let summary =
-            dispose(&*shell, &root, dir.path(), "demo", "ship-billing", true).await.summary;
+        let summary = dispose(&*shell, (&root, &root), dir.path(), "demo", "ship-billing", true)
+            .await
+            .summary;
 
         let issued = shell.invocations().iter().map(|inv| inv.args.join(" ")).collect::<Vec<_>>();
         assert!(summary.contains("ship-billing-c1-abcdef"), "{summary}");
@@ -738,7 +760,8 @@ mod tests {
         let (ledger, id) = ledger_with_running_cycle(dir.path());
         let shell = GitLikeShell { fail_prefix: None };
 
-        let disposal = dispose(&shell, &root, dir.path(), "demo", "ship-billing", true).await;
+        let disposal =
+            dispose(&shell, (&root, &root), dir.path(), "demo", "ship-billing", true).await;
         let settled =
             settle_cancelled_cycle(&ledger, "demo", &payload(true, Some(TRACE)), &disposal)
                 .expect("the running cycle item settles");
@@ -795,7 +818,8 @@ mod tests {
             assert!(settled_item(&ledger, &id).occupies_slot());
 
             let disposal =
-                dispose(&shell_success(), &root, dir.path(), "demo", "ship-billing", true).await;
+                dispose(&shell_success(), (&root, &root), dir.path(), "demo", "ship-billing", true)
+                    .await;
             let mut wrong_root = payload(true, Some(TRACE));
             wrong_root.aborted_event_id = Some("evt_other".into());
             assert!(settle_cancelled_cycle(&ledger, "demo", &wrong_root, &disposal).is_none());
@@ -817,7 +841,8 @@ mod tests {
         let (ledger, id) = ledger_with_running_cycle(dir.path());
         let shell = GitLikeShell { fail_prefix: None };
 
-        let disposal = dispose(&shell, &root, dir.path(), "demo", "ship-billing", false).await;
+        let disposal =
+            dispose(&shell, (&root, &root), dir.path(), "demo", "ship-billing", false).await;
         let settled =
             settle_cancelled_cycle(&ledger, "demo", &payload(false, Some(TRACE)), &disposal)
                 .expect("the running cycle item settles");
@@ -857,7 +882,8 @@ mod tests {
             fail_prefix: Some("status"),
         };
 
-        let disposal = dispose(&shell, &root, dir.path(), "demo", "ship-billing", false).await;
+        let disposal =
+            dispose(&shell, (&root, &root), dir.path(), "demo", "ship-billing", false).await;
         let settled =
             settle_cancelled_cycle(&ledger, "demo", &payload(false, Some(TRACE)), &disposal)
                 .expect("the running cycle item settles");
@@ -902,8 +928,15 @@ mod tests {
             owner.started_root = Some(started);
             store.save(&ledger).unwrap();
 
-            let disposal =
-                dispose(&shell_success(), &root, dir.path(), "demo", "ship-billing", false).await;
+            let disposal = dispose(
+                &shell_success(),
+                (&root, &root),
+                dir.path(),
+                "demo",
+                "ship-billing",
+                false,
+            )
+            .await;
             let settled =
                 settle_cancelled_cycle(&ledger, "demo", &payload(false, Some(TRACE)), &disposal);
 
@@ -924,7 +957,8 @@ mod tests {
         let before = foundry_sdk::files::read(&ledger).unwrap();
 
         let disposal =
-            dispose(&shell_success(), &root, dir.path(), "demo", "ship-billing", true).await;
+            dispose(&shell_success(), (&root, &root), dir.path(), "demo", "ship-billing", true)
+                .await;
         assert!(settle_cancelled_cycle(&ledger, "demo", &payload(true, None), &disposal).is_none());
 
         assert_eq!(
@@ -943,7 +977,8 @@ mod tests {
         let before = foundry_sdk::files::read(&ledger).unwrap();
 
         let disposal =
-            dispose(&shell_success(), &root, dir.path(), "demo", "ship-billing", true).await;
+            dispose(&shell_success(), (&root, &root), dir.path(), "demo", "ship-billing", true)
+                .await;
         let other_trace = "d".repeat(32);
         assert!(
             settle_cancelled_cycle(&ledger, "demo", &payload(true, Some(&other_trace)), &disposal)
@@ -964,7 +999,8 @@ mod tests {
         let dir = foundry_sdk::test_support::MemoryDir::new();
         let root = worktrees_root_with(dir.path(), &[]);
         let disposal =
-            dispose(&shell_success(), &root, dir.path(), "demo", "ship-billing", true).await;
+            dispose(&shell_success(), (&root, &root), dir.path(), "demo", "ship-billing", true)
+                .await;
 
         // A directory where the ledger file should be: unreadable as JSON.
         let ledger = dir.path().join("not-a-file");

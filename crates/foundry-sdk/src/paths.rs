@@ -17,6 +17,23 @@ pub const DEFAULT_DAEMON_URL: &str = "http://127.0.0.1:50051";
 /// Environment variable that relocates the whole Foundry home.
 pub const FOUNDRY_HOME_ENV: &str = "FOUNDRY_HOME";
 
+/// The process environment. This module's tests see a fixed one instead, so
+/// the shell that runs them cannot change what they prove.
+#[cfg(not(test))]
+fn var_os(name: &str) -> Option<OsString> {
+    env::var_os(name)
+}
+
+#[cfg(test)]
+use tests::var_os;
+
+fn var(name: &str) -> Result<String, env::VarError> {
+    var_os(name)
+        .ok_or(env::VarError::NotPresent)?
+        .into_string()
+        .map_err(env::VarError::NotUnicode)
+}
+
 /// Returns the Foundry home directory.
 ///
 /// `FOUNDRY_HOME` when it is set and not empty, otherwise `$HOME/.foundry`.
@@ -24,8 +41,8 @@ pub const FOUNDRY_HOME_ENV: &str = "FOUNDRY_HOME";
 /// of Foundry's state, for example onto a host's data disk. The per-path
 /// overrides such as `FOUNDRY_REGISTRY_PATH` still win over it.
 pub fn foundry_home() -> PathBuf {
-    resolve_foundry_home(env::var_os(FOUNDRY_HOME_ENV), || {
-        env::var("HOME").unwrap_or_else(|e| {
+    resolve_foundry_home(var_os(FOUNDRY_HOME_ENV), || {
+        var("HOME").unwrap_or_else(|e| {
             // Best-effort: HOME is expected to be set in every real environment; falling
             // back to "." keeps foundry_home() infallible, but the resulting path would be
             // process-cwd-relative rather than the intended ~/.foundry, so this is worth
@@ -71,7 +88,7 @@ pub fn evidence_dir() -> PathBuf {
 /// Override with `FOUNDRYD_LISTEN_ADDR`. The value must be a socket address
 /// such as `127.0.0.1:50051` or `0.0.0.0:50051`.
 pub fn daemon_listen_addr() -> Option<String> {
-    env::var("FOUNDRYD_LISTEN_ADDR").ok()
+    var("FOUNDRYD_LISTEN_ADDR").ok()
 }
 
 /// Returns the path of the `foundryd` single-instance lock file.
@@ -82,7 +99,7 @@ pub fn daemon_listen_addr() -> Option<String> {
 ///
 /// Override with `FOUNDRYD_LOCK_PATH`.
 pub fn daemon_lock_path() -> PathBuf {
-    if let Ok(p) = env::var("FOUNDRYD_LOCK_PATH") {
+    if let Ok(p) = var("FOUNDRYD_LOCK_PATH") {
         PathBuf::from(p)
     } else {
         foundry_home().join("foundryd.lock")
@@ -94,14 +111,14 @@ pub fn daemon_lock_path() -> PathBuf {
 /// Override with `FOUNDRY_DAEMON_ADDR`. The value must be a tonic-compatible
 /// URL such as `http://127.0.0.1:50051`.
 pub fn daemon_url() -> Option<String> {
-    env::var("FOUNDRY_DAEMON_ADDR").ok()
+    var("FOUNDRY_DAEMON_ADDR").ok()
 }
 
 /// Returns the project registry file path.
 ///
 /// Override with `FOUNDRY_REGISTRY_PATH`.
 pub fn registry_path() -> PathBuf {
-    if let Ok(p) = env::var("FOUNDRY_REGISTRY_PATH") {
+    if let Ok(p) = var("FOUNDRY_REGISTRY_PATH") {
         PathBuf::from(p)
     } else {
         foundry_home().join("registry.json")
@@ -115,7 +132,7 @@ pub fn registry_path() -> PathBuf {
 ///
 /// Override with `FOUNDRY_SENTINELS_PATH`.
 pub fn sentinels_path() -> PathBuf {
-    if let Ok(p) = env::var("FOUNDRY_SENTINELS_PATH") {
+    if let Ok(p) = var("FOUNDRY_SENTINELS_PATH") {
         PathBuf::from(p)
     } else {
         foundry_home().join("sentinels.json")
@@ -126,7 +143,7 @@ pub fn sentinels_path() -> PathBuf {
 ///
 /// Override with `FOUNDRY_CAMPAIGNS_PATH`.
 pub fn campaigns_path() -> PathBuf {
-    if let Ok(p) = env::var("FOUNDRY_CAMPAIGNS_PATH") {
+    if let Ok(p) = var("FOUNDRY_CAMPAIGNS_PATH") {
         PathBuf::from(p)
     } else {
         foundry_home().join("campaigns.json")
@@ -141,7 +158,7 @@ pub fn campaigns_path() -> PathBuf {
 ///
 /// Override with `FOUNDRY_WORK_ITEMS_PATH`.
 pub fn work_items_path() -> PathBuf {
-    if let Ok(p) = env::var("FOUNDRY_WORK_ITEMS_PATH") {
+    if let Ok(p) = var("FOUNDRY_WORK_ITEMS_PATH") {
         PathBuf::from(p)
     } else {
         foundry_home().join("work-items.json")
@@ -156,7 +173,7 @@ pub fn work_items_path() -> PathBuf {
 ///
 /// Override with `FOUNDRY_PACING_PATH`.
 pub fn pacing_path() -> PathBuf {
-    if let Ok(p) = env::var("FOUNDRY_PACING_PATH") {
+    if let Ok(p) = var("FOUNDRY_PACING_PATH") {
         PathBuf::from(p)
     } else {
         foundry_home().join("pacing.json")
@@ -171,7 +188,7 @@ pub fn pacing_path() -> PathBuf {
 ///
 /// Override with `FOUNDRY_PACING_STATE_PATH`.
 pub fn pacing_state_path() -> PathBuf {
-    if let Ok(p) = env::var("FOUNDRY_PACING_STATE_PATH") {
+    if let Ok(p) = var("FOUNDRY_PACING_STATE_PATH") {
         PathBuf::from(p)
     } else {
         foundry_home().join("pacing-state.json")
@@ -182,7 +199,7 @@ pub fn pacing_state_path() -> PathBuf {
 ///
 /// Override with `FOUNDRY_WORKTREES_DIR`.
 pub fn worktrees_dir() -> PathBuf {
-    if let Ok(p) = env::var("FOUNDRY_WORKTREES_DIR") {
+    if let Ok(p) = var("FOUNDRY_WORKTREES_DIR") {
         PathBuf::from(p)
     } else {
         foundry_home().join("worktrees")
@@ -191,7 +208,7 @@ pub fn worktrees_dir() -> PathBuf {
 
 /// Returns the root used for preservation bundles when a branch cannot be pushed.
 pub fn preserved_dir() -> PathBuf {
-    if let Ok(p) = env::var("FOUNDRY_PRESERVED_DIR") {
+    if let Ok(p) = var("FOUNDRY_PRESERVED_DIR") {
         PathBuf::from(p)
     } else {
         foundry_home().join("preserved")
@@ -206,7 +223,7 @@ pub fn preserved_dir() -> PathBuf {
 ///
 /// Override with `FOUNDRY_AGENT_CONFIG_PATH`.
 pub fn agent_config_path() -> PathBuf {
-    if let Ok(p) = env::var("FOUNDRY_AGENT_CONFIG_PATH") {
+    if let Ok(p) = var("FOUNDRY_AGENT_CONFIG_PATH") {
         PathBuf::from(p)
     } else {
         foundry_home().join("agents.json")
@@ -222,7 +239,7 @@ pub fn agent_config_path() -> PathBuf {
 ///
 /// Override with `FOUNDRY_TOKEN_RATES_PATH`.
 pub fn token_rates_path() -> PathBuf {
-    if let Ok(p) = env::var("FOUNDRY_TOKEN_RATES_PATH") {
+    if let Ok(p) = var("FOUNDRY_TOKEN_RATES_PATH") {
         PathBuf::from(p)
     } else {
         foundry_home().join("token-rates.json")
@@ -233,7 +250,7 @@ pub fn token_rates_path() -> PathBuf {
 ///
 /// Override with `FOUNDRY_EVENTS_DIR`.
 pub fn events_dir() -> PathBuf {
-    if let Ok(p) = env::var("FOUNDRY_EVENTS_DIR") {
+    if let Ok(p) = var("FOUNDRY_EVENTS_DIR") {
         PathBuf::from(p)
     } else {
         foundry_home().join("events")
@@ -244,7 +261,7 @@ pub fn events_dir() -> PathBuf {
 ///
 /// Override with `FOUNDRY_TRACES_DIR`.
 pub fn traces_dir() -> PathBuf {
-    if let Ok(p) = env::var("FOUNDRY_TRACES_DIR") {
+    if let Ok(p) = var("FOUNDRY_TRACES_DIR") {
         PathBuf::from(p)
     } else {
         foundry_home().join("traces")
@@ -255,7 +272,7 @@ pub fn traces_dir() -> PathBuf {
 ///
 /// Override with `FOUNDRY_AUDITS_DIR`.
 pub fn audits_dir() -> PathBuf {
-    if let Ok(p) = env::var("FOUNDRY_AUDITS_DIR") {
+    if let Ok(p) = var("FOUNDRY_AUDITS_DIR") {
         PathBuf::from(p)
     } else {
         foundry_home().join("audits")
@@ -268,7 +285,7 @@ pub fn audits_dir() -> PathBuf {
 /// `FOUNDRY_DIGESTS_DIR`; the typical Operations-side override is to point
 /// this at `~/Work/Operations/Automation/commit-digests`.
 pub fn digests_dir() -> PathBuf {
-    if let Ok(p) = env::var("FOUNDRY_DIGESTS_DIR") {
+    if let Ok(p) = var("FOUNDRY_DIGESTS_DIR") {
         PathBuf::from(p)
     } else {
         foundry_home().join("digests")
@@ -280,7 +297,7 @@ pub fn digests_dir() -> PathBuf {
 /// Each ops digest lands at `{ops_digests_dir}/{YYYY-MM-DD}.md`. Override
 /// with `FOUNDRY_OPS_DIGESTS_DIR`.
 pub fn ops_digests_dir() -> PathBuf {
-    if let Ok(p) = env::var("FOUNDRY_OPS_DIGESTS_DIR") {
+    if let Ok(p) = var("FOUNDRY_OPS_DIGESTS_DIR") {
         PathBuf::from(p)
     } else {
         foundry_home().join("ops-digests")
@@ -293,10 +310,10 @@ pub fn ops_digests_dir() -> PathBuf {
 /// newline-delimited MBOS event JSON objects. Override with
 /// `FOUNDRY_OPS_EVENTS_DIR`; the default points at Stacey's Operations layout.
 pub fn ops_events_intake_dir() -> PathBuf {
-    if let Ok(p) = env::var("FOUNDRY_OPS_EVENTS_DIR") {
+    if let Ok(p) = var("FOUNDRY_OPS_EVENTS_DIR") {
         PathBuf::from(p)
     } else {
-        let home = env::var("HOME").unwrap_or_else(|e| {
+        let home = var("HOME").unwrap_or_else(|e| {
             // Best-effort: HOME is expected to be set in every real environment;
             // falling back to "." keeps this function infallible, but the resulting
             // path would be process-cwd-relative rather than under the real home
@@ -325,7 +342,7 @@ pub fn ops_watermark_path() -> PathBuf {
 /// Each triage digest lands at `{triage_dir}/{YYYY-MM-DD}.md`. Override with
 /// `FOUNDRY_TRIAGE_DIR`.
 pub fn triage_dir() -> PathBuf {
-    if let Ok(p) = env::var("FOUNDRY_TRIAGE_DIR") {
+    if let Ok(p) = var("FOUNDRY_TRIAGE_DIR") {
         PathBuf::from(p)
     } else {
         foundry_home().join("triage")
@@ -345,7 +362,7 @@ pub fn agent_sessions_dir() -> PathBuf {
 /// Override with `FOUNDRY_SUPPLY_CHAIN_DIR`; the typical Operations-side override
 /// points this at `~/Work/Operations/Automation/supply-chain-audits`.
 pub fn supply_chain_dir() -> PathBuf {
-    if let Ok(p) = env::var("FOUNDRY_SUPPLY_CHAIN_DIR") {
+    if let Ok(p) = var("FOUNDRY_SUPPLY_CHAIN_DIR") {
         PathBuf::from(p)
     } else {
         foundry_home().join("supply-chain")
@@ -354,19 +371,26 @@ pub fn supply_chain_dir() -> PathBuf {
 
 /// Reconciliation reports; override with `FOUNDRY_RECONCILE_DIR`.
 pub fn reconcile_dir() -> PathBuf {
-    env::var_os("FOUNDRY_RECONCILE_DIR")
-        .map_or_else(|| foundry_home().join("reconcile"), PathBuf::from)
+    var_os("FOUNDRY_RECONCILE_DIR").map_or_else(|| foundry_home().join("reconcile"), PathBuf::from)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // We do not mutate env in tests (Rust 2024 makes env::set_var unsafe and
-    // racy across the test binary's parallel runners). The defaults are
-    // asserted against `foundry_home()`, so they hold whether or not the shell
-    // exports FOUNDRY_HOME; a test whose own per-path override is exported
-    // skips rather than fight the harness.
+    /// Only `HOME` and one per-path override are set.
+    pub(super) fn var_os(name: &str) -> Option<OsString> {
+        match name {
+            "HOME" => Some("/home/u".into()),
+            "FOUNDRY_REGISTRY_PATH" => Some("/etc/foundry/registry.json".into()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_per_path_override_wins_over_foundry_home() {
+        assert_eq!(registry_path(), PathBuf::from("/etc/foundry/registry.json"));
+    }
 
     #[test]
     fn foundry_home_defaults_to_dot_foundry_under_home() {
@@ -394,10 +418,7 @@ mod tests {
 
     #[test]
     fn foundry_home_follows_the_environment() {
-        match env::var_os(FOUNDRY_HOME_ENV).filter(|dir| !dir.is_empty()) {
-            Some(dir) => assert_eq!(foundry_home(), PathBuf::from(dir)),
-            None => assert!(foundry_home().ends_with(".foundry")),
-        }
+        assert_eq!(foundry_home(), PathBuf::from("/home/u/.foundry"));
     }
 
     #[test]
@@ -407,25 +428,16 @@ mod tests {
 
     #[test]
     fn daemon_lock_path_defaults_under_foundry_home_when_env_unset() {
-        if env::var("FOUNDRYD_LOCK_PATH").is_ok() {
-            return;
-        }
         assert_eq!(daemon_lock_path(), foundry_home().join("foundryd.lock"));
     }
 
     #[test]
     fn triage_dir_defaults_under_foundry_home_when_env_unset() {
-        if env::var("FOUNDRY_TRIAGE_DIR").is_ok() {
-            return;
-        }
         assert_eq!(triage_dir(), foundry_home().join("triage"));
     }
 
     #[test]
     fn work_items_path_defaults_under_foundry_home_when_env_unset() {
-        if env::var("FOUNDRY_WORK_ITEMS_PATH").is_ok() {
-            return;
-        }
         assert_eq!(work_items_path(), foundry_home().join("work-items.json"));
     }
 
@@ -436,27 +448,16 @@ mod tests {
 
     #[test]
     fn ops_digests_dir_defaults_under_foundry_home_when_env_unset() {
-        if env::var("FOUNDRY_OPS_DIGESTS_DIR").is_ok() {
-            return;
-        }
         assert_eq!(ops_digests_dir(), foundry_home().join("ops-digests"));
     }
 
     #[test]
     fn ops_events_intake_dir_defaults_under_home_work_operations_when_env_unset() {
-        if env::var("FOUNDRY_OPS_EVENTS_DIR").is_ok() {
-            return;
-        }
-        let dir = ops_events_intake_dir();
-        let s = dir.to_string_lossy();
-        assert!(s.ends_with("Work/Operations/Events/intake"), "got: {s}");
+        assert_eq!(ops_events_intake_dir(), PathBuf::from("/home/u/Work/Operations/Events/intake"));
     }
 
     #[test]
     fn supply_chain_dir_defaults_under_foundry_home_when_env_unset() {
-        if env::var("FOUNDRY_SUPPLY_CHAIN_DIR").is_ok() {
-            return;
-        }
         assert_eq!(supply_chain_dir(), foundry_home().join("supply-chain"));
     }
 
@@ -467,9 +468,6 @@ mod tests {
 
     #[test]
     fn digests_dir_defaults_under_foundry_home_when_env_unset() {
-        if env::var("FOUNDRY_DIGESTS_DIR").is_ok() {
-            return;
-        }
         assert_eq!(digests_dir(), foundry_home().join("digests"));
     }
 

@@ -213,6 +213,7 @@ async fn unpushed_commits(dir: &Path, shell: &dyn ShellGateway) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gateway::fakes::{FakeShellGateway, exited, printed};
     use foundry_sdk::files::FileProbe as _;
 
     fn state(dirty: &[&str], unpushed: Option<u32>) -> CheckoutState {
@@ -304,16 +305,48 @@ mod tests {
         assert_eq!(append_to_summary("", "Left x."), "Left x.");
     }
 
-    fn git(dir: &Path, args: &[&str]) {
-        let out = std::process::Command::new("git").current_dir(dir).args(args).output().unwrap();
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    /// Git in a monorepo subdirectory with `status` as its porcelain output,
+    /// on a branch with no upstream.
+    fn subdirectory_git(status: &'static str) -> std::sync::Arc<FakeShellGateway> {
+        FakeShellGateway::answering(move |call| {
+            assert_eq!(call.working_dir, "/repo/mojentic-ex");
+            Ok(match call.args().as_slice() {
+                ["rev-parse", "--show-toplevel"] => printed("/repo\n"),
+                ["status", "--porcelain=v1", "-z"] => printed(status),
+                ["rev-list", "--count", "@{upstream}..HEAD"] => {
+                    exited(128, "fatal: no upstream configured for branch 'main'")
+                }
+                other => panic!("unexpected git {other:?}"),
+            })
+        })
     }
 
-    /// The mojentic-ex shape against real git: the registered path is a
-    /// subdirectory of a monorepo, and an unstaged edit's porcelain entry
-    /// starts with a space that must survive the shell.
+    /// The registered path may be a subdirectory of a monorepo, and an
+    /// unstaged edit's porcelain entry starts with a space that must survive
+    /// the shell.
     #[tokio::test]
-    async fn a_monorepo_subdirectory_reports_its_edits_relative_to_the_root() {
+    async fn a_subdirectory_snapshot_keeps_paths_relative_to_the_repository_root() {
+        let dir = Path::new("/repo/mojentic-ex");
+        let clean = subdirectory_git("");
+        let edited = subdirectory_git(" M mojentic-ex/mix.exs\0?? mojentic-ex/CHANGELOG.md\0");
+
+        let checkout = probe(dir, clean.as_ref()).await;
+        let before = snapshot(dir, clean.as_ref()).await.unwrap();
+        let after = snapshot(dir, edited.as_ref()).await.unwrap();
+
+        assert_eq!(checkout.as_deref(), Some(Path::new("/repo")));
+        assert_eq!(before, state(&[], None), "no upstream to count against");
+        assert_eq!(
+            leftovers(&before, &after).left,
+            ["mojentic-ex/mix.exs", "mojentic-ex/CHANGELOG.md"]
+        );
+    }
+
+    /// The same shape against real git.
+    #[tokio::test]
+    #[ignore = "integration: real git"]
+    async fn a_real_monorepo_subdirectory_reports_its_edits_relative_to_the_root() {
+        use crate::blocks::test_helpers::git_repo::{CleanProcessShellGateway, git};
         let root = tempfile::tempdir().unwrap();
         git(root.path(), &["init", "-q", "-b", "main"]);
         git(root.path(), &["config", "user.email", "test@example.com"]);
@@ -323,7 +356,7 @@ mod tests {
         foundry_sdk::files::write(project.join("mix.exs"), "@version \"2.1.0\"\n").unwrap();
         git(root.path(), &["add", "-A"]);
         git(root.path(), &["commit", "-q", "-m", "init"]);
-        let shell = crate::gateway::ProcessShellGateway;
+        let shell = CleanProcessShellGateway;
 
         let checkout = probe(&project, &shell).await.expect("inside a work tree");
         let before = snapshot(&project, &shell).await.expect("git status runs");
@@ -332,8 +365,7 @@ mod tests {
         let after = snapshot(&project, &shell).await.expect("git status runs");
 
         assert_eq!(checkout.resolved().unwrap(), root.path().resolved().unwrap());
-        assert!(before.dirty.is_empty(), "{before:?}");
-        assert_eq!(before.unpushed, None, "no upstream to count against");
+        assert_eq!(before, state(&[], None), "no upstream to count against");
         assert_eq!(
             leftovers(&before, &after).left,
             ["mojentic-ex/mix.exs", "mojentic-ex/CHANGELOG.md"]

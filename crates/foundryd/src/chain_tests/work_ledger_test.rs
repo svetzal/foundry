@@ -113,6 +113,30 @@ fn task_project(dir: &Path) -> PathBuf {
     checkout
 }
 
+/// The worktrees root kept beside a test ledger, where real Git can use it.
+fn worktrees_beside(store_path: &Path) -> PathBuf {
+    store_path.with_file_name("worktrees")
+}
+
+/// The execution block, creating its worktrees beside the test ledger.
+fn execute_plan(
+    agent: Arc<dyn AgentGateway>,
+    registry: Arc<RwLock<Registry>>,
+    store_path: &Path,
+) -> foundry_blocks::blocks::ExecutePlan {
+    foundry_blocks::blocks::ExecutePlan::new(agent, registry)
+        .with_worktrees(worktrees_beside(store_path))
+}
+
+/// The landing block, writing its preservation bundles beside the test ledger.
+fn finalize_task(
+    registry: Arc<RwLock<Registry>>,
+    store_path: &Path,
+) -> foundry_blocks::blocks::FinalizeTask {
+    foundry_blocks::blocks::FinalizeTask::new(registry)
+        .with_preserved(store_path.with_file_name("preserved"))
+}
+
 /// The real task chain, with durable admission and typed settlement as
 /// `foundryd` registers them.
 fn task_engine(
@@ -126,12 +150,9 @@ fn task_engine(
     test_helpers::register_gate_scaffold(&mut engine, shell, registry.clone());
     engine.register(Box::new(foundry_blocks::blocks::DirectPrompt));
     register_ledger_blocks(&mut engine, store_path, &registry);
-    engine.register(Box::new(foundry_blocks::blocks::ExecutePlan::new(
-        agent.clone(),
-        registry.clone(),
-    )));
+    engine.register(Box::new(execute_plan(agent.clone(), registry.clone(), store_path)));
     engine.register(Box::new(foundry_blocks::blocks::ReviewTask::new(agent, registry.clone())));
-    engine.register(Box::new(foundry_blocks::blocks::FinalizeTask::new(registry)));
+    engine.register(Box::new(finalize_task(registry, store_path)));
     engine
 }
 
@@ -288,10 +309,13 @@ fn register_ledger_blocks(
     engine.register(Box::new(foundry_blocks::blocks::SettleFailedDispatch::new(
         store_path.to_path_buf(),
     )));
-    engine.register(Box::new(foundry_blocks::blocks::SettleWorkItem::with_registry(
-        store_path.to_path_buf(),
-        registry.clone(),
-    )));
+    engine.register(Box::new(
+        foundry_blocks::blocks::SettleWorkItem::with_registry(
+            store_path.to_path_buf(),
+            registry.clone(),
+        )
+        .with_worktrees(worktrees_beside(store_path)),
+    ));
 }
 
 /// A `foundry task`-shaped dispatch, optionally carrying campaign context.
@@ -663,15 +687,12 @@ async fn a_preflight_failed_dispatch_settles_failed_naming_the_gate_without_invo
     engine.register(Box::new(FailingTaskPreflight));
     engine.register(Box::new(foundry_blocks::blocks::DirectPrompt));
     register_ledger_blocks(&mut engine, &store_path, &registry);
-    engine.register(Box::new(foundry_blocks::blocks::ExecutePlan::new(
-        agent.clone(),
-        registry.clone(),
-    )));
+    engine.register(Box::new(execute_plan(agent.clone(), registry.clone(), &store_path)));
     engine.register(Box::new(foundry_blocks::blocks::ReviewTask::new(
         agent.clone(),
         registry.clone(),
     )));
-    engine.register(Box::new(foundry_blocks::blocks::FinalizeTask::new(registry.clone())));
+    engine.register(Box::new(finalize_task(registry.clone(), &store_path)));
     let engine = Arc::new(engine);
 
     let events = admit_and_run(
@@ -1224,12 +1245,9 @@ fn continuation_engine(
     );
     engine.register(Box::new(foundry_blocks::blocks::DirectPrompt));
     register_ledger_blocks(&mut engine, ledger, &registry);
-    engine.register(Box::new(foundry_blocks::blocks::ExecutePlan::new(
-        agent.clone(),
-        registry.clone(),
-    )));
+    engine.register(Box::new(execute_plan(agent.clone(), registry.clone(), ledger)));
     engine.register(Box::new(foundry_blocks::blocks::ReviewTask::new(agent, registry.clone())));
-    engine.register(Box::new(foundry_blocks::blocks::FinalizeTask::new(registry)));
+    engine.register(Box::new(finalize_task(registry, ledger)));
     engine
 }
 

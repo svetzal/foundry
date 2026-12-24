@@ -9,6 +9,7 @@ use serde_json::Value;
 
 // `AuditResult` and `Vulnerability` are part of the SDK gateway contract.
 // Re-exported here so the existing `crate::scanner::…` paths keep resolving.
+use foundry_sdk::gateway::ShellGateway;
 pub use foundry_sdk::gateway::{AuditResult, Vulnerability};
 use foundry_sdk::supply_chain::{AllowDecision, SupplyChainAllowlist};
 
@@ -69,6 +70,17 @@ enum AuditPlan {
 /// When an audit tool is not installed or returns a non-vulnerability failure,
 /// the error is captured in [`AuditResult::error`] and `Ok` is returned.
 pub async fn run_audit(path: &Path, stack: &Stack) -> Result<AuditResult> {
+    run_audit_with(&crate::gateway::ProcessShellGateway, SystemTime::now, path, stack).await
+}
+
+/// [`run_audit`], running every audit tool through `shell` and telling fresh
+/// reports from stale ones by `clock`.
+async fn run_audit_with(
+    shell: &dyn ShellGateway,
+    clock: fn() -> SystemTime,
+    path: &Path,
+    stack: &Stack,
+) -> Result<AuditResult> {
     if !has_dependency_manifest(path) {
         tracing::info!(path = %path.display(), "no dependency manifests; nothing to audit");
         return Ok(AuditResult {
@@ -80,7 +92,7 @@ pub async fn run_audit(path: &Path, stack: &Stack) -> Result<AuditResult> {
     let single = targets.len() == 1;
     let mut results = Vec::with_capacity(targets.len());
     for target in &targets {
-        let result = run_stack_audit(&target.dir, &target.stack).await?;
+        let result = run_stack_audit(shell, clock, &target.dir, &target.stack).await?;
         results.push((target.label(path), result));
     }
     Ok(merge_target_results(results, single))
@@ -305,7 +317,12 @@ fn merge_target_results(results: Vec<(String, AuditResult)>, single: bool) -> Au
 }
 
 /// Audit one ecosystem in one directory with the stack's own tool.
-async fn run_stack_audit(path: &Path, stack: &Stack) -> Result<AuditResult> {
+async fn run_stack_audit(
+    shell: &dyn ShellGateway,
+    clock: fn() -> SystemTime,
+    path: &Path,
+    stack: &Stack,
+) -> Result<AuditResult> {
     match audit_plan(path, stack) {
         AuditPlan::NotAudited => {
             tracing::info!("no standard audit tool for C++ projects");
@@ -322,12 +339,10 @@ async fn run_stack_audit(path: &Path, stack: &Stack) -> Result<AuditResult> {
         }
         AuditPlan::Stdout { command, args } => {
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            Ok(
-                run_stdout_audit(path, stack, &command, &args, |out| {
-                    parse_audit_output(stack, out)
-                })
-                .await,
-            )
+            Ok(run_stdout_audit(shell, path, stack, &command, &args, |out| {
+                parse_audit_output(stack, out)
+            })
+            .await)
         }
         AuditPlan::Osv { lockfile } => {
             let args = [
@@ -338,7 +353,7 @@ async fn run_stack_audit(path: &Path, stack: &Stack) -> Result<AuditResult> {
                 "--lockfile",
                 lockfile.as_str(),
             ];
-            Ok(run_stdout_audit(path, stack, "osv-scanner", &args, parse_osv_scanner).await)
+            Ok(run_stdout_audit(shell, path, stack, "osv-scanner", &args, parse_osv_scanner).await)
         }
         AuditPlan::MixProjects { dirs } => {
             let (command, args) = audit_command(stack);
@@ -354,11 +369,11 @@ async fn run_stack_audit(path: &Path, stack: &Stack) -> Result<AuditResult> {
                 // A lockfile that moved ahead of deps/ makes `mix deps.audit`
                 // refuse to run ("lock mismatch"). Fetch the locked versions
                 // first, in the same environment the audit runs in.
-                if let Some(error) = mix_deps_get(dir, &rel).await {
+                if let Some(error) = mix_deps_get(shell, dir, &rel).await {
                     fetch_errors.push(error);
                     continue;
                 }
-                runs.push((rel, crate::shell::run(dir, command, &args, None, None).await));
+                runs.push((rel, shell.run(dir, command, &args, None, None).await));
             }
             let mut result = merge_mix_runs(runs);
             if !fetch_errors.is_empty() {
@@ -378,8 +393,8 @@ async fn run_stack_audit(path: &Path, stack: &Stack) -> Result<AuditResult> {
             min_cvss,
         } => {
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            let started = SystemTime::now();
-            let result = match crate::shell::run(path, &command, &args, None, Some(timeout)).await {
+            let started = clock();
+            let result = match shell.run(path, &command, &args, None, Some(timeout)).await {
                 Ok(output) => output,
                 Err(e) => return Ok(spawn_failure(stack, &e)),
             };
@@ -490,12 +505,8 @@ const MIX_DEPS_GET_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 /// Run `mix deps.get` in a Mix project. `None` on success; otherwise the
 /// reason, naming the project, for the scan's error.
-async fn mix_deps_get(dir: &Path, rel: &str) -> Option<String> {
-    mix_deps_get_with(dir, rel, "mix").await
-}
-
-async fn mix_deps_get_with(dir: &Path, rel: &str, mix: &str) -> Option<String> {
-    match crate::shell::run(dir, mix, &["deps.get"], None, Some(MIX_DEPS_GET_TIMEOUT)).await {
+async fn mix_deps_get(shell: &dyn ShellGateway, dir: &Path, rel: &str) -> Option<String> {
+    match shell.run(dir, "mix", &["deps.get"], None, Some(MIX_DEPS_GET_TIMEOUT)).await {
         Ok(r) if r.success => None,
         Ok(r) => {
             let detail = format!("{}\n{}", r.stdout.trim(), r.stderr.trim());
@@ -511,13 +522,14 @@ async fn mix_deps_get_with(dir: &Path, rel: &str, mix: &str) -> Option<String> {
 
 /// Run an audit tool that prints its JSON report on stdout, and parse it.
 async fn run_stdout_audit(
+    shell: &dyn ShellGateway,
     path: &Path,
     stack: &Stack,
     command: &str,
     args: &[&str],
     parse: impl Fn(&str) -> AuditResult,
 ) -> AuditResult {
-    let result = match crate::shell::run(path, command, args, None, None).await {
+    let result = match shell.run(path, command, args, None, None).await {
         Ok(output) => output,
         Err(e) => return spawn_failure(stack, &e),
     };
@@ -1675,7 +1687,20 @@ pub fn acceptance_note(triage: &FindingTriage<'_>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use foundry_sdk::gateway::CommandResult;
+    use foundry_sdk::gateway::fakes::{FakeShellGateway, exited, printed};
+    use foundry_sdk::test_support::MemoryDir;
+
     use super::*;
+
+    const HOUR: Duration = Duration::from_secs(60 * 60);
+
+    /// When every audit in these tests starts.
+    fn run_start() -> SystemTime {
+        SystemTime::UNIX_EPOCH + 24 * HOUR
+    }
 
     // --- Command selection ---
 
@@ -1698,7 +1723,7 @@ mod tests {
         // No `.venv/bin/pip-audit` under the path → a clean, informative error
         // (not a spawn failure, and never an `Err`). Project tooling lives in
         // the project's own environment.
-        let dir = foundry_sdk::test_support::MemoryDir::new();
+        let dir = MemoryDir::new();
         touch(dir.path(), "pyproject.toml");
         let result = run_audit(dir.path(), &Stack::Python).await.unwrap();
         assert!(result.vulnerabilities.is_empty());
@@ -1729,7 +1754,7 @@ mod tests {
 
     #[test]
     fn mix_projects_at_the_root() {
-        let dir = foundry_sdk::test_support::MemoryDir::new();
+        let dir = MemoryDir::new();
         write(dir.path(), "mix.exs", MIX_WITH_AUDIT);
         assert_eq!(mix_audit_projects(dir.path()), [dir.path().to_path_buf()]);
     }
@@ -1738,7 +1763,7 @@ mod tests {
     fn mix_projects_in_a_repo_without_a_root_mix_exs() {
         // The bedrock layout: apps/bedrock and vendor/roost opt into mix_audit;
         // apps/workshop_executive, a prototype and fixtures do not.
-        let dir = foundry_sdk::test_support::MemoryDir::new();
+        let dir = MemoryDir::new();
         write(dir.path(), "apps/bedrock/mix.exs", MIX_WITH_AUDIT);
         write(dir.path(), "apps/workshop_executive/mix.exs", MIX_WITHOUT_AUDIT);
         write(dir.path(), "vendor/roost/mix.exs", MIX_WITH_AUDIT);
@@ -1756,7 +1781,7 @@ mod tests {
 
     #[test]
     fn mix_projects_never_come_from_dependency_or_build_trees() {
-        let dir = foundry_sdk::test_support::MemoryDir::new();
+        let dir = MemoryDir::new();
         write(dir.path(), "mix.exs", MIX_WITH_AUDIT);
         write(dir.path(), "deps/some_lib/mix.exs", MIX_WITH_AUDIT);
         write(dir.path(), "_build/dev/lib/x/mix.exs", MIX_WITH_AUDIT);
@@ -1768,7 +1793,7 @@ mod tests {
 
     #[test]
     fn a_commented_out_mix_audit_does_not_count() {
-        let dir = foundry_sdk::test_support::MemoryDir::new();
+        let dir = MemoryDir::new();
         write(dir.path(), "mix.exs", "# {:mix_audit, \"~> 2.1\"}\n");
         assert!(
             mix_audit_projects(dir.path()).is_empty(),
@@ -1779,7 +1804,7 @@ mod tests {
 
     #[tokio::test]
     async fn elixir_without_any_mix_audit_project_is_not_scanned() {
-        let dir = foundry_sdk::test_support::MemoryDir::new();
+        let dir = MemoryDir::new();
         write(dir.path(), "mix.exs", MIX_WITHOUT_AUDIT);
         let result = run_audit(dir.path(), &Stack::Elixir).await.unwrap();
         assert!(
@@ -1993,7 +2018,7 @@ mod tests {
 
     #[test]
     fn python_plan_skips_the_projects_own_editable_install() {
-        let dir = foundry_sdk::test_support::MemoryDir::new();
+        let dir = MemoryDir::new();
         foundry_sdk::files::create_dir_all(dir.path().join(".venv/bin")).unwrap();
         foundry_sdk::files::write(dir.path().join(".venv/bin/pip-audit"), "").unwrap();
         let AuditPlan::Stdout { args, .. } = audit_plan(dir.path(), &Stack::Python) else {
@@ -2004,22 +2029,63 @@ mod tests {
         assert_eq!(args, ["--skip-editable", "--format=json"]);
     }
 
-    #[cfg(unix)]
+    /// A Python project whose own environment has `pip-audit` installed.
+    fn python_project() -> MemoryDir {
+        let dir = MemoryDir::new();
+        touch(dir.path(), "pyproject.toml");
+        touch(dir.path(), ".venv/bin/pip-audit");
+        dir
+    }
+
     #[tokio::test]
     async fn pip_audit_exit_1_without_a_report_is_a_failure_that_says_why() {
-        let dir = tempfile::tempdir().unwrap();
-        touch(dir.path(), "pyproject.toml");
-        foundry_sdk::files::create_dir_all(dir.path().join(".venv/bin")).unwrap();
-        foundry_sdk::test_support::write_executable(
-            &dir.path().join(".venv/bin/pip-audit"),
-            "#!/bin/sh\necho 'pip_audit._service.interface.ServiceError: 503 Server Error' >&2\nexit 1\n",
-        )
-        .unwrap();
+        let dir = python_project();
+        let shell = FakeShellGateway::always(exited(
+            1,
+            "pip_audit._service.interface.ServiceError: 503 Server Error\n",
+        ));
 
-        let result = run_audit(dir.path(), &Stack::Python).await.unwrap();
+        let result = run_audit_with(shell.as_ref(), run_start, dir.path(), &Stack::Python)
+            .await
+            .unwrap();
 
         let err = result.error.expect("no report is not a clean scan");
         assert!(err.contains("no JSON report") && err.contains("503"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn pip_audit_exit_1_with_a_report_is_its_findings() {
+        let dir = python_project();
+        let shell = FakeShellGateway::always(CommandResult {
+            stdout: r#"{"dependencies": [{"name": "chromadb", "version": "1.5.9", "vulns": [
+                {"id": "PYSEC-2026-311", "fix_versions": [], "aliases": ["CVE-2026-45829"]}
+            ]}], "fixes": []}"#
+                .to_string(),
+            ..exited(1, "Found 1 known vulnerability in 1 package\n")
+        });
+
+        let result = run_audit_with(shell.as_ref(), run_start, dir.path(), &Stack::Python)
+            .await
+            .unwrap();
+
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert_eq!(result.vulnerabilities.len(), 1);
+        let call = &shell.invocations()[0];
+        assert_eq!(call.command, dir.path().join(".venv/bin/pip-audit").to_string_lossy());
+    }
+
+    #[tokio::test]
+    async fn an_audit_tool_that_cannot_run_is_not_a_clean_scan() {
+        let dir = python_project();
+        let shell = FakeShellGateway::answering(|_| {
+            Err(crate::shell::spawn_failed("pip-audit", std::io::ErrorKind::NotFound.into()))
+        });
+
+        let result = run_audit_with(shell.as_ref(), run_start, dir.path(), &Stack::Python)
+            .await
+            .unwrap();
+
+        assert!(result.error.is_some_and(|e| e.contains("failed to spawn command: pip-audit")));
     }
 
     #[test]
@@ -2334,7 +2400,7 @@ mod tests {
 
     #[tokio::test]
     async fn swift_with_package_resolved_reports_unavailable_without_running_a_command() {
-        let dir = foundry_sdk::test_support::MemoryDir::new();
+        let dir = MemoryDir::new();
         touch(dir.path(), "Package.swift");
         touch(dir.path(), "Package.resolved");
         assert!(matches!(
@@ -2355,7 +2421,7 @@ mod tests {
 
     #[tokio::test]
     async fn swift_without_package_resolved_is_not_scanned() {
-        let dir = foundry_sdk::test_support::MemoryDir::new();
+        let dir = MemoryDir::new();
         touch(dir.path(), "Package.swift");
         let result = run_audit(dir.path(), &Stack::Swift).await.unwrap();
         assert!(result.vulnerabilities.is_empty());
@@ -2499,7 +2565,7 @@ mod tests {
 
     #[test]
     fn kotlin_plan_runs_project_gradle_wrapper_with_long_timeout() {
-        let dir = foundry_sdk::test_support::MemoryDir::new();
+        let dir = MemoryDir::new();
         foundry_sdk::files::write(dir.path().join("gradlew"), "").unwrap();
         let plan = audit_plan(dir.path(), &Stack::Kotlin);
         let AuditPlan::ReportFile {
@@ -2539,7 +2605,7 @@ mod tests {
 
     #[tokio::test]
     async fn kotlin_without_gradle_wrapper_is_not_scanned() {
-        let dir = foundry_sdk::test_support::MemoryDir::new();
+        let dir = MemoryDir::new();
         touch(dir.path(), "build.gradle.kts");
         let result = run_audit(dir.path(), &Stack::Kotlin).await.unwrap();
         assert!(result.vulnerabilities.is_empty());
@@ -2556,15 +2622,27 @@ mod tests {
         assert!(!is_audit_vuln_exit_code(&Stack::Kotlin, 2));
     }
 
-    /// A stand-in `gradlew` that runs `body` as a shell script. The real
-    /// wrapper is a shell script too, so this exercises the same spawn path.
-    #[cfg(unix)]
-    fn fake_gradlew(dir: &Path, body: &str) {
-        foundry_sdk::test_support::write_executable(
-            &dir.join("gradlew"),
-            &format!("#!/bin/sh\n{body}\n"),
-        )
-        .unwrap();
+    /// A Kotlin project with its Gradle wrapper.
+    fn gradle_project() -> MemoryDir {
+        let dir = MemoryDir::new();
+        touch(dir.path(), "gradlew");
+        dir
+    }
+
+    /// The project's Gradle wrapper: writes `report` when given one, as
+    /// `(path in the project, contents)`, then finishes with `result`.
+    fn gradlew(
+        report: Option<(&'static str, &'static str)>,
+        result: CommandResult,
+    ) -> Arc<FakeShellGateway> {
+        FakeShellGateway::answering(move |call| {
+            let dir = Path::new(&call.working_dir);
+            assert_eq!(Path::new(&call.command), dir.join("gradlew"));
+            if let Some((rel, contents)) = report {
+                report_at(dir, rel, contents, run_start() + Duration::from_secs(60));
+            }
+            Ok(result.clone())
+        })
     }
 
     const DEPENDENCY_CHECK_ONE_FINDING: &str = r#"{
@@ -2579,41 +2657,35 @@ mod tests {
       ]
     }"#;
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn kotlin_fresh_report_after_exit_1_is_parsed_as_findings() {
-        let dir = tempfile::tempdir().unwrap();
-        let report_dir = dir.path().join("build/reports");
-        foundry_sdk::files::create_dir_all(&report_dir).unwrap();
-        foundry_sdk::files::write(dir.path().join("report.json"), DEPENDENCY_CHECK_ONE_FINDING)
-            .unwrap();
+        let dir = gradle_project();
         // Writes the report, then fails the build as failBuildOnCVSS does.
-        fake_gradlew(
-            dir.path(),
-            "cp report.json build/reports/dependency-check-report.json\necho 'BUILD FAILED' >&2\nexit 1",
+        let shell = gradlew(
+            Some((LEGACY_REPORT, DEPENDENCY_CHECK_ONE_FINDING)),
+            exited(1, "BUILD FAILED\n"),
         );
 
-        let result = run_audit(dir.path(), &Stack::Kotlin).await.unwrap();
+        let result = run_audit_with(shell.as_ref(), run_start, dir.path(), &Stack::Kotlin)
+            .await
+            .unwrap();
 
         assert!(result.error.is_none(), "{:?}", result.error);
         assert_eq!(result.vulnerabilities.len(), 1);
         assert_eq!(result.vulnerabilities[0].cve.as_deref(), Some("CVE-2026-53914"));
+        assert_eq!(shell.invocations()[0].timeout, Some(KOTLIN_AUDIT_TIMEOUT));
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn kotlin_exit_1_with_only_a_stale_report_is_a_failure() {
-        let dir = tempfile::tempdir().unwrap();
-        let report_dir = dir.path().join("build/reports");
-        foundry_sdk::files::create_dir_all(&report_dir).unwrap();
-        let report = report_dir.join("dependency-check-report.json");
-        foundry_sdk::files::write(&report, DEPENDENCY_CHECK_ONE_FINDING).unwrap();
-        let old = SystemTime::now() - Duration::from_secs(3600);
-        foundry_sdk::test_support::set_modified(&report, old).unwrap();
+        let dir = gradle_project();
+        report_at(dir.path(), LEGACY_REPORT, DEPENDENCY_CHECK_ONE_FINDING, run_start() - HOUR);
         // A broken build: exits 1 and never reaches the scan.
-        fake_gradlew(dir.path(), "echo 'Could not resolve plugin' >&2\nexit 1");
+        let shell = gradlew(None, exited(1, "Could not resolve plugin\n"));
 
-        let result = run_audit(dir.path(), &Stack::Kotlin).await.unwrap();
+        let result = run_audit_with(shell.as_ref(), run_start, dir.path(), &Stack::Kotlin)
+            .await
+            .unwrap();
 
         assert!(result.vulnerabilities.is_empty(), "stale findings must not be reported");
         let err = result.error.expect("a stale report is not a scan");
@@ -2621,26 +2693,48 @@ mod tests {
         assert!(err.contains("Could not resolve plugin"), "stderr carried through: {err}");
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn kotlin_clean_exit_without_report_is_a_failure() {
-        let dir = tempfile::tempdir().unwrap();
-        fake_gradlew(dir.path(), "exit 0");
+        let dir = gradle_project();
+        let shell = gradlew(None, exited(0, ""));
 
-        let result = run_audit(dir.path(), &Stack::Kotlin).await.unwrap();
+        let result = run_audit_with(shell.as_ref(), run_start, dir.path(), &Stack::Kotlin)
+            .await
+            .unwrap();
 
         assert!(result.error.is_some(), "exit 0 without a report is not a clean scan");
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn kotlin_other_exit_codes_are_failures() {
+        let dir = gradle_project();
+        let shell =
+            gradlew(Some((LEGACY_REPORT, DEPENDENCY_CHECK_ONE_FINDING)), exited(2, "no such task"));
+
+        let result = run_audit_with(shell.as_ref(), run_start, dir.path(), &Stack::Kotlin)
+            .await
+            .unwrap();
+
+        assert!(result.error.as_deref().is_some_and(|e| e.contains("exit 2")));
+        assert!(result.vulnerabilities.is_empty());
+    }
+
+    /// The freshness rule against file times a real child process leaves.
+    #[tokio::test]
+    #[ignore = "integration: spawns processes"]
+    async fn a_report_written_by_a_real_gradle_wrapper_is_fresh() {
         let dir = tempfile::tempdir().unwrap();
-        fake_gradlew(dir.path(), "exit 2");
+        std::fs::write(dir.path().join("report.json"), DEPENDENCY_CHECK_ONE_FINDING).unwrap();
+        foundry_sdk::test_support::write_executable(
+            &dir.path().join("gradlew"),
+            "#!/bin/sh\nmkdir -p build/reports\ncat report.json > build/reports/dependency-check-report.json\nexit 1\n",
+        )
+        .unwrap();
 
         let result = run_audit(dir.path(), &Stack::Kotlin).await.unwrap();
 
-        assert!(result.error.as_deref().is_some_and(|e| e.contains("exit 2")));
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert_eq!(result.vulnerabilities.len(), 1);
     }
 
     /// Write `contents` at `rel` under `dir` with the given modification time.
@@ -2656,9 +2750,9 @@ mod tests {
 
     #[test]
     fn fresh_report_found_in_the_dependency_check_13_subdirectory() {
-        let dir = foundry_sdk::test_support::MemoryDir::new();
-        let started = SystemTime::now() - Duration::from_secs(60);
-        report_at(dir.path(), DC13_REPORT, "dc13", SystemTime::now());
+        let dir = MemoryDir::new();
+        let started = run_start();
+        report_at(dir.path(), DC13_REPORT, "dc13", started + Duration::from_secs(60));
         let reports = [dir.path().join(LEGACY_REPORT), dir.path().join(DC13_REPORT)];
 
         assert_eq!(read_newest_fresh_report(&reports, started).as_deref(), Some("dc13"));
@@ -2666,9 +2760,9 @@ mod tests {
 
     #[test]
     fn fresh_report_found_in_the_legacy_location() {
-        let dir = foundry_sdk::test_support::MemoryDir::new();
-        let started = SystemTime::now() - Duration::from_secs(60);
-        report_at(dir.path(), LEGACY_REPORT, "legacy", SystemTime::now());
+        let dir = MemoryDir::new();
+        let started = run_start();
+        report_at(dir.path(), LEGACY_REPORT, "legacy", started + Duration::from_secs(60));
         let reports = [dir.path().join(LEGACY_REPORT), dir.path().join(DC13_REPORT)];
 
         assert_eq!(read_newest_fresh_report(&reports, started).as_deref(), Some("legacy"));
@@ -2676,8 +2770,8 @@ mod tests {
 
     #[test]
     fn newest_fresh_report_wins_when_both_layouts_exist() {
-        let dir = foundry_sdk::test_support::MemoryDir::new();
-        let now = SystemTime::now();
+        let dir = MemoryDir::new();
+        let now = run_start();
         let started = now - Duration::from_secs(60);
         report_at(dir.path(), LEGACY_REPORT, "older", now - Duration::from_secs(30));
         report_at(dir.path(), DC13_REPORT, "newer", now);
@@ -2688,8 +2782,8 @@ mod tests {
 
     #[test]
     fn a_stale_report_never_beats_a_fresh_one() {
-        let dir = foundry_sdk::test_support::MemoryDir::new();
-        let now = SystemTime::now();
+        let dir = MemoryDir::new();
+        let now = run_start();
         let started = now - Duration::from_secs(60);
         report_at(dir.path(), LEGACY_REPORT, "stale", now - Duration::from_secs(3600));
         report_at(dir.path(), DC13_REPORT, "fresh", now);
@@ -2700,8 +2794,8 @@ mod tests {
 
     #[test]
     fn no_report_when_neither_location_is_fresh() {
-        let dir = foundry_sdk::test_support::MemoryDir::new();
-        let now = SystemTime::now();
+        let dir = MemoryDir::new();
+        let now = run_start();
         let started = now - Duration::from_secs(60);
         report_at(dir.path(), LEGACY_REPORT, "stale", now - Duration::from_secs(3600));
         report_at(dir.path(), DC13_REPORT, "stale", now - Duration::from_secs(7200));
@@ -2710,20 +2804,16 @@ mod tests {
         assert_eq!(read_newest_fresh_report(&reports, started), None);
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn kotlin_clean_exit_with_a_dependency_check_13_report_is_parsed() {
         // The mojentic-kt case: Dependency-Check 13 exits 0 and writes into
         // build/reports/dependency-check/.
-        let dir = tempfile::tempdir().unwrap();
-        foundry_sdk::files::write(dir.path().join("report.json"), DEPENDENCY_CHECK_ONE_FINDING)
-            .unwrap();
-        fake_gradlew(
-            dir.path(),
-            "mkdir -p build/reports/dependency-check\ncp report.json build/reports/dependency-check/dependency-check-report.json\nexit 0",
-        );
+        let dir = gradle_project();
+        let shell = gradlew(Some((DC13_REPORT, DEPENDENCY_CHECK_ONE_FINDING)), exited(0, ""));
 
-        let result = run_audit(dir.path(), &Stack::Kotlin).await.unwrap();
+        let result = run_audit_with(shell.as_ref(), run_start, dir.path(), &Stack::Kotlin)
+            .await
+            .unwrap();
 
         assert!(result.error.is_none(), "{:?}", result.error);
         assert_eq!(result.vulnerabilities.len(), 1);
@@ -2733,7 +2823,7 @@ mod tests {
 
     #[test]
     fn fail_build_threshold_read_from_kotlin_dsl() {
-        let dir = foundry_sdk::test_support::MemoryDir::new();
+        let dir = MemoryDir::new();
         foundry_sdk::files::write(
             dir.path().join("build.gradle.kts"),
             "dependencyCheck {\n    failBuildOnCVSS = 7.0f\n    formats = listOf(\"JSON\")\n}\n",
@@ -2744,7 +2834,7 @@ mod tests {
 
     #[test]
     fn fail_build_threshold_read_from_groovy_dsl() {
-        let dir = foundry_sdk::test_support::MemoryDir::new();
+        let dir = MemoryDir::new();
         foundry_sdk::files::write(
             dir.path().join("build.gradle"),
             "dependencyCheck {\n  failBuildOnCVSS 8\n}\n",
@@ -2755,7 +2845,7 @@ mod tests {
 
     #[test]
     fn fail_build_threshold_absent_or_not_a_literal_is_none() {
-        let dir = foundry_sdk::test_support::MemoryDir::new();
+        let dir = MemoryDir::new();
         assert_eq!(fail_build_on_cvss(dir.path()), None, "no build file");
         foundry_sdk::files::write(dir.path().join("build.gradle.kts"), "dependencyCheck { }\n")
             .unwrap();
@@ -2800,27 +2890,24 @@ mod tests {
         assert_eq!(result.vulnerabilities.len(), 4);
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn kotlin_scan_with_only_sub_threshold_findings_is_clean() {
         // mojentic-kt on 2026-09-24: exit 0, 22 MEDIUM findings, failBuildOnCVSS = 7.0.
-        let dir = tempfile::tempdir().unwrap();
-        foundry_sdk::files::write(
-            dir.path().join("build.gradle.kts"),
-            "dependencyCheck {\n    failBuildOnCVSS = 7.0f\n}\n",
-        )
-        .unwrap();
-        let report = r#"{"dependencies": [{"fileName": "kotlin-stdlib-2.0.21.jar",
+        const REPORT: &str = r#"{"dependencies": [{"fileName": "kotlin-stdlib-2.0.21.jar",
             "packages": [{"id": "pkg:maven/org.jetbrains.kotlin/kotlin-stdlib@2.0.21"}],
             "vulnerabilities": [{"name": "CVE-2020-29582", "severity": "MEDIUM", "cvssv3": {"baseScore": 5.3}}],
             "suppressedVulnerabilities": [{"name": "CVE-2026-53914", "severity": "CRITICAL", "cvssv3": {"baseScore": 9.8}}]}]}"#;
-        foundry_sdk::files::write(dir.path().join("report.json"), report).unwrap();
-        fake_gradlew(
+        let dir = gradle_project();
+        write(
             dir.path(),
-            "mkdir -p build/reports/dependency-check\ncp report.json build/reports/dependency-check/dependency-check-report.json\nexit 0",
+            "build.gradle.kts",
+            "dependencyCheck {\n    failBuildOnCVSS = 7.0f\n}\n",
         );
+        let shell = gradlew(Some((DC13_REPORT, REPORT)), exited(0, ""));
 
-        let result = run_audit(dir.path(), &Stack::Kotlin).await.unwrap();
+        let result = run_audit_with(shell.as_ref(), run_start, dir.path(), &Stack::Kotlin)
+            .await
+            .unwrap();
 
         assert!(result.error.is_none(), "{:?}", result.error);
         assert!(result.vulnerabilities.is_empty(), "{:?}", result.vulnerabilities);
@@ -2882,7 +2969,7 @@ mod tests {
 
     #[test]
     fn cpp_is_explicitly_not_audited() {
-        let dir = foundry_sdk::test_support::MemoryDir::new();
+        let dir = MemoryDir::new();
         assert_eq!(audit_plan(dir.path(), &Stack::Cpp), AuditPlan::NotAudited);
     }
 
@@ -3062,7 +3149,7 @@ mod tests {
     #[test]
     fn a_monorepo_audits_every_ecosystem_and_lockfile_it_holds() {
         // The epilogue-tracker layout.
-        let dir = foundry_sdk::test_support::MemoryDir::new();
+        let dir = MemoryDir::new();
         touch(dir.path(), "apps/cli/Cargo.lock");
         touch(dir.path(), "apps/web/mix.lock");
         touch(dir.path(), "apps/web/assets/package-lock.json");
@@ -3088,7 +3175,7 @@ mod tests {
 
     #[test]
     fn linguist_vendored_paths_are_not_walked() {
-        let dir = foundry_sdk::test_support::MemoryDir::new();
+        let dir = MemoryDir::new();
         touch(dir.path(), "Cargo.lock");
         touch(dir.path(), "libs/forked/Cargo.lock");
         foundry_sdk::files::write(
@@ -3101,7 +3188,7 @@ mod tests {
 
     #[test]
     fn the_registered_stack_is_audited_even_without_a_lockfile() {
-        let dir = foundry_sdk::test_support::MemoryDir::new();
+        let dir = MemoryDir::new();
         assert_eq!(target_labels(dir.path(), &Stack::Rust), [". (rust)"]);
         touch(dir.path(), "bun.lock");
         assert_eq!(target_labels(dir.path(), &Stack::Rust), [". (typescript)", ". (rust)"]);
@@ -3110,7 +3197,7 @@ mod tests {
 
     #[test]
     fn javascript_lockfiles_choose_the_tool() {
-        let dir = foundry_sdk::test_support::MemoryDir::new();
+        let dir = MemoryDir::new();
         assert!(
             matches!(javascript_plan(dir.path()), AuditPlan::Unavailable(m) if m.contains("no JavaScript lockfile"))
         );
@@ -3171,21 +3258,31 @@ mod tests {
         assert_eq!(merged.error.as_deref(), Some("Couldn't load Cargo.lock"));
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_failed_mix_deps_get_is_reported_and_names_the_project() {
-        // A `mix` on PATH that fails `deps.get` the way a lock mismatch would.
-        let bin = tempfile::tempdir().unwrap();
-        let script = bin.path().join("mix");
-        foundry_sdk::test_support::write_executable(
-            &script,
-            "#!/bin/sh\necho \"lock mismatch: run mix deps.get\" >&2\nexit 1\n",
-        )
-        .unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let error = mix_deps_get_with(dir.path(), "apps/bedrock", script.to_str().unwrap())
+        let dir = MemoryDir::new();
+        write(dir.path(), "apps/bedrock/mix.exs", MIX_WITH_AUDIT);
+        write(dir.path(), "apps/roost/mix.exs", MIX_WITH_AUDIT);
+        let shell = FakeShellGateway::answering(|call| {
+            assert_eq!(call.command, "mix");
+            match call.args().as_slice() {
+                ["deps.get"] if call.working_dir.ends_with("apps/bedrock") => {
+                    Ok(exited(1, "lock mismatch: run mix deps.get\n"))
+                }
+                ["deps.get"] => Ok(printed("")),
+                ["deps.audit", "--format=json"] => {
+                    assert!(call.working_dir.ends_with("apps/roost"), "{call:?}");
+                    Ok(printed(MIX_AUDIT_CLEAN))
+                }
+                other => panic!("unexpected mix {other:?}"),
+            }
+        });
+
+        let result = run_stack_audit(shell.as_ref(), run_start, dir.path(), &Stack::Elixir)
             .await
             .unwrap();
+
+        let error = result.error.expect("a partial scan is not clean");
         assert!(error.starts_with("mix deps.get in apps/bedrock failed (exit 1)"), "{error}");
         assert!(error.contains("lock mismatch"), "{error}");
     }
@@ -3193,7 +3290,7 @@ mod tests {
     #[tokio::test]
     async fn a_repository_with_no_manifests_has_nothing_to_audit() {
         // The cloudformation-ort shape: templates and Python tests, no manifest.
-        let dir = foundry_sdk::test_support::MemoryDir::new();
+        let dir = MemoryDir::new();
         touch(dir.path(), "main.yaml");
         touch(dir.path(), "tests/test_templates.py");
         touch(dir.path(), "node_modules/x/package.json");
@@ -3205,7 +3302,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_manifest_without_a_lockfile_is_still_not_scanned() {
-        let dir = foundry_sdk::test_support::MemoryDir::new();
+        let dir = MemoryDir::new();
         touch(dir.path(), "package.json");
         let result = run_audit(dir.path(), &Stack::TypeScript).await.unwrap();
         assert!(!result.nothing_to_audit);
@@ -3214,7 +3311,7 @@ mod tests {
 
     #[test]
     fn requirements_files_count_as_manifests() {
-        let dir = foundry_sdk::test_support::MemoryDir::new();
+        let dir = MemoryDir::new();
         assert!(!has_dependency_manifest(dir.path()));
         touch(dir.path(), "tests/requirements-dev.txt");
         assert!(has_dependency_manifest(dir.path()));

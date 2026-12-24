@@ -298,39 +298,6 @@ mod tests {
         ]
     }
 
-    use crate::blocks::test_helpers::git_repo::git;
-
-    /// Init a repo at `path` on `main` with one commit, pushed to a bare
-    /// `origin` created inside the returned tempdir.
-    fn init_git_repo(path: &std::path::Path) -> tempfile::TempDir {
-        let origin = tempfile::tempdir().unwrap();
-        git(origin.path(), &["init", "--bare", "-b", "main"]);
-        std::process::Command::new("git")
-            .args(["init", "-b", "main"])
-            .current_dir(path)
-            .output()
-            .expect("git init");
-        std::process::Command::new("git")
-            .args(["config", "user.email", "test@example.com"])
-            .current_dir(path)
-            .output()
-            .ok();
-        std::process::Command::new("git")
-            .args(["config", "user.name", "Test"])
-            .current_dir(path)
-            .output()
-            .ok();
-        // Need at least one commit so HEAD resolves to a branch name.
-        std::process::Command::new("git")
-            .args(["commit", "--allow-empty", "-m", "init"])
-            .current_dir(path)
-            .output()
-            .expect("git commit");
-        git(path, &["remote", "add", "origin", &origin.path().to_string_lossy()]);
-        git(path, &["push", "-u", "origin", "main"]);
-        origin
-    }
-
     // -- Metadata tests (no filesystem or git) --
 
     assert_block_meta!(
@@ -574,13 +541,12 @@ mod tests {
         assert!(reason.contains("git rev-parse failed"), "unexpected: {reason}");
     }
 
-    // -- .hone-gates.json tests (uses tempdir) --
+    // -- .hone-gates.json tests (files in memory) --
 
     #[tokio::test]
     async fn missing_gates_still_emits_ok() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let path = dir.path();
-        let _origin = init_git_repo(path);
 
         let registry = make_registry(vec![ProjectEntry {
             name: "test-project".to_string(),
@@ -598,7 +564,8 @@ mod tests {
             audit_exceptions: Vec::new(),
             update_policy: None,
         }]);
-        let block = ValidateProject::new(registry);
+        let shell = FakeShellGateway::sequence(synced_sequence("main"));
+        let block = ValidateProject::with_gateways(registry, shell);
         let trigger = make_trigger("test-project");
 
         let result = block.execute(&trigger).await.expect("should not error");
@@ -613,14 +580,10 @@ mod tests {
 
     #[tokio::test]
     async fn gates_file_present_sets_has_gates_true() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
         let path = dir.path();
-        let _origin = init_git_repo(path);
 
-        // Create and commit the gates file (an untracked file would be a dirty tree).
         foundry_sdk::files::write(path.join(".hone-gates.json"), b"{}").expect("write gates");
-        git(path, &["add", ".hone-gates.json"]);
-        git(path, &["commit", "-m", "gates"]);
 
         let registry = make_registry(vec![ProjectEntry {
             name: "test-project".to_string(),
@@ -638,7 +601,8 @@ mod tests {
             audit_exceptions: Vec::new(),
             update_policy: None,
         }]);
-        let block = ValidateProject::new(registry);
+        let shell = FakeShellGateway::sequence(synced_sequence("main"));
+        let block = ValidateProject::with_gateways(registry, shell);
         let trigger = make_trigger("test-project");
 
         let result = block.execute(&trigger).await.expect("should not error");
@@ -757,31 +721,29 @@ mod tests {
     // -- Checkout sync (real git) --
 
     #[tokio::test]
+    #[ignore = "integration: real git"]
     async fn real_git_behind_checkout_is_fast_forwarded_before_work() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path();
-        let origin = init_git_repo(path);
-
+        use crate::blocks::test_helpers::git_repo::{CleanProcessShellGateway, commit, git, repo};
+        let fixture = repo();
         // Another host pushes two commits to origin.
-        let other = tempfile::tempdir().unwrap();
-        git(other.path(), &["clone", &origin.path().to_string_lossy(), "."]);
-        git(other.path(), &["config", "user.email", "o@example.com"]);
-        git(other.path(), &["config", "user.name", "Other"]);
-        git(other.path(), &["commit", "--allow-empty", "-m", "one"]);
-        git(other.path(), &["commit", "--allow-empty", "-m", "two"]);
-        git(other.path(), &["push", "origin", "main"]);
+        let root = fixture.remote.parent().unwrap();
+        git(root, &["clone", "-q", "origin.git", "other"]);
+        let other = root.join("other");
+        git(&other, &["config", "user.email", "o@example.com"]);
+        git(&other, &["config", "user.name", "Other"]);
+        commit(&other, "one", "1", "one");
+        commit(&other, "two", "2", "two");
+        git(&other, &["push", "-q", "origin", "main"]);
 
-        let block = ValidateProject::new(sync_registry(path));
+        let block = ValidateProject::with_gateways(
+            sync_registry(&fixture.work),
+            Arc::new(CleanProcessShellGateway),
+        );
         let result = block.execute(&make_trigger("my-project")).await.expect("should not error");
 
         assert!(result.success, "{:?}", result.events[0].payload);
         assert_eq!(result.events[0].payload["fast_forwarded"], 2);
-        let head = std::process::Command::new("git")
-            .args(["log", "-1", "--format=%s"])
-            .current_dir(path)
-            .output()
-            .expect("git log");
-        assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), "two");
+        assert_eq!(git(&fixture.work, &["log", "-1", "--format=%s"]), "two");
     }
 
     #[test]

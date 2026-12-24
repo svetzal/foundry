@@ -32,11 +32,10 @@ fn outage_task_engine(
     engine.register(Box::new(foundry_blocks::blocks::DirectPrompt));
     register_ledger_blocks(&mut engine, store_path, &registry);
     engine.register(Box::new(
-        foundry_blocks::blocks::ExecutePlan::new(agent.clone(), registry.clone())
-            .with_sleeper(sleeper),
+        execute_plan(agent.clone(), registry.clone(), store_path).with_sleeper(sleeper),
     ));
     engine.register(Box::new(foundry_blocks::blocks::ReviewTask::new(agent, registry.clone())));
-    engine.register(Box::new(foundry_blocks::blocks::FinalizeTask::new(registry)));
+    engine.register(Box::new(finalize_task(registry, store_path)));
     engine
 }
 

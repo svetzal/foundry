@@ -40,11 +40,13 @@ fn git_ok(cwd: Option<&std::path::Path>, args: &[&str]) -> bool {
     command.status().unwrap().success()
 }
 
+/// The prompt and task chain, keeping its worktrees and bundles under `home`.
 #[allow(clippy::needless_pass_by_value)]
 fn prompt_engine(
     shell: Arc<dyn ShellGateway>,
     agent: Arc<dyn AgentGateway>,
     registry: Arc<RwLock<Registry>>,
+    home: &std::path::Path,
 ) -> Engine {
     let mut engine = Engine::new();
 
@@ -58,7 +60,10 @@ fn prompt_engine(
         agent.clone(),
         registry.clone(),
     )));
-    engine.register(Box::new(foundry_blocks::blocks::FinalizeTask::new(registry.clone())));
+    engine.register(Box::new(
+        foundry_blocks::blocks::FinalizeTask::new(registry.clone())
+            .with_preserved(home.join("preserved")),
+    ));
     // Assessment blocks — should NOT fire for prompt workflow
     engine.register(Box::new(foundry_blocks::blocks::AssessProject::new(
         agent.clone(),
@@ -74,10 +79,10 @@ fn prompt_engine(
     )));
     // Execution blocks use ProcessShellGateway (::new) rather than the fake shell because
     // task_workflow_happy_path relies on real worktree change-detection in an isolated git repo.
-    engine.register(Box::new(foundry_blocks::blocks::ExecutePlan::new(
-        agent.clone(),
-        registry.clone(),
-    )));
+    engine.register(Box::new(
+        foundry_blocks::blocks::ExecutePlan::new(agent.clone(), registry.clone())
+            .with_worktrees(home.join("worktrees")),
+    ));
     // Retry (sinks on RetryRequested)
     engine.register(Box::new(foundry_blocks::blocks::RetryExecution::new(
         agent.clone(),
@@ -99,7 +104,8 @@ fn campaign_engine(
     registry: Arc<RwLock<Registry>>,
     store_path: PathBuf,
 ) -> Engine {
-    let mut engine = prompt_engine(shell.clone(), agent.clone(), registry.clone());
+    let mut engine =
+        prompt_engine(shell.clone(), agent.clone(), registry.clone(), store_path.parent().unwrap());
     engine.register(Box::new(foundry_blocks::blocks::RequestCampaignAdvance));
     let work_items_path = store_path.with_file_name("work_items.json");
     engine.register(Box::new(foundry_blocks::blocks::AdvanceCampaign::new(
@@ -170,7 +176,7 @@ async fn prompt_workflow_happy_path() {
         "HEADLINE: Implement feature\nSUMMARY: Implemented the requested feature.",
     ]);
 
-    let engine = prompt_engine(test_helpers::passing_shell(), agent, registry);
+    let engine = prompt_engine(test_helpers::passing_shell(), agent, registry, dir.path());
 
     let trigger = Event::new(
         EventType::ExecutionRequested,
@@ -280,7 +286,7 @@ async fn task_workflow_happy_path() {
         foundry_blocks::gateway::AgentResponse::success("```json\n{\"verdict\":\"complete\"}\n```"),
     ]);
 
-    let engine = prompt_engine(test_helpers::passing_shell(), agent.clone(), registry);
+    let engine = prompt_engine(test_helpers::passing_shell(), agent.clone(), registry, dir.path());
 
     // The started root, as the pacing scheduler emits it: it names its ledger
     // item, which is what lets the task chain run from it.
@@ -329,7 +335,7 @@ async fn task_workflow_happy_path() {
     assert_ne!(invocations[0].working_dir, checkout);
     assert_eq!(invocations[0].working_dir, invocations[1].working_dir);
     let executor_worktree = PathBuf::from(&invocations[0].working_dir);
-    let project_worktrees = foundry_sdk::paths::worktrees_dir().join("test-project");
+    let project_worktrees = dir.path().join("worktrees/test-project");
     assert_eq!(
         executor_worktree.parent(),
         Some(project_worktrees.as_path()),
@@ -449,7 +455,7 @@ async fn prompt_workflow_charter_failure_stops_chain() {
         test_helpers::registry_with_project("test-project", dir.path().to_str().unwrap());
     let agent = FakeAgentGateway::success();
 
-    let engine = prompt_engine(test_helpers::passing_shell(), agent, registry);
+    let engine = prompt_engine(test_helpers::passing_shell(), agent, registry, dir.path());
 
     let trigger = Event::new(
         EventType::ExecutionRequested,

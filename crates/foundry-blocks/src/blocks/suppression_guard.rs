@@ -392,7 +392,10 @@ pub(crate) fn needs_review(found: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use foundry_sdk::test_support::MemoryDir;
+
     use super::*;
+    use crate::gateway::fakes::{FakeShellGateway, printed};
 
     #[test]
     fn an_untracked_allowlist_reads_as_added_lines() {
@@ -405,10 +408,42 @@ mod tests {
         assert!(found[0].contains("CVE-2026-64941"), "{found:?}");
     }
 
+    /// Git in a checkout whose run started at `start`: `diff` is what is
+    /// committed or edited since, `untracked` what was never added.
+    fn checkout(diff: String, untracked: &'static str) -> std::sync::Arc<FakeShellGateway> {
+        FakeShellGateway::answering(move |call| {
+            Ok(match call.args().as_slice() {
+                ["diff", "-U0", "--no-color", "start"] => printed(diff.clone()),
+                ["ls-files", "--others", "--exclude-standard", "-z"] => printed(untracked),
+                other => panic!("unexpected git {other:?}"),
+            })
+        })
+    }
+
     #[tokio::test]
     async fn an_untracked_suppression_file_is_caught() {
-        let repo = crate::blocks::test_helpers::git_repo::repo();
-        let head = crate::blocks::test_helpers::git_repo::git(&repo.work, &["rev-parse", "HEAD"]);
+        let dir = MemoryDir::new();
+        foundry_sdk::files::write(
+            dir.path().join(".supply-chain-allow.json"),
+            "[{\"cve\": \"CVE-2026-64941\", \"reason\": \"no fix\"}]\n",
+        )
+        .unwrap();
+        let shell = checkout(String::new(), ".supply-chain-allow.json\0");
+
+        let found = run_suppressions(shell.as_ref(), dir.path(), "start", "p", dir.path()).await;
+
+        assert_eq!(found.len(), 1, "an agent that never ran git add is still checked: {found:?}");
+    }
+
+    /// What real Git calls the changes since a commit, both committed and
+    /// never added, must be what the guard reads.
+    #[tokio::test]
+    #[ignore = "integration: real git"]
+    async fn committed_and_untracked_suppressions_are_caught_in_a_real_checkout() {
+        use crate::blocks::test_helpers::git_repo::{CleanProcessShellGateway, commit, git, repo};
+        let repo = repo();
+        let head = git(&repo.work, &["rev-parse", "HEAD"]);
+        commit(&repo.work, "deny.toml", "ignore = [\"RUSTSEC-2026-0007\"]\n", "ignore");
         foundry_sdk::files::write(
             repo.work.join(".supply-chain-allow.json"),
             "[{\"cve\": \"CVE-2026-64941\", \"reason\": \"no fix\"}]\n",
@@ -416,16 +451,11 @@ mod tests {
         .unwrap();
         let events = tempfile::tempdir().unwrap();
 
-        let found = run_suppressions(
-            &crate::blocks::test_helpers::git_repo::CleanProcessShellGateway,
-            &repo.work,
-            &head,
-            "p",
-            events.path(),
-        )
-        .await;
+        let found =
+            run_suppressions(&CleanProcessShellGateway, &repo.work, &head, "p", events.path())
+                .await;
 
-        assert_eq!(found.len(), 1, "an agent that never ran git add is still checked: {found:?}");
+        assert_eq!(found.len(), 2, "{found:?}");
     }
 
     #[test]
@@ -516,27 +546,19 @@ diff --git a/mix.exs b/mix.exs
 
     #[tokio::test]
     async fn a_committed_evidence_log_quoting_a_flag_passes_the_run() {
-        use crate::blocks::test_helpers::git_repo::{CleanProcessShellGateway, commit, git, repo};
-
-        let repo = repo();
-        let head = git(&repo.work, &["rev-parse", "HEAD"]);
-        foundry_sdk::files::create_dir_all(repo.work.join("evidence/cycle-9")).unwrap();
-        commit(
-            &repo.work,
-            "evidence/cycle-9/controller.stdout.log",
-            &quoted_rejection(),
-            "evidence: cycle 9",
-        );
+        let dir = MemoryDir::new();
         foundry_sdk::files::write(
-            repo.work.join("BRIEF.md"),
+            dir.path().join("BRIEF.md"),
             "Never add --ignore-vuln or cargo audit --ignore.\n",
         )
         .unwrap();
-        let events = tempfile::tempdir().unwrap();
+        let committed = added_file_diff(&[(
+            "evidence/cycle-9/controller.stdout.log".to_string(),
+            quoted_rejection(),
+        )]);
+        let shell = checkout(committed, "BRIEF.md\0");
 
-        let found =
-            run_suppressions(&CleanProcessShellGateway, &repo.work, &head, "p", events.path())
-                .await;
+        let found = run_suppressions(shell.as_ref(), dir.path(), "start", "p", dir.path()).await;
 
         assert_eq!(found, Vec::<String>::new());
     }

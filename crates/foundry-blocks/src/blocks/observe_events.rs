@@ -762,7 +762,7 @@ mod tests {
             foundry_sdk::time::UtcDateTime::now() - foundry_sdk::time::days(2);
         store.save(&campaigns).unwrap();
         let block = ObserveEvents::new(home.path().join("intake"), &watermark)
-            .with_disk(vec![], foundry_sdk::disk::DiskThreshold::from_env())
+            .with_disk(vec![], foundry_sdk::disk::DiskThreshold::default())
             .with_initiative_attention(campaigns.clone(), work_items);
         for _ in 0..2 {
             let result = block.execute(&trigger()).await.unwrap();
@@ -948,7 +948,7 @@ mod tests {
         let intake = foundry_sdk::test_support::MemoryDir::new();
         let watermark = intake.path().join("watermark");
         let block = ObserveEvents::new(intake.path(), &watermark)
-            .with_disk(vec![], foundry_sdk::disk::DiskThreshold::from_env());
+            .with_disk(vec![], foundry_sdk::disk::DiskThreshold::default());
         let cause = "agent authentication failed: Failed to authenticate: OAuth session expired";
         let fleet = foundry_sdk::payload::FleetFailure {
             attempted: 31,

@@ -109,7 +109,10 @@ impl GitHookTimeout {
     /// `.hone-gates.json` there. A missing gate file declares no required
     /// gates; an unreadable one is logged and gets the floor.
     pub(crate) fn for_tree(dir: &Path) -> Self {
-        let scale = crate::gate_runner::host_gate_timeout_scale();
+        Self::for_tree_at_scale(dir, crate::gate_runner::host_gate_timeout_scale())
+    }
+
+    fn for_tree_at_scale(dir: &Path, scale: f64) -> Self {
         match crate::gate_file::read_gates(dir) {
             Ok(gates) => Self::derive(
                 gates.iter().filter(|gate| gate.required).map(|gate| gate.timeout),
@@ -322,17 +325,16 @@ mod tests {
             ]}),
         );
 
-        let timeout = GitHookTimeout::for_tree(dir.path());
+        let timeout = GitHookTimeout::for_tree_at_scale(dir.path(), 2.0);
 
-        let scale = crate::gate_runner::host_gate_timeout_scale();
-        assert_eq!(timeout, GitHookTimeout::derive([Some(secs(200)), Some(secs(500))], scale));
+        assert_eq!(timeout, GitHookTimeout::derive([Some(secs(200)), Some(secs(500))], 2.0));
     }
 
     #[test]
     fn a_tree_without_a_gate_file_gets_the_floor() {
         let dir = foundry_sdk::test_support::MemoryDir::new();
 
-        let timeout = GitHookTimeout::for_tree(dir.path());
+        let timeout = GitHookTimeout::for_tree_at_scale(dir.path(), 1.0);
 
         assert_eq!(timeout.limit, GIT_HOOK_TIMEOUT_FLOOR);
         assert_eq!(timeout.required_gates, 0);
@@ -343,7 +345,7 @@ mod tests {
         let dir = foundry_sdk::test_support::MemoryDir::new();
         foundry_sdk::files::write(dir.path().join(".hone-gates.json"), "not json").unwrap();
 
-        let timeout = GitHookTimeout::for_tree(dir.path());
+        let timeout = GitHookTimeout::for_tree_at_scale(dir.path(), 1.0);
 
         assert_eq!(timeout.limit, GIT_HOOK_TIMEOUT_FLOOR);
         assert_eq!(timeout.to_string(), "the 5m floor, because .hone-gates.json could not be read");
@@ -374,24 +376,34 @@ mod tests {
         assert!(message.contains("Hooks are never bypassed"), "{message}");
     }
 
-    /// The detection must work on the error the real gateway builds, through
-    /// the trait object every block holds.
-    #[tokio::test]
-    async fn the_real_shell_gateway_timeout_is_recognised() {
-        let shell: &dyn crate::gateway::ShellGateway = &crate::gateway::ProcessShellGateway;
-        let dir = std::env::temp_dir();
-
-        let timed_out = shell
-            .run(&dir, "sleep", &["60"], None, Some(Duration::from_millis(50)))
+    /// The detection must work on the errors the shell gateway builds, which
+    /// come from [`crate::shell::finish`] and [`crate::shell::spawn_failed`].
+    #[tokio::test(start_paused = true)]
+    async fn only_the_shell_timeout_is_recognised_as_one() {
+        let timed_out = crate::shell::finish("git", secs(300), std::future::pending())
             .await
             .unwrap_err();
-        let spawn_failed = shell
-            .run(&dir, "this_command_does_not_exist_foundry", &[], None, None)
+        let wait_failed = std::future::ready(Err(std::io::Error::other("no child")));
+        let wait_failed = crate::shell::finish("git", secs(300), wait_failed).await.unwrap_err();
+        let spawn_failed = crate::shell::spawn_failed("git", std::io::ErrorKind::NotFound.into());
+
+        assert!(is_shell_timeout(&timed_out), "{timed_out:#}");
+        assert!(!is_shell_timeout(&wait_failed), "{wait_failed:#}");
+        assert!(!is_shell_timeout(&spawn_failed), "{spawn_failed:#}");
+    }
+
+    /// The same detection through the trait object every block holds.
+    #[tokio::test]
+    #[ignore = "integration: spawns processes"]
+    async fn the_real_shell_gateway_timeout_is_recognised() {
+        let shell: &dyn crate::gateway::ShellGateway = &crate::gateway::ProcessShellGateway;
+
+        let timed_out = shell
+            .run(Path::new("/"), "sleep", &["60"], None, Some(Duration::from_millis(50)))
             .await
             .unwrap_err();
 
         assert!(is_shell_timeout(&timed_out), "{timed_out:#}");
-        assert!(!is_shell_timeout(&spawn_failed), "{spawn_failed:#}");
     }
 
     #[test]

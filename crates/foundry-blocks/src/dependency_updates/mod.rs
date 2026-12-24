@@ -582,7 +582,7 @@ impl RegistryVersionSource {
     pub fn new(shell: Arc<dyn ShellGateway>) -> Self {
         Self {
             shell,
-            workdir: std::env::temp_dir(),
+            workdir: std::path::PathBuf::from("/work"),
             cache: Mutex::new(HashMap::new()),
         }
     }

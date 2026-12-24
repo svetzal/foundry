@@ -2,22 +2,79 @@ use super::*;
 use crate::gateway::fakes::{FakeAgentGateway, FakeShellGateway};
 use crate::gateway::{AgentRequest, AgentResponse, CommandResult};
 use foundry_sdk::files::FileProbe as _;
+use foundry_sdk::gateway::fakes::printed;
 use foundry_sdk::initiative::{Finding, FindingKind, FindingSource};
+use foundry_sdk::test_support::MemoryDir;
 use foundry_sdk::throttle::Throttle;
 use foundry_sdk::work_item::{WorkDisposition, WorkItem, WorkItemKind, WorkItemSpec, WorkLane};
+use std::path::Path;
+use std::sync::Mutex;
+
+/// The committed state of the fixture's `sample` checkout: one tracked file,
+/// `contract.rs`, on `main`. Git questions about it are answered from memory;
+/// the working tree is compared with this commit, so an edit shows as a diff.
+pub(super) struct Trunk {
+    pub(super) commit: String,
+    pub(super) contract: String,
+}
+impl Trunk {
+    /// Commit `contract` as the new trunk tip and check it out in `root`.
+    pub(super) fn advance(&mut self, root: &Path, contract: &str) {
+        foundry_sdk::files::write(root.join("contract.rs"), contract).unwrap();
+        self.commit = format!("commit of {contract}");
+        self.contract = contract.to_owned();
+    }
+
+    pub(super) fn git(&self, root: &Path, args: &[&str]) -> CommandResult {
+        let edited =
+            foundry_sdk::files::read_to_string(root.join("contract.rs")).unwrap() != self.contract;
+        printed(match args {
+            [
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                "refs/heads/main",
+            ]
+            | ["rev-parse", "--verify", "HEAD"] => format!("{}\n", self.commit),
+            ["status", "--porcelain", "--untracked-files=all"] if edited => {
+                " M contract.rs\n".to_owned()
+            }
+            ["diff", "HEAD", "--"] if edited => "-contract.rs differs\n".to_owned(),
+            ["status", "--porcelain", "--untracked-files=all"] | ["diff", "HEAD", "--"] => {
+                String::new()
+            }
+            ["log", "-8", "--oneline", "refs/heads/main", "--"] => {
+                format!("{} Sandbox contract\n", self.commit)
+            }
+            other => panic!("unexpected git {other:?}"),
+        })
+    }
+}
 
 pub(super) struct Fixture {
-    pub(super) temp: tempfile::TempDir,
+    pub(super) root: PathBuf,
+    /// Keeps `root` in existence.
+    _directory: Box<dyn std::any::Any>,
+    pub(super) trunk: Arc<Mutex<Trunk>>,
     pub(super) store: PathBuf,
     pub(super) ledger: PathBuf,
     pub(super) registry: Arc<RwLock<Registry>>,
 }
 impl Fixture {
+    /// A fixture whose store, ledger and checkout exist only in memory.
     pub(super) fn new() -> Self {
-        let temp = tempfile::tempdir().unwrap();
-        let store_path = temp.path().join("campaigns.json");
-        let ledger = temp.path().join("ledger.json");
-        foundry_sdk::files::write(temp.path().join("contract.rs"), "evidence").unwrap();
+        let directory = MemoryDir::new();
+        Self::at(directory.path().to_path_buf(), Box::new(directory))
+    }
+    /// A fixture real processes can read.
+    pub(super) fn on_disk() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        Self::at(directory.path().to_path_buf(), Box::new(directory))
+    }
+    fn at(root: PathBuf, directory: Box<dyn std::any::Any>) -> Self {
+        let store_path = root.join("campaigns.json");
+        let ledger = root.join("ledger.json");
+        foundry_sdk::files::write(root.join("contract.rs"), "evidence").unwrap();
         let mut store = CampaignStore::default();
         for name in ["one", "two"] {
             let campaign = serde_json::from_value(serde_json::json!({"name":name,"project":"sample","mission":"Ship behavior","authorized_by":"Stacey","done_evidence":[{"kind":"review","statement":"works"}]})).unwrap();
@@ -27,9 +84,14 @@ impl Fixture {
         store.add_initiative(initiative, &["sample".into()]).unwrap();
         store.enable_steering("shared").unwrap();
         store.save(&store_path).unwrap();
-        let registry = serde_json::from_value(serde_json::json!({"version":2,"projects":[{"name":"sample","path":temp.path(),"branch":"main","stack":"rust","agent":"rust-craftsperson","repo":"svetzal/sample"}]})).unwrap();
+        let registry = serde_json::from_value(serde_json::json!({"version":2,"projects":[{"name":"sample","path":&root,"branch":"main","stack":"rust","agent":"rust-craftsperson","repo":"svetzal/sample"}]})).unwrap();
         Self {
-            temp,
+            root,
+            _directory: directory,
+            trunk: Arc::new(Mutex::new(Trunk {
+                commit: "first".into(),
+                contract: "evidence".into(),
+            })),
             store: store_path,
             ledger,
             registry: Arc::new(RwLock::new(registry)),
@@ -76,6 +138,23 @@ impl Fixture {
     pub(super) fn trigger_holding_trunks(&self) -> Event {
         self.trigger_reserving(&["sample"])
     }
+    /// The checkout as a shell that knows only read-only Git commands.
+    pub(super) fn git(&self) -> Arc<FakeShellGateway> {
+        let trunk = Arc::clone(&self.trunk);
+        FakeShellGateway::answering(move |call| {
+            assert_eq!(call.command, "git");
+            Ok(trunk.lock().unwrap().git(Path::new(&call.working_dir), &call.args()))
+        })
+    }
+    /// The block that applies a steering decision, reading the same checkout.
+    pub(super) fn apply(&self) -> ApplyInitiativeAction {
+        let trunk = Arc::clone(&self.trunk);
+        ApplyInitiativeAction::new(self.registry.clone(), self.store.clone(), self.ledger.clone())
+            .with_commands(Arc::new(move |root, executable, args| {
+                assert_eq!(executable, "git");
+                Ok(trunk.lock().unwrap().git(root, args))
+            }))
+    }
     pub(super) fn steer(
         &self,
         agent: Arc<dyn AgentGateway>,
@@ -117,11 +196,7 @@ async fn steering_is_read_only_and_records_exact_prompt_once_without_idle_loop()
         .iter()
         .find(|event| event.event_type == EventType::InitiativeActionRequested)
         .unwrap();
-    let apply = ApplyInitiativeAction::new(
-        fixture.registry.clone(),
-        fixture.store.clone(),
-        fixture.ledger.clone(),
-    );
+    let apply = fixture.apply();
     let unexpected = apply.execute(action).await.unwrap().events;
     assert!(
         unexpected.is_empty(),
@@ -376,45 +451,17 @@ fn task_landing_consumes_only_the_shown_findings_and_records_verified_milestones
         store.find_finding(&unseen.id).unwrap().consumed_by
     );
     assert_eq!(store.initiative_view("shared").unwrap().milestones.len(), 2);
-    assert!(fixture.temp.path().present());
-}
-
-fn git_repository(fixture: &Fixture) {
-    let repo = fixture.temp.path().join("registered");
-    foundry_sdk::files::create_dir(&repo).unwrap();
-    foundry_sdk::files::write(repo.join("contract.rs"), "contract v1").unwrap();
-    for args in [
-        vec!["init", "-b", "main"],
-        vec!["add", "contract.rs"],
-        vec![
-            "-c",
-            "user.name=Foundry Test",
-            "-c",
-            "user.email=foundry-test@example.invalid",
-            "commit",
-            "-m",
-            "fixture",
-        ],
-    ] {
-        let output = std::process::Command::new("git")
-            .args(args)
-            .current_dir(&repo)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    }
-    fixture.registry.write().unwrap().projects[0].path = repo.to_string_lossy().into_owned();
+    assert!(fixture.root.present());
 }
 
 #[tokio::test]
 async fn committed_action_rechecks_external_evidence_and_releases_stale_reservation() {
     let fixture = Fixture::new();
-    git_repository(&fixture);
     let agent = FakeAgentGateway::success_with(
         r#"{"action":{"decision":"advance","member":"one"},"audits":[]}"#,
     );
     let result = fixture
-        .steer(agent, Arc::new(crate::gateway::ProcessShellGateway))
+        .steer(agent, fixture.git())
         .execute(&Fixture::trigger(None))
         .await
         .unwrap();
@@ -430,16 +477,9 @@ async fn committed_action_rechecks_external_evidence_and_releases_stale_reservat
             .external_context
             .is_some()
     );
-    foundry_sdk::files::write(
-        fixture.temp.path().join("registered/contract.rs"),
-        "changed after assessment",
-    )
-    .unwrap();
-    let apply = ApplyInitiativeAction::new(
-        fixture.registry.clone(),
-        fixture.store.clone(),
-        fixture.ledger.clone(),
-    );
+    foundry_sdk::files::write(fixture.root.join("contract.rs"), "changed after assessment")
+        .unwrap();
+    let apply = fixture.apply();
     let rejected = apply.execute(action).await.unwrap();
     assert_eq!(rejected.events[0].payload["outcome"], "stale");
     assert!(!rejected.events.iter().any(|event| matches!(
@@ -463,12 +503,11 @@ async fn committed_action_rechecks_external_evidence_and_releases_stale_reservat
 #[tokio::test]
 async fn cleanup_owner_that_arrives_after_steer_refuses_child_and_releases_reservation() {
     let fixture = Fixture::new();
-    git_repository(&fixture);
     let agent = FakeAgentGateway::success_with(
         r#"{"action":{"decision":"advance","member":"one"},"audits":[]}"#,
     );
     let result = fixture
-        .steer(agent, Arc::new(crate::gateway::ProcessShellGateway))
+        .steer(agent, fixture.git())
         .execute(&Fixture::trigger(None))
         .await
         .unwrap();
@@ -502,11 +541,7 @@ async fn cleanup_owner_that_arrives_after_steer_refuses_child_and_releases_reser
     }
     .save(&fixture.ledger)
     .unwrap();
-    let apply = ApplyInitiativeAction::new(
-        fixture.registry.clone(),
-        fixture.store.clone(),
-        fixture.ledger.clone(),
-    );
+    let apply = fixture.apply();
     let rejected = apply.execute(action).await.unwrap();
     assert!(rejected.success, "a busy repository is a guard rejection");
     assert_eq!(rejected.events[0].payload["outcome"], "rejected");
@@ -537,7 +572,6 @@ async fn cleanup_owner_that_arrives_after_steer_refuses_child_and_releases_reser
 #[tokio::test]
 async fn accumulated_broadcast_findings_do_not_strand_a_new_task_action() {
     let fixture = Fixture::new();
-    git_repository(&fixture);
     let mut store = CampaignStore::load(&fixture.store).unwrap();
     for index in 0..12 {
         store
@@ -573,11 +607,7 @@ async fn accumulated_broadcast_findings_do_not_strand_a_new_task_action() {
         Throttle::Full,
         serde_json::json!({"action":action}),
     );
-    let apply = ApplyInitiativeAction::new(
-        fixture.registry.clone(),
-        fixture.store.clone(),
-        fixture.ledger.clone(),
-    );
+    let apply = fixture.apply();
     let result = apply.execute(&event).await.unwrap();
     assert!(result.success, "{}", result.summary);
     let child = &result.events[0];
@@ -631,12 +661,11 @@ async fn accumulated_broadcast_findings_do_not_strand_a_new_task_action() {
 #[tokio::test]
 async fn campaign_advance_action_retains_its_strategic_route() {
     let fixture = Fixture::new();
-    git_repository(&fixture);
     let agent = FakeAgentGateway::success_with(
         r#"{"action":{"decision":"advance","member":"one"},"audits":[]}"#,
     );
     let result = fixture
-        .steer(agent, Arc::new(crate::gateway::ProcessShellGateway))
+        .steer(agent, fixture.git())
         .execute(&Fixture::trigger(None))
         .await
         .unwrap();
@@ -645,11 +674,7 @@ async fn campaign_advance_action_retains_its_strategic_route() {
         .iter()
         .find(|event| event.event_type == EventType::InitiativeActionRequested)
         .unwrap();
-    let apply = ApplyInitiativeAction::new(
-        fixture.registry.clone(),
-        fixture.store.clone(),
-        fixture.ledger.clone(),
-    );
+    let apply = fixture.apply();
     let applied = apply.execute(action).await.unwrap();
     assert!(applied.success, "{}", applied.summary);
     let child = &applied.events[0];
@@ -694,11 +719,7 @@ async fn full_question_budget_advances_unblocked_work_or_waits_once() {
                 action.decision,
                 foundry_sdk::initiative::SteeringDecision::Escalate { .. }
             ));
-            let apply = ApplyInitiativeAction::new(
-                fixture.registry.clone(),
-                fixture.store.clone(),
-                fixture.ledger.clone(),
-            );
+            let apply = fixture.apply();
             let event = result
                 .events
                 .iter()

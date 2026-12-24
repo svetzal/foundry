@@ -245,7 +245,7 @@ fn read_blocker(scratch: &std::path::Path) -> Option<Result<Blocker, String>> {
     let path = scratch.join(BLOCKER_FILE);
     // An unanswerable existence check falls through to the read, which
     // reports the fault as an invalid blocker rather than ignoring it.
-    if matches!(path.try_exists(), Ok(false)) {
+    if absent(&path) {
         return None;
     }
     let parse = || -> anyhow::Result<Blocker> {
@@ -399,6 +399,13 @@ fn validate_probe(
         anyhow::bail!("probe log is missing: {log}");
     }
     Ok(())
+}
+
+/// Whether nothing is at `path`. A path that cannot be examined is not known
+/// to be absent.
+fn absent(path: &std::path::Path) -> bool {
+    foundry_sdk::files::metadata(path)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
 fn task_review_prompt(
@@ -693,9 +700,7 @@ fn failed_session_review(
 /// its scratch `directory`. An existence check that cannot be answered counts as one, so
 /// the proof check reads it and reports the fault.
 fn wrote_early_evidence(directory: &std::path::Path) -> bool {
-    [PROOF_FILE, BLOCKER_FILE]
-        .iter()
-        .any(|file| !matches!(directory.join(file).try_exists(), Ok(false)))
+    [PROOF_FILE, BLOCKER_FILE].iter().any(|file| !absent(&directory.join(file)))
 }
 
 fn settle_without_review(
@@ -924,8 +929,8 @@ mod tests {
         use crate::{blocks::test_helpers, gateway::fakes::FakeAgentGateway};
         use foundry_sdk::task_block::TaskBlock;
         use foundry_sdk::workflow::WorkflowType;
-        let dir = tempfile::tempdir().unwrap();
-        let scratch = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        let scratch = foundry_sdk::test_support::MemoryDir::new();
         for (path, content) in scratch_files {
             foundry_sdk::files::write(scratch.path().join(path), content).unwrap();
         }
@@ -1055,8 +1060,8 @@ mod tests {
     async fn review_campaign_scratch(files: &[(&str, String)]) -> (serde_json::Value, usize) {
         use crate::{blocks::test_helpers, gateway::fakes::FakeAgentGateway};
         use foundry_sdk::{event::EventType, task_block::TaskBlock};
-        let dir = tempfile::tempdir().unwrap();
-        let scratch = tempfile::tempdir().unwrap();
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        let scratch = foundry_sdk::test_support::MemoryDir::new();
         for (path, content) in files {
             let target = scratch.path().join(path);
             foundry_sdk::files::create_dir_all(target.parent().unwrap()).unwrap();
@@ -1133,7 +1138,7 @@ mod tests {
 
     #[test]
     fn standalone_operational_blocker_is_checked_without_requiring_campaign_proof() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = foundry_sdk::test_support::MemoryDir::new();
         let context = LoopContext {
             scratch_dir: Some(directory.path().to_string_lossy().into_owned()),
             ..LoopContext::default()

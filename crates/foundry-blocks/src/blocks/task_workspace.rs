@@ -159,19 +159,21 @@ async fn continuation_trunk(shell: &dyn ShellGateway, repo: &Path, branch: &str)
 /// conflicts is refused with a typed [`ContinuationConflict`] (reachable
 /// through `anyhow::Error::downcast_ref`) and leaves nothing behind.
 ///
+/// The worktree is created under `worktrees`, the Foundry worktrees root.
 /// `workspace_id` names the workspace. Callers derive it from
 /// [`crate::workspace`] — campaign cycles use an id that encodes the campaign
 /// and cycle, so a cancellation can find an orphaned worktree without having
 /// observed the run that created it; everything else uses the run id.
 pub(crate) async fn prepare_task_workspace(
     shell: &dyn ShellGateway,
+    worktrees: &Path,
     entry: &ProjectEntry,
     workspace_id: &str,
     base_ref: Option<&str>,
 ) -> Result<TaskWorkspace> {
-    let (path, _) = task_workspace_paths(&entry.name, workspace_id);
+    let (path, _) = task_workspace_paths(worktrees, &entry.name, workspace_id);
     ensure_disk_room(entry, &path, foundry_sdk::disk::DiskThreshold::from_env())?;
-    prepare_task_workspace_unchecked(shell, entry, workspace_id, base_ref).await
+    prepare_task_workspace_unchecked(shell, worktrees, entry, workspace_id, base_ref).await
 }
 
 /// Refuse to create a worktree on a filesystem that is low on space: a task
@@ -186,7 +188,7 @@ fn ensure_disk_room(
         &[
             PathBuf::from(&entry.path),
             worktree.to_path_buf(),
-            foundry_sdk::paths::foundry_home(),
+            crate::run_home::home(),
         ],
         threshold,
     )
@@ -195,12 +197,13 @@ fn ensure_disk_room(
 
 async fn prepare_task_workspace_unchecked(
     shell: &dyn ShellGateway,
+    worktrees: &Path,
     entry: &ProjectEntry,
     workspace_id: &str,
     base_ref: Option<&str>,
 ) -> Result<TaskWorkspace> {
     let repo = Path::new(&entry.path);
-    let (path, branch) = task_workspace_paths(&entry.name, workspace_id);
+    let (path, branch) = task_workspace_paths(worktrees, &entry.name, workspace_id);
 
     if path.present() {
         bail!("task worktree already exists: {}", path.display());
@@ -467,7 +470,8 @@ mod tests {
         let registry =
             super::super::test_helpers::registry_with_entry(test_entry("foundry", &checkout));
         let finalize =
-            FinalizeTask::with_gateways(registry, std::sync::Arc::new(CleanProcessShellGateway));
+            FinalizeTask::with_gateways(registry, std::sync::Arc::new(CleanProcessShellGateway))
+                .with_preserved(dir.path().join("preserved"));
         let finalized = finalize
             .execute(&task_trigger(
                 "foundry",
@@ -498,6 +502,7 @@ mod tests {
 
         let next = prepare_task_workspace(
             &CleanProcessShellGateway,
+            &dir.path().join("worktrees"),
             &test_entry("foundry", &checkout),
             "evt_123456789abc",
             Some(&landed_ref),
@@ -543,6 +548,7 @@ mod tests {
         let entry = test_entry("foundry", dir.path());
         let _ = prepare_task_workspace(
             &*shell,
+            &dir.path().join("worktrees"),
             &entry,
             "evt_abcdef123456",
             Some("foundry-task/preserved"),
@@ -606,7 +612,8 @@ mod tests {
         let registry =
             super::super::test_helpers::registry_with_entry(test_entry(project, &checkout));
         let finalize =
-            FinalizeTask::with_gateways(registry, std::sync::Arc::new(CleanProcessShellGateway));
+            FinalizeTask::with_gateways(registry, std::sync::Arc::new(CleanProcessShellGateway))
+                .with_preserved(dir.path().join("preserved"));
         let finalized = finalize
             .execute(&task_trigger(
                 project,
@@ -631,6 +638,7 @@ mod tests {
 
         let next = prepare_task_workspace(
             &CleanProcessShellGateway,
+            &dir.path().join("worktrees"),
             &test_entry(project, &checkout),
             "evt_bundleresume",
             Some(&preservation_ref),
@@ -649,9 +657,6 @@ mod tests {
         // Test fixture owns the worktree it created.
         git(&checkout, &["worktree", "remove", next.path.to_str().unwrap()]);
         git(&checkout, &["branch", "-D", &next.branch]);
-        // Test fixture owns these preservation artifacts; this is not a worktree removal.
-        let _ =
-            foundry_sdk::files::remove_dir_all(foundry_sdk::paths::preserved_dir().join(project));
         let _ = foundry_sdk::files::remove_dir(next.path.parent().unwrap());
     }
 
@@ -673,6 +678,7 @@ mod tests {
 
         let next = prepare_task_workspace(
             &CleanProcessShellGateway,
+            &dir.path().join("worktrees"),
             &test_entry("foundry-legacy-bundle", &checkout),
             "evt_legacybundle",
             Some(&format!("bundle:{bundle_text}")),
@@ -750,6 +756,7 @@ mod tests {
 
         let workspace = prepare_task_workspace(
             &CleanProcessShellGateway,
+            &fixture.repo.worktrees(),
             &test_entry("foundry-continuation-clean", checkout),
             "evt_contclean01",
             Some(&fixture.preserved_branch),
@@ -787,6 +794,7 @@ mod tests {
 
         let workspace = prepare_task_workspace(
             &CleanProcessShellGateway,
+            &repo.worktrees(),
             &test_entry("foundry-continuation-current", checkout),
             "evt_contcurrent",
             Some("foundry-task/current"),
@@ -813,11 +821,13 @@ mod tests {
         );
         let checkout = &fixture.repo.work;
         let entry = test_entry("foundry-continuation-conflict", checkout);
+        let worktrees = fixture.repo.worktrees();
         let (path, branch) =
-            crate::workspace::task_workspace_paths(&entry.name, "evt_contconflict");
+            crate::workspace::task_workspace_paths(&worktrees, &entry.name, "evt_contconflict");
 
         let Err(error) = prepare_task_workspace(
             &CleanProcessShellGateway,
+            &worktrees,
             &entry,
             "evt_contconflict",
             Some(&fixture.preserved_branch),

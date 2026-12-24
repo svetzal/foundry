@@ -18,11 +18,22 @@ pub(crate) fn resolve_agent_file(agent_name: &str) -> Option<PathBuf> {
     if agent_name.is_empty() {
         return None;
     }
-    let home = std::env::var("HOME").ok()?;
-    let path = PathBuf::from(home)
-        .join(".claude")
-        .join("agents")
-        .join(format!("{agent_name}.md"));
+    agent_file_under(&user_home()?, agent_name)
+}
+
+#[cfg(not(test))]
+fn user_home() -> Option<PathBuf> {
+    std::env::var("HOME").ok().map(PathBuf::from)
+}
+
+/// Tests see no home, so the host's installed agents cannot change a result.
+#[cfg(test)]
+fn user_home() -> Option<PathBuf> {
+    None
+}
+
+fn agent_file_under(home: &Path, agent_name: &str) -> Option<PathBuf> {
+    let path = home.join(".claude").join("agents").join(format!("{agent_name}.md"));
     if path.present() { Some(path) } else { None }
 }
 
@@ -838,13 +849,20 @@ mod tests {
     }
 
     #[test]
-    fn resolve_agent_file_returns_none_for_empty_name() {
-        assert!(resolve_agent_file("").is_none());
+    fn an_agent_file_is_used_only_when_it_is_installed() {
+        let home = foundry_sdk::test_support::MemoryDir::new();
+        let agents = home.path().join(".claude").join("agents");
+        foundry_sdk::files::create_dir_all(&agents).unwrap();
+        let installed = agents.join("rust-craftsperson.md");
+        foundry_sdk::files::write(&installed, "guidance").unwrap();
+
+        assert_eq!(agent_file_under(home.path(), "rust-craftsperson"), Some(installed));
+        assert_eq!(agent_file_under(home.path(), "go-craftsperson"), None);
     }
 
     #[test]
-    fn resolve_agent_file_returns_none_when_file_does_not_exist() {
-        assert!(resolve_agent_file("nonexistent-agent-xyz-foundry-test").is_none());
+    fn resolve_agent_file_returns_none_for_empty_name() {
+        assert!(resolve_agent_file("").is_none());
     }
 
     #[tokio::test]

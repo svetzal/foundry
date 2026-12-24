@@ -14,12 +14,15 @@ use foundry_sdk::work_source::WorkSource;
 
 use super::super::{SimulatedSuccess, advance_campaign::lock_store};
 use super::admission::{action_project, ensure_action_repository_free};
+use super::external;
 
 /// Converts a recorded action into one durable, paced child admission.
 pub struct ApplyInitiativeAction {
     registry: Arc<RwLock<Registry>>,
     store_path: PathBuf,
     work_items_path: PathBuf,
+    /// Reads the repository evidence an action was decided on.
+    commands: Arc<external::Commands>,
 }
 impl ApplyInitiativeAction {
     #[must_use]
@@ -32,7 +35,15 @@ impl ApplyInitiativeAction {
             registry,
             store_path,
             work_items_path,
+            commands: Arc::new(external::process),
         }
+    }
+
+    /// Read repository evidence through `commands` instead of real processes.
+    #[cfg(test)]
+    pub(super) fn with_commands(mut self, commands: Arc<external::Commands>) -> Self {
+        self.commands = commands;
+        self
     }
 
     async fn run(&self, trigger: &Event) -> anyhow::Result<TaskBlockResult> {
@@ -134,17 +145,16 @@ impl ApplyInitiativeAction {
             ) {
                 let expected = recorded.external_context.clone();
                 let initiative = initial.initiative_view(&recorded.initiative)?;
+                let commands = Arc::clone(&self.commands);
                 Some(
                     tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                         if let Some(expected) = expected {
-                            if !super::external::validate_steering_external_context(
-                                &expected, &registry,
-                            )? {
+                            if !external::validate_with(commands.as_ref(), &expected, &registry)? {
                                 return Err(StaleExternal.into());
                             }
                             Ok(expected)
                         } else {
-                            super::external::capture(&initiative, &registry)
+                            external::capture_with(commands.as_ref(), &initiative, &registry)
                         }
                     })
                     .await??,

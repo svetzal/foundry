@@ -236,6 +236,34 @@ runtime waits for the child, so every timeout expires at once. For the same
 reason, never spin on `yield_now()` under paused time. The runtime is never
 idle, so the clock never moves and a surrounding timeout never fires.
 
+In test builds the default worktrees, preservation and evidence directories are
+in memory too, so a test cannot reach the real Foundry home. A test that runs
+real Git gives its blocks real directories: `ExecutePlan::with_worktrees`,
+`FinalizeTask::with_preserved`, `SettleWorkItem::with_worktrees` and
+`DisposeCampaignWork::with_home`.
+
+### Scripted commands
+
+`FakeShellGateway::answering` answers each command by what it asks for, so a
+test does not depend on how many commands ran before it:
+
+```rust
+let shell = FakeShellGateway::answering(|call| match call.args().as_slice() {
+    ["status", "--porcelain"] => Ok(printed("")),
+    ["rev-parse", "HEAD"] => Ok(printed("abc123\n")),
+    other => panic!("unexpected command {other:?}"),
+});
+```
+
+Prove the block's decision this way first. Keep a real-tool test only for what
+the real tool must show, and mark it
+`#[ignore = "integration: <what it needs>"]`. The gates do not run those tests;
+run them on purpose, for example before a release:
+
+```bash
+cargo test --workspace -- --ignored --skip installed_claude --skip live_bun --skip live_npm --skip live_python
+```
+
 ### Stand-in scripts on disk
 
 Some tests need a real program on disk, for example a fake `mix` on `PATH` or

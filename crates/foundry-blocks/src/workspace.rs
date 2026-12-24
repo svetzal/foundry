@@ -45,16 +45,10 @@ pub(crate) fn slug(value: &str) -> String {
 /// creates what this returns; `DisposeCampaignWork` finds what this returns.
 /// If the two ever computed it separately they would drift, and disposal would
 /// quietly leave orphaned worktrees on disk.
-pub(crate) fn task_workspace_paths(project_name: &str, workspace_id: &str) -> (PathBuf, String) {
-    task_workspace_paths_in(&foundry_sdk::paths::worktrees_dir(), project_name, workspace_id)
-}
-
-/// [`task_workspace_paths`] against an explicit worktrees root.
 ///
-/// Exists so callers that already hold a root — and tests, which must not
-/// mutate the process environment to steer `worktrees_dir()` — resolve paths
-/// through the same derivation rather than rebuilding it.
-pub(crate) fn task_workspace_paths_in(
+/// The worktrees root is always the caller's: a block holds the one it was
+/// built with, so a test can give it a root of its own.
+pub(crate) fn task_workspace_paths(
     worktrees_root: &Path,
     project_name: &str,
     workspace_id: &str,
@@ -385,9 +379,10 @@ pub(crate) async fn clean_foundry_dir(
 /// the work stays durable either way.
 ///
 /// Returns the ref by which the work can be recovered: a branch name, or
-/// `bundle:{path}`.
+/// `bundle:{path}` for a bundle written under `preserved`.
 pub(crate) async fn preserve(
     shell: &dyn ShellGateway,
+    preserved: &Path,
     worktree: &Path,
     project: &str,
     branch: &str,
@@ -408,7 +403,7 @@ pub(crate) async fn preserve(
         Err(error) => return Err(error),
     }
 
-    let dir = foundry_sdk::paths::preserved_dir().join(project);
+    let dir = preserved.join(project);
     foundry_sdk::files::create_dir_all(&dir)?;
     let bundle = dir.join(format!("{}.bundle", branch.replace('/', "-")));
     let bundle_text = bundle.to_string_lossy().to_string();
@@ -460,8 +455,8 @@ mod tests {
 
     #[test]
     fn workspace_paths_agree_between_path_and_branch() {
-        let (path, branch) = task_workspace_paths("Backend ORT", "abc123");
-        assert!(path.ends_with("backend-ort/abc123"));
+        let (path, branch) = task_workspace_paths(Path::new("/worktrees"), "Backend ORT", "abc123");
+        assert_eq!(path, Path::new("/worktrees/backend-ort/abc123"));
         assert_eq!(branch, "foundry-task/backend-ort-abc123");
     }
 

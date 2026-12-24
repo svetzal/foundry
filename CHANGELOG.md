@@ -20,6 +20,11 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 - The private directory an agent session uses is created with mode `0700`.
 - Tests of the pacing scheduler's decisions and waits no longer sleep.
+- Tests can no longer create worktrees or preservation bundles in the real
+  Foundry home.
+- The tests of branch cleanup, audit scanning, agent streaming, task review and
+  initiative steering use in-memory files and scripted commands. Those that
+  need a real tool are in the integration suite, which the gates do not run.
 
 ## [0.66.0] - 2026-12-22
 

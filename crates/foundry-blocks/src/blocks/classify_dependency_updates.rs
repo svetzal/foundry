@@ -142,9 +142,16 @@ fn phase_of(trigger: &Event) -> Option<ClassificationPhase> {
 /// The latest supply-chain scan's findings for `project`, if a scan in the
 /// last [`ADVISORY_MAX_AGE_DAYS`] days covered it.
 pub(crate) fn latest_advisories(events_dir: &Path, project: &str) -> Advisories {
-    let since =
-        foundry_sdk::time::UtcDateTime::now() - foundry_sdk::time::days(ADVISORY_MAX_AGE_DAYS);
-    let now = foundry_sdk::time::UtcDateTime::now();
+    advisories_at(events_dir, project, foundry_sdk::time::UtcDateTime::now())
+}
+
+/// [`latest_advisories`] as of `now`.
+fn advisories_at(
+    events_dir: &Path,
+    project: &str,
+    now: foundry_sdk::time::UtcDateTime,
+) -> Advisories {
+    let since = now - foundry_sdk::time::days(ADVISORY_MAX_AGE_DAYS);
     let months = [since.format("%Y-%m"), now.format("%Y-%m")];
     let mut latest: Option<(foundry_sdk::time::UtcDateTime, SupplyChainScannedPayload)> = None;
     for month in months.iter().collect::<std::collections::BTreeSet<_>>() {
@@ -333,14 +340,16 @@ mod tests {
     };
     use foundry_sdk::registry::{Stack, UpdatePolicy};
     use foundry_sdk::task_block::TaskBlock;
+    use foundry_sdk::test_support::MemoryDir;
     use foundry_sdk::throttle::Throttle;
 
     use super::super::test_helpers;
-    use super::{ClassifyDependencyUpdates, latest_advisories};
+    use super::{ClassifyDependencyUpdates, advisories_at, checkout_state};
     use crate::dependency_updates::fakes::FakeVersionSource;
+    use crate::gateway::fakes::{FakeShellGateway, exited, printed};
 
-    fn repo() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
+    fn repo() -> MemoryDir {
+        let dir = MemoryDir::new();
         foundry_sdk::files::write(
             dir.path().join("Cargo.toml"),
             "[package]\nname='app'\n[dependencies]\nserde='1.0.100'\nrand='0.8'\n",
@@ -394,7 +403,7 @@ mod tests {
 
     #[test]
     fn accepts_returns_false_when_gate_resolution_is_not_for_maintain() {
-        let dir = foundry_sdk::test_support::MemoryDir::new();
+        let dir = MemoryDir::new();
         let b = block(dir.path(), None, dir.path());
         assert!(!b.accepts(&gates_trigger("iterate")));
         assert!(b.accepts(&gates_trigger("maintain")));
@@ -402,7 +411,7 @@ mod tests {
 
     #[test]
     fn accepts_returns_true_when_maintenance_completes_or_a_review_is_requested() {
-        let dir = foundry_sdk::test_support::MemoryDir::new();
+        let dir = MemoryDir::new();
         let b = block(dir.path(), None, dir.path());
         let done =
             test_event!(EventType::ProjectMaintenanceCompleted, "my-project", {"success": true});
@@ -414,7 +423,7 @@ mod tests {
     #[tokio::test]
     async fn before_maintain_it_emits_the_brief_and_carries_the_gates_forward() {
         let dir = repo();
-        let events = foundry_sdk::test_support::MemoryDir::new();
+        let events = MemoryDir::new();
         let b = block(dir.path(), Some(UpdatePolicy::Patch), events.path());
 
         let result = b.execute(&gates_trigger("maintain")).await.unwrap();
@@ -450,7 +459,7 @@ mod tests {
     #[tokio::test]
     async fn after_maintain_it_records_the_outcome_and_phase() {
         let dir = repo();
-        let events = foundry_sdk::test_support::MemoryDir::new();
+        let events = MemoryDir::new();
         let b = block(dir.path(), None, events.path());
         let done = test_event!(EventType::ProjectMaintenanceCompleted, "my-project", {
             "project": "my-project", "success": false, "summary": "gates failed", "workflow": "maintain",
@@ -466,7 +475,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_project_missing_from_the_registry_is_a_block_failure() {
-        let events = foundry_sdk::test_support::MemoryDir::new();
+        let events = MemoryDir::new();
         let b = ClassifyDependencyUpdates::with_source(
             Arc::new(FakeVersionSource::with(&[])),
             test_helpers::empty_registry(),
@@ -485,7 +494,7 @@ mod tests {
     async fn malformed_holds_are_reported_and_classification_continues() {
         let dir = repo();
         foundry_sdk::files::write(dir.path().join(".dependency-holds.json"), "{ nope").unwrap();
-        let events = foundry_sdk::test_support::MemoryDir::new();
+        let events = MemoryDir::new();
         let b = block(dir.path(), None, events.path());
         let review = test_event!(EventType::DependencyReviewRequested, "my-project", {});
 
@@ -533,10 +542,15 @@ mod tests {
         foundry_sdk::files::write(path, text).unwrap();
     }
 
+    /// A moment whose recent scans are in the previous month's event log.
+    fn noon_on_the_first() -> foundry_sdk::time::UtcDateTime {
+        foundry_sdk::time::UtcDateTime::from_ymd_hms(2026, 10, 1, 12, 0, 0).unwrap()
+    }
+
     #[test]
     fn the_newest_recent_scan_supplies_advisories() {
-        let dir = foundry_sdk::test_support::MemoryDir::new();
-        let now = foundry_sdk::time::UtcDateTime::now();
+        let dir = MemoryDir::new();
+        let now = noon_on_the_first();
         write_scan(
             dir.path(),
             "my-project",
@@ -549,7 +563,7 @@ mod tests {
             now - foundry_sdk::time::SignedDuration::from_hours(20),
             "1.0.200",
         );
-        let a = latest_advisories(dir.path(), "my-project");
+        let a = advisories_at(dir.path(), "my-project", now);
         assert_eq!(a.findings.len(), 1);
         assert_eq!(a.findings[0].fix_version.as_deref(), Some("1.0.200"));
         assert!(a.source.unwrap().starts_with("supply-chain scan of "));
@@ -557,26 +571,26 @@ mod tests {
 
     #[test]
     fn stale_or_missing_scans_say_so() {
-        let dir = foundry_sdk::test_support::MemoryDir::new();
-        let a = latest_advisories(dir.path(), "my-project");
+        let dir = MemoryDir::new();
+        let now = noon_on_the_first();
+        let a = advisories_at(dir.path(), "my-project", now);
         assert!(a.findings.is_empty(), "expected `a.findings` to be empty: {:?}", a.findings);
         assert!(a.source.unwrap().contains("no supply-chain scan"));
 
         write_scan(
             dir.path(),
             "other",
-            foundry_sdk::time::UtcDateTime::now()
-                - foundry_sdk::time::SignedDuration::from_hours(2),
+            now - foundry_sdk::time::SignedDuration::from_hours(2),
             "1.0.0",
         );
-        let a = latest_advisories(dir.path(), "my-project");
+        let a = advisories_at(dir.path(), "my-project", now);
         assert!(a.source.unwrap().contains("did not cover this project"));
     }
 
     #[tokio::test]
     async fn a_recent_advisory_reaches_the_brief_as_a_security_fix() {
         let dir = repo();
-        let events = foundry_sdk::test_support::MemoryDir::new();
+        let events = MemoryDir::new();
         write_scan(
             events.path(),
             "my-project",
@@ -596,7 +610,7 @@ mod tests {
     #[tokio::test]
     async fn a_review_can_preview_another_policy_without_touching_the_registry() {
         let dir = repo();
-        let events = foundry_sdk::test_support::MemoryDir::new();
+        let events = MemoryDir::new();
         let b = block(dir.path(), Some(UpdatePolicy::Patch), events.path());
         let review =
             test_event!(EventType::DependencyReviewRequested, "my-project", {"policy": "major"});
@@ -612,7 +626,7 @@ mod tests {
     #[tokio::test]
     async fn only_a_review_may_override_the_policy() {
         let dir = repo();
-        let events = foundry_sdk::test_support::MemoryDir::new();
+        let events = MemoryDir::new();
         let b = block(dir.path(), Some(UpdatePolicy::Patch), events.path());
         let mut trigger = gates_trigger("maintain");
         trigger.payload["policy"] = serde_json::json!("major");
@@ -623,43 +637,81 @@ mod tests {
         assert_eq!(p.brief.policy, UpdatePolicy::Patch);
     }
 
-    fn git_repo_behind(dir: &std::path::Path) -> tempfile::TempDir {
-        use crate::blocks::test_helpers::git_repo::git;
-        let remote = tempfile::tempdir().unwrap();
-        git(remote.path(), &["init", "-q", "--bare", "-b", "main"]);
-        git(dir, &["init", "-q", "-b", "main"]);
-        git(dir, &["config", "user.email", "t@example.com"]);
-        git(dir, &["config", "user.name", "T"]);
-        git(dir, &["add", "-A"]);
-        git(dir, &["commit", "-q", "-m", "one"]);
-        git(dir, &["remote", "add", "origin", remote.path().to_str().unwrap()]);
-        git(dir, &["push", "-q", "origin", "main"]);
-        // Someone else pushes a commit the checkout does not have.
-        let other = tempfile::tempdir().unwrap();
-        git(other.path(), &["clone", "-q", remote.path().to_str().unwrap(), "."]);
-        git(other.path(), &["config", "user.email", "t@example.com"]);
-        git(other.path(), &["config", "user.name", "T"]);
-        foundry_sdk::files::write(other.path().join("x"), "x").unwrap();
-        git(other.path(), &["add", "-A"]);
-        git(other.path(), &["commit", "-q", "-m", "two"]);
-        git(other.path(), &["push", "-q", "origin", "main"]);
-        remote
+    /// A checkout `behind` commits behind `origin/main`, as Git describes it;
+    /// `None` when Git has no such ref.
+    fn checkout(behind: Option<u64>, fetch_works: bool) -> Arc<FakeShellGateway> {
+        FakeShellGateway::answering(move |call| {
+            Ok(match call.args().as_slice() {
+                ["rev-parse", "--short", "HEAD"] => printed("abc1234\n"),
+                ["fetch", "-q", "origin", "main"] if fetch_works => printed(""),
+                ["fetch", "-q", "origin", "main"] => exited(128, "could not read from remote"),
+                ["rev-list", "--count", "HEAD..origin/main"] => match behind {
+                    Some(count) => printed(format!("{count}\n")),
+                    None => exited(128, "unknown revision"),
+                },
+                other => panic!("unexpected git {other:?}"),
+            })
+        })
     }
 
     #[tokio::test]
     async fn a_review_warns_when_the_checkout_is_behind_its_remote() {
         let dir = repo();
-        let _remote = git_repo_behind(dir.path());
-        let events = tempfile::tempdir().unwrap();
-        let b = block(dir.path(), None, events.path())
-            .with_git(Arc::new(crate::blocks::test_helpers::git_repo::CleanProcessShellGateway));
+        let events = MemoryDir::new();
+        let b = block(dir.path(), None, events.path()).with_git(checkout(Some(1), true));
         let review = test_event!(EventType::DependencyReviewRequested, "my-project", {});
 
         let result = b.execute(&review).await.unwrap();
         let p: DependencyUpdatesClassifiedPayload = result.events[0].parse_payload().unwrap();
 
-        assert!(p.classification.revision.is_some());
+        assert_eq!(p.classification.revision.as_deref(), Some("abc1234"));
         let warning = p.classification.checkout_warning.unwrap();
         assert!(warning.contains("1 commit(s) behind origin/main"), "{warning}");
+        assert!(warning.contains("this describes abc1234"), "{warning}");
+    }
+
+    #[tokio::test]
+    async fn a_checkout_level_with_its_remote_has_no_warning() {
+        let git = checkout(Some(0), true);
+        let state = checkout_state(git.as_ref(), "/work".as_ref(), "main", true).await;
+        assert_eq!(state, (Some("abc1234".to_string()), None));
+    }
+
+    #[tokio::test]
+    async fn a_checkout_that_cannot_be_compared_says_so() {
+        let unreachable = checkout(Some(0), false);
+        let (_, warning) =
+            checkout_state(unreachable.as_ref(), "/work".as_ref(), "main", true).await;
+        assert!(warning.unwrap().starts_with("could not fetch origin/main"));
+
+        let no_ref = checkout(None, true);
+        let (_, warning) = checkout_state(no_ref.as_ref(), "/work".as_ref(), "main", true).await;
+        assert_eq!(warning.unwrap(), "could not compare the checkout with origin/main");
+    }
+
+    #[tokio::test]
+    async fn only_a_review_fetches_before_comparing() {
+        let git = checkout(Some(2), false);
+        let (_, warning) = checkout_state(git.as_ref(), "/work".as_ref(), "main", false).await;
+        assert!(warning.unwrap().contains("2 commit(s) behind"));
+        assert!(git.invocations().iter().all(|call| call.args[0] != "fetch"));
+    }
+
+    #[tokio::test]
+    #[ignore = "integration: real git"]
+    async fn a_real_checkout_behind_its_remote_is_counted_after_a_fetch() {
+        use crate::blocks::test_helpers::git_repo::{CleanProcessShellGateway, commit, git, repo};
+        let fixture = repo();
+        commit(&fixture.work, "x", "x", "two");
+        git(&fixture.work, &["push", "-q", "origin", "main"]);
+        // Forget the push: another host made it.
+        git(&fixture.work, &["reset", "-q", "--hard", "HEAD~1"]);
+        git(&fixture.work, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+
+        let (revision, warning) =
+            checkout_state(&CleanProcessShellGateway, &fixture.work, "main", true).await;
+
+        assert_eq!(revision, Some(git(&fixture.work, &["rev-parse", "--short", "HEAD"])));
+        assert!(warning.unwrap().contains("1 commit(s) behind origin/main"));
     }
 }

@@ -30,6 +30,23 @@ pub(crate) fn evidence_dir() -> PathBuf {
     return foundry_sdk::paths::evidence_dir();
 }
 
+/// The root task worktrees are created under. Real Git cannot see the
+/// in-memory one, so an integration test gives its blocks a real root.
+pub(crate) fn worktrees_dir() -> PathBuf {
+    #[cfg(any(test, feature = "test-support"))]
+    return in_memory_home().join("worktrees");
+    #[cfg(not(any(test, feature = "test-support")))]
+    return foundry_sdk::paths::worktrees_dir();
+}
+
+/// The root preservation bundles are written under when a push fails.
+pub(crate) fn preserved_dir() -> PathBuf {
+    #[cfg(any(test, feature = "test-support"))]
+    return in_memory_home().join("preserved");
+    #[cfg(not(any(test, feature = "test-support")))]
+    return foundry_sdk::paths::preserved_dir();
+}
+
 /// The parent of a short-lived directory nothing keeps.
 pub(crate) fn temporary() -> PathBuf {
     #[cfg(any(test, feature = "test-support"))]

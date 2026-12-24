@@ -258,8 +258,11 @@ mod tests {
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     }
 
+    /// The runner is a Python program, so only real Python and Git can show
+    /// what it does. How Foundry reads its answers is in `outcome_tests`.
     #[cfg(unix)]
     #[tokio::test]
+    #[ignore = "integration: real git and python3"]
     async fn disposable_current_trunks_require_capture_logs_and_preexisting_artifacts() {
         let temp = tempfile::tempdir().unwrap();
         let bin = temp.path().join("bin");

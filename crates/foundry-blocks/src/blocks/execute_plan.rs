@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 
 use foundry_sdk::event::{Event, EventType};
 use foundry_sdk::gateway::AgentFailureMetadata;
@@ -10,7 +11,7 @@ use foundry_sdk::registry::Registry;
 use foundry_sdk::task_block::{BlockKind, TaskBlock, TaskBlockResult};
 use foundry_sdk::workflow::WorkflowType;
 
-use crate::gateway::{AgentGateway, ProcessShellGateway, ShellGateway};
+use crate::gateway::{AgentGateway, ProcessShellGateway, ShellGateway, Sleeper, TokioSleeper};
 
 use super::{ExecutionContext, SimulatedSuccess, TriggerContext};
 
@@ -62,13 +63,63 @@ tried and missing are non-empty strings. For typed operational recovery, questio
 WRITABLE REPOSITORY: this isolated worktree only; do not edit sibling checkouts, dispatch nested Foundry work, commit, or push.
 "#;
 
-agent_execution_block! {
-    /// Applies the correction plan to the project.
-    ///
-    /// Mutator — sinks on `PlanCompleted`.
-    /// Uses `AgentGateway` with `Coding` capability and `Full` access.
-    /// Emits `ExecutionCompleted` with success status and `changes_detected` flag.
-    pub struct ExecutePlan with sleeper
+/// Applies the correction plan to the project.
+///
+/// Mutator — sinks on `PlanCompleted`.
+/// Uses `AgentGateway` with `Coding` capability and `Full` access.
+/// Emits `ExecutionCompleted` with success status and `changes_detected` flag.
+pub struct ExecutePlan {
+    registry: Arc<RwLock<Registry>>,
+    agent: Arc<dyn AgentGateway>,
+    shell: Arc<dyn ShellGateway>,
+    sleeper: Arc<dyn Sleeper>,
+    /// The Foundry worktrees root task workspaces are created under.
+    worktrees: PathBuf,
+}
+
+impl ExecutePlan {
+    pub fn new(agent: Arc<dyn AgentGateway>, registry: Arc<RwLock<Registry>>) -> Self {
+        Self::with_shell(agent, registry, Arc::new(ProcessShellGateway))
+    }
+
+    fn with_shell(
+        agent: Arc<dyn AgentGateway>,
+        registry: Arc<RwLock<Registry>>,
+        shell: Arc<dyn ShellGateway>,
+    ) -> Self {
+        Self {
+            registry,
+            agent,
+            shell,
+            sleeper: Arc::new(TokioSleeper),
+            worktrees: crate::run_home::worktrees_dir(),
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_gateways(
+        agent: Arc<dyn AgentGateway>,
+        registry: Arc<RwLock<Registry>>,
+        shell: Arc<dyn ShellGateway>,
+    ) -> Self {
+        Self::with_shell(agent, registry, shell)
+    }
+
+    /// Replace the timer the block waits on between provider attempts.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn with_sleeper(mut self, sleeper: Arc<dyn Sleeper>) -> Self {
+        self.sleeper = sleeper;
+        self
+    }
+
+    /// Create task workspaces under `worktrees`.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn with_worktrees(mut self, worktrees: PathBuf) -> Self {
+        self.worktrees = worktrees;
+        self
+    }
 }
 
 /// Outcome of an execute-plan dry-run simulation.
@@ -162,6 +213,7 @@ impl TaskBlock for ExecutePlan {
         // important because the silent no-op override only fires for WorkflowType::Iterate.
         let workflow = WorkflowType::from_payload(&payload);
         let run_id = trigger.id.clone();
+        let worktrees = self.worktrees.clone();
 
         Box::pin(async move {
             let mut execution_payload = payload;
@@ -170,7 +222,7 @@ impl TaskBlock for ExecutePlan {
                     execution_payload.get("base_ref").and_then(serde_json::Value::as_str);
                 let workspace_id = task_workspace_id(&execution_payload, &run_id);
                 let prepared = prepare_task_run(
-                    &*shell,
+                    (&*shell, &worktrees),
                     &entry,
                     &workspace_id,
                     base_ref.map(str::to_owned),
@@ -262,7 +314,7 @@ fn task_workspace_id(payload: &serde_json::Value, run_id: &str) -> String {
 /// directory recorded in `payload`. A resumed or continued task must not see
 /// the proof of the run before it, so the run never keeps an inherited one.
 async fn prepare_task_run(
-    shell: &dyn ShellGateway,
+    (shell, worktrees): (&dyn ShellGateway, &std::path::Path),
     entry: &foundry_sdk::registry::ProjectEntry,
     workspace_id: &str,
     base_ref: Option<String>,
@@ -270,7 +322,8 @@ async fn prepare_task_run(
     trace_id: Option<&str>,
 ) -> anyhow::Result<super::task_workspace::TaskWorkspace> {
     let workspace =
-        prepare_with_reconciliation(shell, entry, workspace_id, base_ref, payload).await?;
+        prepare_with_reconciliation(shell, worktrees, entry, workspace_id, base_ref, payload)
+            .await?;
     crate::scratch::allocate_into(payload, &crate::run_home::evidence_dir(), trace_id)
         .map_err(|error| anyhow::anyhow!("cannot create the task's scratch directory: {error}"))?;
     Ok(workspace)
@@ -304,6 +357,7 @@ fn plan_prompt(
 
 async fn prepare_with_reconciliation(
     shell: &dyn ShellGateway,
+    worktrees: &std::path::Path,
     entry: &foundry_sdk::registry::ProjectEntry,
     workspace_id: &str,
     base_ref: Option<String>,
@@ -311,6 +365,7 @@ async fn prepare_with_reconciliation(
 ) -> anyhow::Result<super::task_workspace::TaskWorkspace> {
     match super::task_workspace::prepare_task_workspace(
         shell,
+        worktrees,
         entry,
         workspace_id,
         base_ref.as_deref(),
@@ -329,7 +384,14 @@ async fn prepare_with_reconciliation(
                 trunk: conflict.trunk.clone(),
                 files: conflict.files.clone(),
             });
-            super::task_workspace::prepare_task_workspace(shell, entry, workspace_id, None).await
+            super::task_workspace::prepare_task_workspace(
+                shell,
+                worktrees,
+                entry,
+                workspace_id,
+                None,
+            )
+            .await
         }
         other => other,
     }
@@ -659,7 +721,8 @@ mod tests {
             fixture.work.to_str().unwrap(),
         );
         let block =
-            ExecutePlan::with_gateways(agent.clone(), registry, Arc::new(CleanProcessShellGateway));
+            ExecutePlan::with_gateways(agent.clone(), registry, Arc::new(CleanProcessShellGateway))
+                .with_worktrees(fixture.worktrees());
         let trigger = test_event!(EventType::PlanCompleted, "execute-plan-refusal", {
             "project": "execute-plan-refusal",
             "plan": "continue the preserved work",
@@ -752,7 +815,8 @@ mod tests {
             agent.clone(),
             registry(),
             Arc::new(CleanProcessShellGateway),
-        );
+        )
+        .with_worktrees(fixture.worktrees());
         let trigger = test_event!(EventType::PlanCompleted, project, {
             "project": project,
             "plan": "document the slice",
@@ -854,7 +918,8 @@ mod tests {
             fixture.work.to_str().unwrap(),
         );
         let block =
-            ExecutePlan::with_gateways(agent.clone(), registry, Arc::new(CleanProcessShellGateway));
+            ExecutePlan::with_gateways(agent.clone(), registry, Arc::new(CleanProcessShellGateway))
+                .with_worktrees(fixture.worktrees());
         let trigger = test_event!(EventType::PlanCompleted, "execute-plan-start", {
             "project": "execute-plan-start",
             "plan": "make a change",
@@ -871,10 +936,7 @@ mod tests {
         assert_eq!(payload["workspace_base"]["trunk"], trunk);
         assert_eq!(payload["workspace_base"]["commit"], trunk);
         let worktree = std::path::PathBuf::from(payload["task_worktree"].as_str().unwrap());
-        // Test fixture owns the worktree and branch it created.
-        git(&fixture.work, &["worktree", "remove", "--force", worktree.to_str().unwrap()]);
-        git(&fixture.work, &["branch", "-D", payload["task_branch"].as_str().unwrap()]);
-        let _ = foundry_sdk::files::remove_dir(worktree.parent().unwrap());
+        assert!(worktree.starts_with(fixture.worktrees()));
     }
 
     #[tokio::test]

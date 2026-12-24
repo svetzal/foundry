@@ -1,83 +1,50 @@
-use super::tests::{Fixture, ask};
+use super::tests::{Fixture, Trunk, ask};
 use super::*;
-use crate::gateway::ProcessShellGateway;
-use crate::gateway::fakes::FakeAgentGateway;
-use crate::gateway::{CommandResult, ShellGateway};
+use crate::gateway::CommandResult;
+use crate::gateway::fakes::{FakeAgentGateway, FakeShellGateway, exited, printed};
 use std::path::Path;
-use std::pin::Pin;
 use std::sync::Mutex;
 
-fn git(root: &Path, args: &[&str]) {
-    let result = std::process::Command::new("git").current_dir(root).args(args).output().unwrap();
-    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+const DONE: &str = r#"{"action":{"decision":"done","reviews":[{"statement":"works","affirmed":true,"evidence":["sample/contract.rs"]}]},"audits":[]}"#;
+
+fn runner_answer(passed: bool, report: &str) -> CommandResult {
+    printed(
+        serde_json::json!({"passed":passed,"exit_code":i32::from(!passed),"report":report,"artifacts":["sample/contract.rs"]})
+            .to_string(),
+    )
 }
 
-fn repository(fixture: &Fixture) {
-    let root = fixture.temp.path();
-    foundry_sdk::files::write(root.join(".gitignore"), "campaigns.*\nledger.*\ninitiatives/\n")
-        .unwrap();
-    git(root, &["init", "-b", "main"]);
-    git(root, &["config", "user.name", "Sandbox"]);
-    git(root, &["config", "user.email", "sandbox@example.invalid"]);
-    git(root, &["add", "contract.rs", ".gitignore"]);
-    git(root, &["commit", "-m", "Sandbox contract"]);
-}
-
-struct GateShell {
-    result: serde_json::Value,
-    calls: Mutex<Vec<(String, Vec<String>)>>,
-    change_trunk: bool,
-}
-impl GateShell {
-    fn new(passed: bool, report: &str) -> Arc<Self> {
-        Arc::new(Self {
-            result: serde_json::json!({"passed":passed,"exit_code":i32::from(!passed),"report":report,"artifacts":["sample/contract.rs"]}),
-            calls: Mutex::new(vec![]),
-            change_trunk: false,
-        })
-    }
-}
-impl ShellGateway for GateShell {
-    fn run<'a>(
-        &'a self,
-        working_dir: &'a Path,
-        command: &'a str,
-        args: &'a [&'a str],
-        env: Option<&'a [(String, String)]>,
-        timeout: Option<Duration>,
-    ) -> Pin<Box<dyn std::future::Future<Output = anyhow::Result<CommandResult>> + Send + 'a>> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push((command.into(), args.iter().map(ToString::to_string).collect()));
-        Box::pin(async move {
-            if command == "python3" || command == "ssh" {
-                let sync = command == "python3" && args[2].contains("\"mode\":\"sync\"");
-                if !sync && self.change_trunk {
-                    foundry_sdk::files::write(
-                        working_dir.join("contract.rs"),
-                        "changed during gate",
-                    )
-                    .unwrap();
-                    git(working_dir, &["add", "contract.rs"]);
-                    git(working_dir, &["commit", "-m", "Concurrent trunk changed"]);
-                }
-                let result = if sync {
-                    serde_json::json!({"passed":true,"exit_code":0,"report":"synced","artifacts":[]})
-                } else {
-                    self.result.clone()
-                };
-                Ok(CommandResult {
-                    stdout: result.to_string(),
-                    stderr: String::new(),
-                    exit_code: 0,
-                    success: true,
-                })
-            } else {
-                ProcessShellGateway.run(working_dir, command, args, env, timeout).await
+/// The daemon's host during integration: the fixture's checkout behind Git,
+/// and an integration runner. `on_sync` and `on_gate` say what the runner does
+/// to the trunk and answers when it is asked to update trunks or run a gate.
+fn integration_host(
+    fixture: &Fixture,
+    on_sync: impl Fn(&mut Trunk, &Path) -> CommandResult + Send + Sync + 'static,
+    on_gate: impl Fn(&mut Trunk, &Path) -> CommandResult + Send + Sync + 'static,
+) -> Arc<FakeShellGateway> {
+    let trunk = Arc::clone(&fixture.trunk);
+    let checkout = fixture.root.clone();
+    FakeShellGateway::answering(move |call| {
+        let mut trunk = trunk.lock().unwrap();
+        Ok(match call.command.as_str() {
+            "hostname" => printed("daemon-host\n"),
+            "python3" if call.args[2].contains("\"mode\":\"sync\"") => {
+                on_sync(&mut trunk, &checkout)
             }
+            "python3" | "ssh" => on_gate(&mut trunk, &checkout),
+            "git" => trunk.git(Path::new(&call.working_dir), &call.args()),
+            other => panic!("unexpected command {other}"),
         })
-    }
+    })
+}
+
+/// A host whose trunks are current and whose gate gives one answer.
+fn gate_host(fixture: &Fixture, passed: bool, report: &'static str) -> Arc<FakeShellGateway> {
+    integration_host(
+        fixture,
+        |_, _| runner_answer(true, "synced"),
+        move |_, _| runner_answer(passed, report),
+    )
 }
 
 fn gate(fixture: &Fixture, host: Option<&str>) {
@@ -89,13 +56,10 @@ fn gate(fixture: &Fixture, host: Option<&str>) {
 #[tokio::test]
 async fn failed_gate_becomes_a_finding_and_rewrites_premature_done_to_work() {
     let fixture = Fixture::new();
-    repository(&fixture);
     gate(&fixture, None);
-    let agent = FakeAgentGateway::success_with(
-        r#"{"action":{"decision":"done","reviews":[{"statement":"works","affirmed":true,"evidence":["sample/contract.rs"]}]},"audits":[]}"#,
-    );
+    let agent = FakeAgentGateway::success_with(DONE);
     let result = fixture
-        .steer(agent.clone(), GateShell::new(false, "contract mismatch"))
+        .steer(agent.clone(), gate_host(&fixture, false, "contract mismatch"))
         .execute(&fixture.trigger_holding_trunks())
         .await
         .unwrap();
@@ -126,13 +90,10 @@ async fn failed_gate_becomes_a_finding_and_rewrites_premature_done_to_work() {
 #[tokio::test]
 async fn current_gates_and_reviews_propose_done_until_owner_confirmation() {
     let fixture = Fixture::new();
-    repository(&fixture);
     gate(&fixture, None);
-    let agent = FakeAgentGateway::success_with(
-        r#"{"action":{"decision":"done","reviews":[{"statement":"works","affirmed":true,"evidence":["sample/contract.rs"]}]},"audits":[]}"#,
-    );
+    let agent = FakeAgentGateway::success_with(DONE);
     let result = fixture
-        .steer(agent, GateShell::new(true, "sh: exit 0; preserved capture logs"))
+        .steer(agent, gate_host(&fixture, true, "sh: exit 0; preserved capture logs"))
         .execute(&fixture.trigger_holding_trunks())
         .await
         .unwrap();
@@ -142,11 +103,7 @@ async fn current_gates_and_reviews_propose_done_until_owner_confirmation() {
         .iter()
         .find(|event| event.event_type == EventType::InitiativeActionRequested)
         .unwrap();
-    let apply = ApplyInitiativeAction::new(
-        fixture.registry.clone(),
-        fixture.store.clone(),
-        fixture.ledger.clone(),
-    );
+    let apply = fixture.apply();
     let applied = apply.execute(action).await.unwrap();
     assert!(applied.success, "{}", applied.summary);
     let store = CampaignStore::load(&fixture.store).unwrap();
@@ -170,27 +127,16 @@ async fn current_gates_and_reviews_propose_done_until_owner_confirmation() {
     );
 }
 
-#[tokio::test]
-async fn a_review_only_pending_proposal_refreshes_trunks_before_reassessment() {
-    let fixture = Fixture::new();
-    repository(&fixture);
-    let remote = tempfile::tempdir().unwrap();
-    let origin = remote.path().join("origin.git");
-    git(
-        remote.path(),
-        &[
-            "clone",
-            "--bare",
-            fixture.temp.path().to_str().unwrap(),
-            origin.to_str().unwrap(),
-        ],
-    );
-    git(fixture.temp.path(), &["remote", "add", "origin", origin.to_str().unwrap()]);
-    let done = FakeAgentGateway::success_with(
-        r#"{"action":{"decision":"done","reviews":[{"statement":"works","affirmed":true,"evidence":["sample/contract.rs"]}]},"audits":[]}"#,
-    );
+/// Propose completion of a review-only initiative, move origin's trunk with
+/// `publish`, then steer again. The proposal must not survive the move.
+async fn reassess_after_origin_moved(
+    fixture: &Fixture,
+    shell: Arc<dyn ShellGateway>,
+    apply: ApplyInitiativeAction,
+    publish: impl FnOnce(),
+) {
     let result = fixture
-        .steer(done, Arc::new(ProcessShellGateway))
+        .steer(FakeAgentGateway::success_with(DONE), Arc::clone(&shell))
         .execute(&fixture.trigger_holding_trunks())
         .await
         .unwrap();
@@ -200,63 +146,134 @@ async fn a_review_only_pending_proposal_refreshes_trunks_before_reassessment() {
         .iter()
         .find(|event| event.event_type == EventType::InitiativeActionRequested)
         .unwrap();
+    assert!(apply.execute(action).await.unwrap().success);
+    let initiative =
+        || CampaignStore::load(&fixture.store).unwrap().initiative_view("shared").unwrap();
+    assert!(initiative().completion_proposal.is_some());
+    publish();
+    let contract = || foundry_sdk::files::read_to_string(fixture.root.join("contract.rs")).unwrap();
+    assert_eq!(contract(), "evidence");
+
+    let result = fixture
+        .steer(FakeAgentGateway::success_with(ask()), shell)
+        .execute(&fixture.trigger_holding_trunks())
+        .await
+        .unwrap();
+
+    assert!(result.success, "{}", result.summary);
+    assert!(initiative().completion_proposal.is_none());
+    assert_eq!(initiative().integration_results, []);
+    assert_eq!(contract(), "current origin contract");
+}
+
+#[tokio::test]
+async fn a_review_only_pending_proposal_refreshes_trunks_before_reassessment() {
+    let fixture = Fixture::new();
+    let origin: Arc<Mutex<Option<&str>>> = Arc::default();
+    let published = Arc::clone(&origin);
+    let shell = integration_host(
+        &fixture,
+        move |trunk, checkout| {
+            if let Some(contract) = *published.lock().unwrap() {
+                trunk.advance(checkout, contract);
+            }
+            runner_answer(true, "synced")
+        },
+        |_, _| panic!("a review-only initiative has no gate to run"),
+    );
+
+    reassess_after_origin_moved(&fixture, shell.clone(), fixture.apply(), || {
+        *origin.lock().unwrap() = Some("current origin contract");
+    })
+    .await;
+
+    // Before the proposal there was nothing to refresh; the pending proposal
+    // is what made the second pass update the trunks.
+    let specs: Vec<serde_json::Value> = shell
+        .invocations()
+        .iter()
+        .filter(|call| call.command == "python3")
+        .map(|call| serde_json::from_str(&call.args[2]).unwrap())
+        .collect();
+    assert_eq!(specs.len(), 1);
+    assert_eq!(specs[0]["mode"], "sync");
+    assert_eq!(specs[0]["projects"], serde_json::json!(["sample"]));
+}
+
+/// The same reassessment with the real runner fast-forwarding a real checkout.
+#[tokio::test]
+#[ignore = "integration: real git and python3"]
+async fn the_real_runner_refreshes_a_trunk_behind_origin() {
+    use crate::blocks::test_helpers::git_repo::{CleanProcessShellGateway, commit, git};
+    let fixture = Fixture::on_disk();
+    let root = fixture.root.as_path();
+    let configure = |dir: &Path| {
+        git(dir, &["config", "user.name", "Sandbox"]);
+        git(dir, &["config", "user.email", "sandbox@example.invalid"]);
+    };
+    foundry_sdk::files::write(root.join(".gitignore"), "campaigns.*\nledger.*\ninitiatives/\n")
+        .unwrap();
+    git(root, &["init", "-q", "-b", "main"]);
+    configure(root);
+    git(root, &["add", "contract.rs", ".gitignore"]);
+    git(root, &["commit", "-q", "-m", "Sandbox contract"]);
+    let remote = tempfile::tempdir().unwrap();
+    git(
+        remote.path(),
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            root.to_str().unwrap(),
+            "origin.git",
+        ],
+    );
+    let origin = remote.path().join("origin.git");
+    git(root, &["remote", "add", "origin", origin.to_str().unwrap()]);
     let apply = ApplyInitiativeAction::new(
         fixture.registry.clone(),
         fixture.store.clone(),
         fixture.ledger.clone(),
     );
-    assert!(apply.execute(action).await.unwrap().success);
-    assert!(
-        CampaignStore::load(&fixture.store)
-            .unwrap()
-            .initiative_view("shared")
-            .unwrap()
-            .completion_proposal
-            .is_some()
+
+    reassess_after_origin_moved(&fixture, Arc::new(CleanProcessShellGateway), apply, || {
+        git(remote.path(), &["clone", "-q", "origin.git", "upstream"]);
+        let upstream = remote.path().join("upstream");
+        configure(&upstream);
+        commit(&upstream, "contract.rs", "current origin contract", "Updated contract");
+        git(&upstream, &["push", "-q", "origin", "main"]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn trunks_that_cannot_be_updated_fail_every_gate_without_running_one() {
+    let fixture = Fixture::new();
+    gate(&fixture, None);
+    let shell = integration_host(
+        &fixture,
+        |_, _| exited(1, "origin is unreachable"),
+        |_, _| panic!("a gate must not run on trunks that may be old"),
     );
-    let updated = remote.path().join("upstream");
-    git(remote.path(), &["clone", origin.to_str().unwrap(), updated.to_str().unwrap()]);
-    git(&updated, &["config", "user.name", "Sandbox"]);
-    git(&updated, &["config", "user.email", "sandbox@example.invalid"]);
-    foundry_sdk::files::write(updated.join("contract.rs"), "current origin contract").unwrap();
-    git(&updated, &["add", "contract.rs"]);
-    git(&updated, &["commit", "-m", "Updated contract"]);
-    // Push by path, not remote name: an inherited `remote.origin.pushurl`
-    // (e.g. an agent session's push block) must not redirect this fixture.
-    git(&updated, &["push", origin.to_str().unwrap(), "main"]);
-    assert_eq!(
-        foundry_sdk::files::read_to_string(fixture.temp.path().join("contract.rs")).unwrap(),
-        "evidence"
-    );
-    let result = fixture
-        .steer(FakeAgentGateway::success_with(ask()), Arc::new(ProcessShellGateway))
+    fixture
+        .steer(FakeAgentGateway::success_with(ask()), shell)
         .execute(&fixture.trigger_holding_trunks())
         .await
         .unwrap();
-    assert!(result.success, "{}", result.summary);
     let initiative =
         CampaignStore::load(&fixture.store).unwrap().initiative_view("shared").unwrap();
-    assert!(initiative.completion_proposal.is_none());
-    assert!(
-        initiative.integration_results.is_empty(),
-        "expected `initiative.integration_results` to be empty: {:?}",
-        initiative.integration_results
-    );
-    assert_eq!(
-        foundry_sdk::files::read_to_string(fixture.temp.path().join("contract.rs")).unwrap(),
-        "current origin contract"
-    );
+    assert!(!initiative.integration_results[0].passed);
+    assert!(initiative.integration_results[0].report.contains("origin is unreachable"));
 }
 
 #[tokio::test]
 async fn stage_records_one_campaign_without_starting_or_spending_a_cycle() {
     let fixture = Fixture::new();
-    repository(&fixture);
     let agent = FakeAgentGateway::success_with(
         r#"{"action":{"decision":"stage","campaign":{"name":"uncovered","project":"sample","mission":"Connect both contracts","done_evidence":[{"kind":"review","statement":"connected"}]}},"audits":[]}"#,
     );
     let result = fixture
-        .steer(agent, Arc::new(ProcessShellGateway))
+        .steer(agent, fixture.git())
         .execute(&Fixture::trigger(None))
         .await
         .unwrap();
@@ -269,14 +286,7 @@ async fn stage_records_one_campaign_without_starting_or_spending_a_cycle() {
         .iter()
         .find(|event| event.event_type == EventType::InitiativeActionRequested)
         .unwrap();
-    let applied = ApplyInitiativeAction::new(
-        fixture.registry.clone(),
-        fixture.store.clone(),
-        fixture.ledger.clone(),
-    )
-    .execute(action)
-    .await
-    .unwrap();
+    let applied = fixture.apply().execute(action).await.unwrap();
     assert!(applied.success, "{}", applied.summary);
     // Staging starts no work. With members still eligible it asks for one
     // follow-up assessment, which is the only event.
@@ -288,29 +298,29 @@ async fn stage_records_one_campaign_without_starting_or_spending_a_cycle() {
 #[tokio::test]
 async fn named_host_uses_ssh_with_remote_registry_and_changed_trunks_fail() {
     let fixture = Fixture::new();
-    repository(&fixture);
     gate(&fixture, Some("integration.example.invalid"));
-    let shell = GateShell::new(true, "remote capture proof");
+    let shell = gate_host(&fixture, true, "remote capture proof");
     let result = fixture
         .steer(FakeAgentGateway::success_with(ask()), shell.clone())
         .execute(&fixture.trigger_holding_trunks())
         .await
         .unwrap();
     assert!(result.success, "{}", result.summary);
-    {
-        let calls = shell.calls.lock().unwrap();
-        let remote = calls.iter().find(|(command, _)| command == "ssh").unwrap();
-        assert!(remote.1.iter().any(|arg| arg == "BatchMode=yes"));
-        assert!(remote.1.iter().any(|arg| arg.contains("registry") && arg.contains("--json")));
-    }
+    let calls = shell.invocations();
+    let remote = calls.iter().find(|call| call.command == "ssh").unwrap();
+    assert!(remote.args.iter().any(|arg| arg == "BatchMode=yes"));
+    assert!(remote.args.iter().any(|arg| arg == "integration.example.invalid"));
+    assert!(remote.args.iter().any(|arg| arg.contains("registry") && arg.contains("--json")));
     let fixture = Fixture::new();
-    repository(&fixture);
     gate(&fixture, None);
-    let shell = Arc::new(GateShell {
-        result: serde_json::json!({"passed":true,"exit_code":0,"report":"command succeeded","artifacts":["sample/contract.rs"]}),
-        calls: Mutex::new(vec![]),
-        change_trunk: true,
-    });
+    let shell = integration_host(
+        &fixture,
+        |_, _| runner_answer(true, "synced"),
+        |trunk, checkout| {
+            trunk.advance(checkout, "changed during gate");
+            runner_answer(true, "command succeeded")
+        },
+    );
     fixture
         .steer(FakeAgentGateway::success_with(ask()), shell)
         .execute(&fixture.trigger_holding_trunks())
@@ -326,7 +336,6 @@ async fn named_host_uses_ssh_with_remote_registry_and_changed_trunks_fail() {
 async fn a_steer_started_beside_member_work_skips_integration_and_records_why() {
     use foundry_sdk::work_item::{WorkItem, WorkItemKind, WorkItemSpec, WorkLane};
     let fixture = Fixture::new();
-    repository(&fixture);
     gate(&fixture, None);
     // Pacing started the steer beside a member cycle, so it holds no trunk.
     let trigger = fixture.trigger_reserving(&[]);
@@ -344,16 +353,16 @@ async fn a_steer_started_beside_member_work_skips_integration_and_records_why() 
     ));
     ledger.save(&fixture.ledger).unwrap();
     // A gate that ran would fail and file a regression finding.
-    let shell = GateShell::new(false, "contract mismatch");
+    let shell = gate_host(&fixture, false, "contract mismatch");
     let agent = FakeAgentGateway::success_with(ask());
     let result = fixture.steer(agent.clone(), shell.clone()).execute(&trigger).await.unwrap();
     assert!(result.success, "{}", result.summary);
 
-    let calls = shell.calls.lock().unwrap().clone();
+    let calls = shell.invocations();
     assert!(
         !calls
             .iter()
-            .any(|(command, _)| matches!(command.as_str(), "python3" | "ssh" | "hostname")),
+            .any(|call| matches!(call.command.as_str(), "python3" | "ssh" | "hostname")),
         "integration touched the host or a trunk: {calls:?}"
     );
     assert!(!result.events.iter().any(|event| event.event_type == EventType::FindingRecorded));
@@ -374,7 +383,6 @@ async fn a_steer_started_beside_member_work_skips_integration_and_records_why() 
 #[tokio::test]
 async fn premature_done_without_eligible_repairs_records_recovery_and_no_owner_question() {
     let fixture = Fixture::new();
-    repository(&fixture);
     gate(&fixture, None);
     let mut store = CampaignStore::load(&fixture.store).unwrap();
     for campaign in &mut store.campaigns {
@@ -390,13 +398,11 @@ async fn premature_done_without_eligible_repairs_records_recovery_and_no_owner_q
         )
         .unwrap();
     store.save(&fixture.store).unwrap();
-    let agent = FakeAgentGateway::success_with(
-        r#"{"action":{"decision":"done","reviews":[{"statement":"works","affirmed":true,"evidence":["sample/contract.rs"]}]},"audits":[]}"#,
-    );
+    let agent = FakeAgentGateway::success_with(DONE);
     let mut settled_trigger = fixture.trigger_holding_trunks();
     settled_trigger.payload["trigger_id"] = serde_json::json!("worker-settled");
     let result = fixture
-        .steer(agent, GateShell::new(false, "contract probe failed"))
+        .steer(agent, gate_host(&fixture, false, "contract probe failed"))
         .execute(&settled_trigger)
         .await
         .unwrap();
@@ -406,14 +412,7 @@ async fn premature_done_without_eligible_repairs_records_recovery_and_no_owner_q
         .iter()
         .find(|event| event.event_type == EventType::InitiativeActionRequested)
         .unwrap();
-    let applied = super::action::ApplyInitiativeAction::new(
-        fixture.registry.clone(),
-        fixture.store.clone(),
-        fixture.ledger.clone(),
-    )
-    .execute(action)
-    .await
-    .unwrap();
+    let applied = fixture.apply().execute(action).await.unwrap();
     assert!(applied.success, "{}", applied.summary);
     assert!(
         applied
@@ -452,7 +451,6 @@ async fn premature_done_without_eligible_repairs_records_recovery_and_no_owner_q
 #[tokio::test]
 async fn fresh_done_evidence_rechecks_a_previous_completion_precondition_without_owner_policy() {
     let fixture = Fixture::new();
-    repository(&fixture);
     gate(&fixture, None);
     let mut store = CampaignStore::load(&fixture.store).unwrap();
     store
@@ -465,11 +463,9 @@ async fn fresh_done_evidence_rechecks_a_previous_completion_precondition_without
         )
         .unwrap();
     store.save(&fixture.store).unwrap();
-    let agent = FakeAgentGateway::success_with(
-        r#"{"action":{"decision":"done","reviews":[{"statement":"works","affirmed":true,"evidence":["sample/contract.rs"]}]},"audits":[]}"#,
-    );
+    let agent = FakeAgentGateway::success_with(DONE);
     let result = fixture
-        .steer(agent, GateShell::new(true, "current gate capture passes"))
+        .steer(agent, gate_host(&fixture, true, "current gate capture passes"))
         .execute(&fixture.trigger_holding_trunks())
         .await
         .unwrap();
@@ -479,14 +475,7 @@ async fn fresh_done_evidence_rechecks_a_previous_completion_precondition_without
         .iter()
         .find(|event| event.event_type == EventType::InitiativeActionRequested)
         .unwrap();
-    let applied = ApplyInitiativeAction::new(
-        fixture.registry.clone(),
-        fixture.store.clone(),
-        fixture.ledger.clone(),
-    )
-    .execute(action)
-    .await
-    .unwrap();
+    let applied = fixture.apply().execute(action).await.unwrap();
     assert!(applied.success, "{}", applied.summary);
     assert!(
         applied

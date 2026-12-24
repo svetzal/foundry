@@ -62,11 +62,22 @@ pub fn effective_gate_timeout(
         .unwrap_or(std::time::Duration::MAX)
 }
 
+#[cfg(not(test))]
+fn host_scale_setting() -> Option<String> {
+    std::env::var(GATE_TIMEOUT_SCALE_ENV).ok()
+}
+
+/// Tests run at the default scale, whatever the host sets.
+#[cfg(test)]
+fn host_scale_setting() -> Option<String> {
+    None
+}
+
 /// This host's gate-timeout scale ([`GATE_TIMEOUT_SCALE_ENV`]), read once.
 pub(crate) fn host_gate_timeout_scale() -> f64 {
     static SCALE: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     *SCALE.get_or_init(|| {
-        let raw = std::env::var(GATE_TIMEOUT_SCALE_ENV).ok();
+        let raw = host_scale_setting();
         let set = raw.as_deref().is_some_and(|r| !r.trim().is_empty());
         let valid = raw.as_deref().and_then(|r| r.trim().parse::<f64>().ok()).is_some_and(|f| f.is_finite() && f > 0.0);
         if set && !valid {
@@ -312,17 +323,14 @@ mod tests {
         let mut timed = gate("slow", "cargo test --workspace", true);
         timed.timeout = Some(std::time::Duration::from_secs(1_800));
         let gates = vec![gate("test", "cargo test", true), timed];
-        let dir = std::env::temp_dir();
+        let dir = std::path::PathBuf::from("/work");
 
         run_gates(&gates, &dir, shell.as_ref()).await.unwrap();
 
-        // The host scale (FOUNDRY_GATE_TIMEOUT_SCALE) applies to both, so a
-        // host that sets it still runs this test hermetically.
-        let scale = host_gate_timeout_scale();
         let calls = shell.invocations();
-        assert_eq!(calls[0].timeout, Some(DEFAULT_GATE_TIMEOUT.mul_f64(scale)));
+        assert_eq!(calls[0].timeout, Some(DEFAULT_GATE_TIMEOUT));
         assert_eq!(DEFAULT_GATE_TIMEOUT, std::time::Duration::from_secs(600));
-        assert_eq!(calls[1].timeout, Some(std::time::Duration::from_secs(1_800).mul_f64(scale)));
+        assert_eq!(calls[1].timeout, Some(std::time::Duration::from_secs(1_800)));
     }
 
     #[tokio::test]
@@ -332,7 +340,7 @@ mod tests {
             gate("fmt", "cargo fmt --check", true),
             gate("test", "cargo test", true),
         ];
-        let dir = std::env::temp_dir();
+        let dir = std::path::PathBuf::from("/work");
 
         let result = run_gates(&gates, &dir, shell.as_ref()).await.unwrap();
 
@@ -349,7 +357,7 @@ mod tests {
     async fn required_gate_fails() {
         let shell = FakeShellGateway::failure("lint error");
         let gates = vec![gate("clippy", "cargo clippy", true)];
-        let dir = std::env::temp_dir();
+        let dir = std::path::PathBuf::from("/work");
 
         let result = run_gates(&gates, &dir, shell.as_ref()).await.unwrap();
 
@@ -379,7 +387,7 @@ mod tests {
             gate("fmt", "cargo fmt --check", true),
             gate("lint-optional", "cargo clippy", false),
         ];
-        let dir = std::env::temp_dir();
+        let dir = std::path::PathBuf::from("/work");
 
         let result = run_gates(&gates, &dir, shell.as_ref()).await.unwrap();
 
@@ -413,7 +421,7 @@ mod tests {
             },
         ]);
         let gates = vec![gate_with_fix("format", "fmt --check", "fmt", true)];
-        let dir = std::env::temp_dir();
+        let dir = std::path::PathBuf::from("/work");
 
         let result = run_gates(&gates, &dir, shell.as_ref()).await.unwrap();
 
@@ -453,7 +461,7 @@ mod tests {
             "build --fix",
             true,
         )];
-        let dir = std::env::temp_dir();
+        let dir = std::path::PathBuf::from("/work");
 
         let result = run_gates(&gates, &dir, shell.as_ref()).await.unwrap();
 
@@ -467,7 +475,7 @@ mod tests {
     async fn gate_without_fix_command_does_not_self_heal() {
         let shell = FakeShellGateway::failure("lint error");
         let gates = vec![gate("clippy", "cargo clippy", true)];
-        let dir = std::env::temp_dir();
+        let dir = std::path::PathBuf::from("/work");
 
         let result = run_gates(&gates, &dir, shell.as_ref()).await.unwrap();
 
@@ -478,7 +486,7 @@ mod tests {
     #[tokio::test]
     async fn empty_gates_returns_all_passed() {
         let shell = FakeShellGateway::success();
-        let dir = std::env::temp_dir();
+        let dir = std::path::PathBuf::from("/work");
 
         let result = run_gates(&[], &dir, shell.as_ref()).await.unwrap();
 
@@ -497,7 +505,7 @@ mod tests {
             timeout: Some(Duration::from_secs(60)),
             fix_command: None,
         }];
-        let dir = std::env::temp_dir();
+        let dir = std::path::PathBuf::from("/work");
 
         let result = run_gates(&gates, &dir, shell.as_ref()).await.unwrap();
 
@@ -513,7 +521,7 @@ mod tests {
             success: true,
         });
         let gates = vec![gate("test", "cargo test", true)];
-        let dir = std::env::temp_dir();
+        let dir = std::path::PathBuf::from("/work");
 
         let result = run_gates(&gates, &dir, shell.as_ref()).await.unwrap();
 
@@ -749,7 +757,7 @@ mod tests {
     async fn invocations_use_sh_c() {
         let shell: Arc<FakeShellGateway> = FakeShellGateway::success();
         let gates = vec![gate("fmt", "cargo fmt --check", true)];
-        let dir = std::env::temp_dir();
+        let dir = std::path::PathBuf::from("/work");
 
         run_gates(&gates, &dir, shell.as_ref()).await.unwrap();
 
@@ -781,7 +789,7 @@ mod tests {
             "cargo fmt",
             true,
         )];
-        let dir = std::env::temp_dir();
+        let dir = std::path::PathBuf::from("/work");
 
         run_gates(&gates, &dir, shell.as_ref()).await.unwrap();
 

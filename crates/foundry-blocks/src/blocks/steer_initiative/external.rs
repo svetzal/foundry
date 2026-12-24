@@ -1,40 +1,72 @@
 use foundry_sdk::files::FileProbe as _;
+use foundry_sdk::gateway::CommandResult;
 use foundry_sdk::initiative::derive::IntentProjection;
 use foundry_sdk::initiative::{Initiative, SteeringExternalContext, SteeringRepositoryIdentity};
 use foundry_sdk::registry::Registry;
 use std::path::Path;
 
-fn command(root: &Path, executable: &str, args: &[&str]) -> anyhow::Result<String> {
-    let result = std::process::Command::new(executable).args(args).current_dir(root).output()?;
-    if !result.status.success() {
-        anyhow::bail!("cannot validate steering evidence: {executable} failed ({})", result.status);
-    }
-    Ok(String::from_utf8(result.stdout)?)
+/// Runs one read-only command in a directory, as [`process`] does.
+pub(super) type Commands =
+    dyn Fn(&Path, &str, &[&str]) -> anyhow::Result<CommandResult> + Send + Sync;
+
+/// Run a real command and wait for it.
+pub(super) fn process(
+    root: &Path,
+    executable: &str,
+    args: &[&str],
+) -> anyhow::Result<CommandResult> {
+    let output = std::process::Command::new(executable).args(args).current_dir(root).output()?;
+    Ok(CommandResult {
+        stdout: String::from_utf8(output.stdout)?,
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        exit_code: output.status.code().unwrap_or(-1),
+        success: output.status.success(),
+    })
 }
-fn projection(root: &Path) -> anyhow::Result<String> {
+
+fn command(
+    commands: &Commands,
+    root: &Path,
+    executable: &str,
+    args: &[&str],
+) -> anyhow::Result<String> {
+    let result = commands(root, executable, args)?;
+    if !result.success {
+        anyhow::bail!(
+            "cannot validate steering evidence: {executable} failed (exit status: {})",
+            result.exit_code
+        );
+    }
+    Ok(result.stdout)
+}
+fn projection(commands: &Commands, root: &Path) -> anyhow::Result<String> {
     for path in [
         ".et/projection.json",
         ".alloy/projections/et.json",
         ".alloy/projections/epilogue.json",
     ] {
-        let result = std::process::Command::new("git")
-            .args(["show", &format!("HEAD:{path}")])
-            .current_dir(root)
-            .output()?;
-        if result.status.success() {
-            return Ok(serde_json::to_string(&serde_json::from_slice::<IntentProjection>(
+        let result = commands(root, "git", &["show", &format!("HEAD:{path}")])?;
+        if result.success {
+            return Ok(serde_json::to_string(&serde_json::from_str::<IntentProjection>(
                 &result.stdout,
             )?)?);
         }
     }
     let projection = IntentProjection {
-        goals: serde_json::from_str(&command(root, "et", &["list", "goals", "--all", "--json"])?)?,
+        goals: serde_json::from_str(&command(
+            commands,
+            root,
+            "et",
+            &["list", "goals", "--all", "--json"],
+        )?)?,
         interactions: serde_json::from_str(&command(
+            commands,
             root,
             "et",
             &["list", "interactions", "--all", "--json"],
         )?)?,
         journeys: serde_json::from_str(&command(
+            commands,
             root,
             "et",
             &["list", "journeys", "--all", "--json"],
@@ -44,6 +76,15 @@ fn projection(root: &Path) -> anyhow::Result<String> {
 }
 
 pub fn capture(
+    initiative: &Initiative,
+    registry: &Registry,
+) -> anyhow::Result<SteeringExternalContext> {
+    capture_with(&process, initiative, registry)
+}
+
+/// [`capture`], reading repositories and intent through `commands`.
+pub(super) fn capture_with(
+    commands: &Commands,
     initiative: &Initiative,
     registry: &Registry,
 ) -> anyhow::Result<SteeringExternalContext> {
@@ -58,10 +99,20 @@ pub fn capture(
             project: project.clone(),
             root: root.to_string_lossy().into_owned(),
             registry: serde_json::to_string(entry)?,
-            trunk: command(&root, "git", &["rev-parse", "--verify", "--end-of-options", &branch])?,
-            head: command(&root, "git", &["rev-parse", "--verify", "HEAD"])?,
-            status: command(&root, "git", &["status", "--porcelain", "--untracked-files=all"])?,
-            diff: command(&root, "git", &["diff", "HEAD", "--"])?,
+            trunk: command(
+                commands,
+                &root,
+                "git",
+                &["rev-parse", "--verify", "--end-of-options", &branch],
+            )?,
+            head: command(commands, &root, "git", &["rev-parse", "--verify", "HEAD"])?,
+            status: command(
+                commands,
+                &root,
+                "git",
+                &["status", "--porcelain", "--untracked-files=all"],
+            )?,
+            diff: command(commands, &root, "git", &["diff", "HEAD", "--"])?,
         });
     }
     Ok(SteeringExternalContext {
@@ -70,7 +121,7 @@ pub fn capture(
         intent: initiative
             .derive_source
             .as_ref()
-            .map(|source| projection(Path::new(&source.repo)))
+            .map(|source| projection(commands, Path::new(&source.repo)))
             .transpose()?,
         brief: initiative.brief.clone(),
         brief_content: initiative
@@ -87,6 +138,16 @@ pub fn validate_steering_external_context(
     expected: &SteeringExternalContext,
     registry: &Registry,
 ) -> anyhow::Result<bool> {
+    validate_with(&process, expected, registry)
+}
+
+/// [`validate_steering_external_context`], reading repositories and intent
+/// through `commands`.
+pub(super) fn validate_with(
+    commands: &Commands,
+    expected: &SteeringExternalContext,
+    registry: &Registry,
+) -> anyhow::Result<bool> {
     // Only current external inputs are read. No initiative persistence format is consumed.
     for repo in &expected.repositories {
         let Some(entry) = registry.find_project(&repo.project) else {
@@ -97,12 +158,12 @@ pub fn validate_steering_external_context(
             return Ok(false);
         }
         let branch = format!("refs/heads/{}", entry.branch);
-        if command(&root, "git", &["rev-parse", "--verify", "--end-of-options", &branch])?
+        if command(commands, &root, "git", &["rev-parse", "--verify", "--end-of-options", &branch])?
             != repo.trunk
-            || command(&root, "git", &["rev-parse", "--verify", "HEAD"])? != repo.head
-            || command(&root, "git", &["status", "--porcelain", "--untracked-files=all"])?
+            || command(commands, &root, "git", &["rev-parse", "--verify", "HEAD"])? != repo.head
+            || command(commands, &root, "git", &["status", "--porcelain", "--untracked-files=all"])?
                 != repo.status
-            || command(&root, "git", &["diff", "HEAD", "--"])? != repo.diff
+            || command(commands, &root, "git", &["diff", "HEAD", "--"])? != repo.diff
         {
             return Ok(false);
         }
@@ -110,7 +171,7 @@ pub fn validate_steering_external_context(
     let intent = expected
         .derive_source
         .as_ref()
-        .map(|source| projection(Path::new(&source.repo)))
+        .map(|source| projection(commands, Path::new(&source.repo)))
         .transpose()?;
     let brief = expected
         .brief

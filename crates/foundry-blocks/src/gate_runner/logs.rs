@@ -443,7 +443,7 @@ mod tests {
 
     #[test]
     fn directories_older_than_the_max_age_are_selected() {
-        let now = SystemTime::now();
+        let now = written();
         let entries = [
             run_dir("20260901T000000Z-a", 20, 10, now),
             run_dir("20261010T000000Z-b", 6, 10, now),
@@ -457,7 +457,7 @@ mod tests {
 
     #[test]
     fn the_size_cap_deletes_oldest_first_until_under() {
-        let now = SystemTime::now();
+        let now = written();
         let policy = RetentionPolicy {
             max_age: GATE_LOG_MAX_AGE,
             max_total_bytes: 250,
@@ -476,7 +476,7 @@ mod tests {
 
     #[test]
     fn the_directory_just_written_is_never_selected() {
-        let now = SystemTime::now();
+        let now = written();
         let policy = RetentionPolicy {
             max_age: Duration::ZERO,
             max_total_bytes: 0,
@@ -493,10 +493,18 @@ mod tests {
 
     #[test]
     fn nothing_is_selected_inside_the_limits() {
-        let now = SystemTime::now();
+        let now = written();
         let entries = [run_dir("20261001T000000Z-a", 1, 100, now)];
         let pruned = select_for_pruning(&entries, now, &RetentionPolicy::default(), "x");
         assert!(pruned.is_empty(), "{pruned:?}");
+    }
+
+    /// When every file in a `MemoryDir` counts as written.
+    fn written() -> SystemTime {
+        let home = foundry_sdk::test_support::MemoryDir::new();
+        let file = home.path().join("file");
+        foundry_sdk::files::write(&file, "").unwrap();
+        foundry_sdk::files::metadata(&file).unwrap().modified().unwrap()
     }
 
     fn make_run(root: &Path, name: &str, bytes: usize) {
@@ -511,7 +519,7 @@ mod tests {
         let root = home.path().join("gate-logs");
         make_run(&root, "20261001T000000Z-old", 10);
         make_run(&root, "20261016T000000Z-new", 10);
-        let later = SystemTime::now() + DAY * 15;
+        let later = written() + DAY * 15;
 
         prune_gate_logs(&root, "20261016T000000Z-new", later, &RetentionPolicy::default()).unwrap();
 
@@ -531,16 +539,38 @@ mod tests {
             max_total_bytes: 150,
         };
 
-        prune_gate_logs(&root, "20261003T000000Z-c", SystemTime::now(), &policy).unwrap();
+        prune_gate_logs(&root, "20261003T000000Z-c", written(), &policy).unwrap();
 
         assert!(!root.join("20261001T000000Z-a").present());
         assert!(!root.join("20261002T000000Z-b").present());
         assert!(root.join("20261003T000000Z-c").present());
     }
 
-    #[cfg(unix)]
     #[test]
     fn prune_never_deletes_outside_the_gate_log_root() {
+        let home = foundry_sdk::test_support::MemoryDir::new();
+        let evidence = home.path().join("evidence");
+        let root = evidence.join("gate-logs");
+        make_run(&root, "20261001T000000Z-a", 100);
+        make_run(&evidence, "trace-1", 100);
+        foundry_sdk::files::write(root.join("20260101T000000Z-file"), "x").unwrap();
+        let policy = RetentionPolicy {
+            max_age: Duration::ZERO,
+            max_total_bytes: 0,
+        };
+
+        prune_gate_logs(&root, "none", written() + DAY, &policy).unwrap();
+
+        assert!(!root.join("20261001T000000Z-a").present());
+        assert!(evidence.join("trace-1").join("gate.stdout.log").present());
+        assert!(!foundry_sdk::files::FileKind::Symlink.is_dir(), "symlinks are not candidates");
+        assert!(root.join("20260101T000000Z-file").present(), "files are not candidates");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "integration: real symbolic links"]
+    fn prune_never_follows_a_real_symlink_out_of_the_gate_log_root() {
         let home = tempfile::tempdir().unwrap();
         let evidence = home.path().join("evidence");
         let root = evidence.join("gate-logs");
@@ -566,9 +596,7 @@ mod tests {
     fn a_missing_root_is_an_error_not_a_panic() {
         let home = foundry_sdk::test_support::MemoryDir::new();
         let root = home.path().join("absent");
-        assert!(
-            prune_gate_logs(&root, "x", SystemTime::now(), &RetentionPolicy::default()).is_err()
-        );
+        assert!(prune_gate_logs(&root, "x", written(), &RetentionPolicy::default()).is_err());
     }
 
     #[test]

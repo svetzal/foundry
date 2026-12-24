@@ -363,7 +363,7 @@ impl SettleWorkItem {
         Self {
             store_path,
             registry: None,
-            worktrees: foundry_sdk::paths::worktrees_dir(),
+            worktrees: crate::run_home::worktrees_dir(),
         }
     }
 
@@ -374,7 +374,7 @@ impl SettleWorkItem {
         Self {
             store_path,
             registry: Some(registry),
-            worktrees: foundry_sdk::paths::worktrees_dir(),
+            worktrees: crate::run_home::worktrees_dir(),
         }
     }
 

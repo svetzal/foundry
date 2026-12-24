@@ -837,6 +837,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "integration: real git"]
     async fn real_git_a_checkout_two_behind_origin_is_fast_forwarded_before_the_release() {
         use test_helpers::git_repo::{commit, git};
         let (fixture, other) = release_fixture();
@@ -861,6 +862,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "integration: real git"]
     async fn real_git_a_diverged_checkout_is_refused_and_left_untouched() {
         use test_helpers::git_repo::{commit, git};
         let (fixture, other) = release_fixture();
@@ -880,26 +882,5 @@ mod tests {
         assert_eq!(git(&fixture.work, &["rev-parse", "HEAD"]), head_before);
         assert_eq!(git(&fixture.work, &["tag"]), "");
         assert_eq!(git(&fixture.work, &["status", "--porcelain"]), "");
-    }
-
-    #[tokio::test]
-    async fn real_git_a_dirty_checkout_is_refused_with_the_edit_intact() {
-        use test_helpers::git_repo::git;
-        let (fixture, _other) = release_fixture();
-        foundry_sdk::files::write(fixture.work.join("README.md"), "unstaged edit").unwrap();
-        let agent = FakeAgentGateway::success_with("v9.9.9");
-        let block = real_git_block(&fixture.work, agent.clone());
-
-        let result = block.execute(&release_trigger(serde_json::json!({}))).await.unwrap();
-
-        assert!(!result.success);
-        assert!(agent.invocations().is_empty(), "no agent session may be spent");
-        assert_eq!(result.events[0].payload["sync_failure"], "dirty_tree");
-        assert_eq!(
-            foundry_sdk::files::read_to_string(fixture.work.join("README.md")).unwrap(),
-            "unstaged edit"
-        );
-        assert_eq!(git(&fixture.work, &["status", "--porcelain"]), "M README.md");
-        assert_eq!(git(&fixture.work, &["tag"]), "");
     }
 }

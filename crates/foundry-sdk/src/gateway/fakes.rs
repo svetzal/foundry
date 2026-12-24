@@ -36,10 +36,36 @@ pub struct ShellInvocation {
     pub timeout: Option<Duration>,
 }
 
+/// Decides the answer to one shell invocation.
+type ShellScript = Box<dyn Fn(&ShellInvocation) -> Result<CommandResult> + Send + Sync>;
+
 /// Behaviour specification for a single `FakeShellGateway` response.
 enum ShellResponse {
     Fixed(CommandResult),
     Sequence(Vec<CommandResult>),
+    Answered(ShellScript),
+}
+
+/// A command that exited 0 having printed `stdout`.
+#[must_use]
+pub fn printed(stdout: impl Into<String>) -> CommandResult {
+    CommandResult {
+        stdout: stdout.into(),
+        stderr: String::new(),
+        exit_code: 0,
+        success: true,
+    }
+}
+
+/// A command that exited `exit_code` having printed `stderr` to its error stream.
+#[must_use]
+pub fn exited(exit_code: i32, stderr: impl Into<String>) -> CommandResult {
+    CommandResult {
+        stdout: String::new(),
+        stderr: stderr.into(),
+        exit_code,
+        success: exit_code == 0,
+    }
 }
 
 /// Fake shell gateway for use in tests.
@@ -52,7 +78,28 @@ pub struct FakeShellGateway {
     index: Mutex<usize>,
 }
 
+impl ShellInvocation {
+    /// The arguments as `&str`, for matching with slice patterns.
+    #[must_use]
+    pub fn args(&self) -> Vec<&str> {
+        self.args.iter().map(String::as_str).collect()
+    }
+}
+
 impl FakeShellGateway {
+    /// Answer each call by what it asked for, so a test depends on what a
+    /// command means and not on how many commands came before it. `Err` is a
+    /// command that could not run at all, or was killed at its time limit.
+    pub fn answering(
+        script: impl Fn(&ShellInvocation) -> Result<CommandResult> + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            response: ShellResponse::Answered(Box::new(script)),
+            invocations: Arc::new(Mutex::new(vec![])),
+            index: Mutex::new(0),
+        })
+    }
+
     /// Always return the same result for every call.
     pub fn always(result: CommandResult) -> Arc<Self> {
         Arc::new(Self {
@@ -97,8 +144,9 @@ impl FakeShellGateway {
         self.invocations.lock().unwrap().clone()
     }
 
-    fn next_result(&self) -> CommandResult {
-        match &self.response {
+    fn result_for(&self, invocation: &ShellInvocation) -> Result<CommandResult> {
+        Ok(match &self.response {
+            ShellResponse::Answered(script) => return script(invocation),
             ShellResponse::Fixed(r) => r.clone(),
             ShellResponse::Sequence(seq) => {
                 let mut idx = self.index.lock().unwrap();
@@ -106,7 +154,7 @@ impl FakeShellGateway {
                 *idx += 1;
                 r
             }
-        }
+        })
     }
 }
 
@@ -126,9 +174,9 @@ impl ShellGateway for FakeShellGateway {
             env: env.map(<[_]>::to_vec).unwrap_or_default(),
             timeout,
         };
-        self.invocations.lock().unwrap().push(inv);
-        let result = self.next_result();
-        Box::pin(async move { Ok(result) })
+        self.invocations.lock().unwrap().push(inv.clone());
+        // Decided when the caller awaits the command, as a real one runs then.
+        Box::pin(async move { self.result_for(&inv) })
     }
 }
 

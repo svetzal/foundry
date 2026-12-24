@@ -106,7 +106,7 @@ impl World {
 
         // The cycle's worktree, as `prepare_task_workspace` lays it out, with
         // the agent's uncommitted edit in it.
-        let worktree = foundry_sdk::paths::worktrees_dir().join(PROJECT).join(WORKSPACE);
+        let worktree = root.join("worktrees").join(PROJECT).join(WORKSPACE);
         foundry_sdk::files::create_dir_all(worktree.parent().unwrap()).unwrap();
         git(
             &checkout,
@@ -183,9 +183,12 @@ impl World {
     }
 
     fn blocks(&self) -> Vec<Box<dyn TaskBlock>> {
-        let worktrees = foundry_sdk::paths::worktrees_dir();
+        let worktrees = self.root.join("worktrees");
         vec![
-            Box::new(DisposeCampaignWork::new(Arc::clone(&self.registry), self.ledger.clone())),
+            Box::new(
+                DisposeCampaignWork::new(Arc::clone(&self.registry), self.ledger.clone())
+                    .with_home(worktrees.clone(), self.root.join("preserved")),
+            ),
             Box::new(SettleCarriedCampaignWork::new(self.ledger.clone(), self.campaigns.clone())),
             Box::new(DisposeCancelledWork::new(
                 Arc::clone(&self.registry),
@@ -252,7 +255,7 @@ impl World {
         let block = ReconcileWork::new(
             Arc::clone(&self.registry),
             self.ledger.clone(),
-            foundry_sdk::paths::worktrees_dir(),
+            self.root.join("worktrees"),
             self.root.join("events"),
             self.root.join("digest"),
         )

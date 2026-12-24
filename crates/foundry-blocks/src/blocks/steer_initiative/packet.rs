@@ -263,7 +263,13 @@ pub(super) fn checked_evidence_path(root: &Path, relative: &str) -> anyhow::Resu
     }
     let root = root.resolved()?;
     let path = root.join(relative).resolved()?;
-    if !path.starts_with(&root) {
+    contained(&root, path)
+}
+
+/// `path` when it lies in `root`. Both are resolved, so a symbolic link counts
+/// as the place it leads to.
+fn contained(root: &Path, path: PathBuf) -> anyhow::Result<PathBuf> {
+    if !path.starts_with(root) {
         anyhow::bail!("audit reference escapes its registered project");
     }
     Ok(path)
@@ -313,7 +319,7 @@ mod tests {
         );
         let eligibility = store.steering_precheck("shared", &[], &[]).unwrap();
         let prompt =
-            prompt(&snapshot, &store, &[], None, "[]", &eligibility, fixture.temp.path()).unwrap();
+            prompt(&snapshot, &store, &[], None, "[]", &eligibility, &fixture.root).unwrap();
         assert!(
             prompt
                 .text
@@ -344,7 +350,7 @@ mod tests {
         let snapshot = store.begin_steering("shared", "stage-schema").unwrap();
         let eligibility = store.steering_precheck("shared", &[], &[]).unwrap();
         let prompt =
-            prompt(&snapshot, &store, &[], None, "[]", &eligibility, fixture.temp.path()).unwrap();
+            prompt(&snapshot, &store, &[], None, "[]", &eligibility, &fixture.root).unwrap();
         let example = prompt.text.lines().find_map(|line| line.strip_prefix("stage: ")).unwrap();
         let response = parse_response(&format!(r#"{{"action":{example},"audits":[]}}"#)).unwrap();
         let SteeringDecision::Stage { campaign, member } = response.action else {
@@ -383,8 +389,22 @@ mod tests {
         assert!(checked_evidence_path(repo.path(), "/tmp/outside.rs").is_err());
     }
 
+    #[test]
+    fn evidence_that_resolves_outside_the_checkout_is_refused() {
+        let root = Path::new("/work/sample");
+        let inside = PathBuf::from("/work/sample/contract.rs");
+
+        assert_eq!(contained(root, inside.clone()).unwrap(), inside);
+        assert!(contained(root, root.to_path_buf()).is_ok());
+        for outside in ["/work/sibling/contract.rs", "/work/sample-two/contract.rs"] {
+            let error = contained(root, PathBuf::from(outside)).unwrap_err();
+            assert!(error.to_string().contains("escapes its registered project"), "{error}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
+    #[ignore = "integration: real symbolic links"]
     fn an_evidence_symlink_cannot_relabel_a_sibling_checkout() {
         let repo = tempfile::tempdir().unwrap();
         let sibling = tempfile::tempdir().unwrap();

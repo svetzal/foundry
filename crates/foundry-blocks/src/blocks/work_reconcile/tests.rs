@@ -282,10 +282,15 @@ async fn scenario(mode: &str) {
         "bundle" => Some(bundle_ref.as_str()),
         _ => unreachable!(),
     };
-    let workspace =
-        crate::blocks::task_workspace::prepare_task_workspace(&shell, &entry, mode, continuation)
-            .await
-            .unwrap();
+    let workspace = crate::blocks::task_workspace::prepare_task_workspace(
+        &shell,
+        &root.join("worktrees"),
+        &entry,
+        mode,
+        continuation,
+    )
+    .await
+    .unwrap();
     let head = git(&workspace.path, &["rev-parse", "HEAD"]).await;
     let branch = git(&checkout, &["rev-parse", &format!("refs/heads/{}", workspace.branch)]).await;
     println!(

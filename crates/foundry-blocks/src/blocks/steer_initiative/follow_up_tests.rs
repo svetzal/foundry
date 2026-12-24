@@ -60,16 +60,7 @@ async fn steer_and_apply(
         .iter()
         .find(|event| event.event_type == EventType::InitiativeActionRequested);
     let applied = match action {
-        Some(action) => Some(
-            ApplyInitiativeAction::new(
-                fixture.registry.clone(),
-                fixture.store.clone(),
-                fixture.ledger.clone(),
-            )
-            .execute(action)
-            .await
-            .unwrap(),
-        ),
+        Some(action) => Some(fixture.apply().execute(action).await.unwrap()),
         None => None,
     };
     (steered, applied)
@@ -373,14 +364,7 @@ async fn an_owner_relay_relies_on_its_own_fact_and_requests_no_follow_up() {
         serde_json::json!({"action":action}),
     );
 
-    let applied = ApplyInitiativeAction::new(
-        fixture.registry.clone(),
-        fixture.store.clone(),
-        fixture.ledger.clone(),
-    )
-    .execute(&event)
-    .await
-    .unwrap();
+    let applied = fixture.apply().execute(&event).await.unwrap();
 
     assert!(applied.success, "{}", applied.summary);
     assert!(follow_ups(&applied).is_empty());

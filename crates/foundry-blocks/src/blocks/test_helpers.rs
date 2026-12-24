@@ -345,6 +345,14 @@ pub mod git_repo {
         pub work: PathBuf,
     }
 
+    impl Repo {
+        /// A Foundry worktrees root beside the checkout, where real Git can
+        /// create worktrees.
+        pub fn worktrees(&self) -> PathBuf {
+            self.work.with_file_name("worktrees")
+        }
+    }
+
     pub fn repo() -> Repo {
         let root = tempfile::tempdir().unwrap();
         let remote = root.path().join("origin.git");
