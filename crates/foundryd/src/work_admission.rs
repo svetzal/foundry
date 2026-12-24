@@ -808,6 +808,13 @@ fn terminal_kind(root: &Event) -> Option<EventType> {
         EventType::ProjectRunStarted if root.gather_id.is_some() => {
             Some(EventType::ProjectRunCompleted)
         }
+        // Maintenance asked to iterate afterwards ends with that iteration.
+        EventType::ProjectMaintenanceRequested
+            if root.payload.pointer("/actions/iterate").and_then(serde_json::Value::as_bool)
+                == Some(true) =>
+        {
+            Some(EventType::ProjectIterationCompleted)
+        }
         EventType::ProjectMaintenanceRequested => Some(EventType::ProjectMaintenanceCompleted),
         EventType::ProjectIterationRequested => Some(EventType::ProjectIterationCompleted),
         EventType::ReleaseRequested => Some(EventType::ReleaseCompleted),
@@ -2208,6 +2215,35 @@ mod tests {
             workflow_succeeded(&request, &result),
             "a retried gate failure is not the run's verdict"
         );
+    }
+
+    #[test]
+    fn maintenance_asked_to_iterate_is_judged_by_its_iteration() {
+        let mut request = root(EventType::ProjectMaintenanceRequested, "alpha");
+        request.payload = serde_json::json!({"actions": {"iterate": true}});
+        let completed = |kind, success| {
+            Event::new(
+                kind,
+                "alpha".into(),
+                request.throttle,
+                serde_json::json!({"success": success}),
+            )
+        };
+        let judged = |iteration: Option<bool>| {
+            let mut events = vec![completed(EventType::ProjectMaintenanceCompleted, true)];
+            events.extend(
+                iteration.map(|success| completed(EventType::ProjectIterationCompleted, success)),
+            );
+            let result = ProcessResult {
+                events,
+                block_executions: vec![block("Run Verify Gates", false, &[])],
+                total_duration_ms: 0,
+            };
+            workflow_succeeded(&request, &result)
+        };
+        assert!(judged(Some(true)), "a gate failure before the verdict was a retry");
+        assert!(!judged(Some(false)));
+        assert!(!judged(None), "the iteration never finished");
     }
 
     fn execution(session_failure: Option<&str>) -> Event {

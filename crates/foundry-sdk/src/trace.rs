@@ -135,7 +135,8 @@ impl ProcessResult {
     /// `ProjectIterationCompleted`), their `success` payload field is
     /// authoritative — intermediate retry failures are irrelevant.
     /// Falls back to checking all block executions when no terminal event
-    /// exists.
+    /// exists. A chain whose maintenance announced an iteration that never
+    /// finished is not a success.
     pub fn is_success(&self) -> bool {
         let terminal: Vec<&Event> = self
             .events
@@ -147,7 +148,22 @@ impl ProcessResult {
             self.block_executions.iter().all(|b| b.success)
         } else {
             terminal.iter().all(|e| e.payload_bool_or("success", false))
+                && !self.iteration_never_finished()
         }
+    }
+
+    /// Whether a maintenance completion announced an iteration
+    /// (`then_iterate`) that has no completion after it, because a block on
+    /// the iterate chain failed without emitting one.
+    pub fn iteration_never_finished(&self) -> bool {
+        self.events.iter().enumerate().any(|(at, event)| {
+            event.event_type == EventType::ProjectMaintenanceCompleted
+                && event.payload.get("then_iterate").is_some()
+                && !self.events[at + 1..].iter().any(|later| {
+                    later.event_type == EventType::ProjectIterationCompleted
+                        && later.project == event.project
+                })
+        })
     }
 }
 
@@ -244,6 +260,24 @@ mod tests {
             total_duration_ms: 100,
         };
         assert!(!result.is_success());
+    }
+
+    #[test]
+    fn maintenance_that_announced_an_iteration_needs_the_iteration_to_finish() {
+        let mut maintenance = completion_event(EventType::ProjectMaintenanceCompleted, true);
+        maintenance.payload["then_iterate"] =
+            serde_json::json!({"project": maintenance.project, "workflow": "iterate"});
+        let mut result = ProcessResult {
+            events: vec![maintenance],
+            block_executions: vec![block("CreatePlan", false)],
+            total_duration_ms: 100,
+        };
+        assert!(result.iteration_never_finished());
+        assert!(!result.is_success());
+
+        result.events.push(completion_event(EventType::ProjectIterationCompleted, true));
+        assert!(!result.iteration_never_finished());
+        assert!(result.is_success());
     }
 
     #[test]

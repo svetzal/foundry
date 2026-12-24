@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::gateway::AgentFailureMetadata;
 
+use super::ProjectIterationRequestedPayload;
+
 // ---------------------------------------------------------------------------
 // Project lifecycle
 // ---------------------------------------------------------------------------
@@ -23,6 +25,11 @@ pub struct ProjectCompletedPayload {
     /// Absent (None) is interpreted as "changes may exist".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changes: Option<bool>,
+    /// Set on a successful `ProjectMaintenanceCompleted` when the same run
+    /// iterates next: the iteration to request. The project run is not over
+    /// until that iteration ends. Absent on every other completion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub then_iterate: Option<Box<ProjectIterationRequestedPayload>>,
     #[serde(default, flatten)]
     pub failure: AgentFailureMetadata,
 }

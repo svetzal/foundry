@@ -146,60 +146,70 @@ const TERMINAL_EVENT_TYPES: &[EventType] = &[
 
 /// Extract per-project status from a trace's `ProcessResult`.
 ///
-/// Prefers the `success` field of a terminal completion event when one is
+/// Prefers the `success` field of the terminal completion events when any is
 /// present — this aligns with `ProcessResult::is_success()` and avoids
-/// reporting success when the terminal event says otherwise (e.g. mojentic-ex
+/// reporting success when a terminal event says otherwise (e.g. mojentic-ex
 /// where gates failed but earlier blocks succeeded).
+///
+/// A run that maintains and then iterates has two terminal events. The project
+/// succeeded only when neither reports a failure and the iteration that
+/// maintenance announced did finish.
 ///
 /// Falls back to inspecting block executions when no terminal event exists
 /// (legacy traces, or very early chain aborts before any block runs).
 fn extract_project_result(project: &str, result: &ProcessResult) -> ProjectResult {
-    let terminal = result.events.iter().find(|e| TERMINAL_EVENT_TYPES.contains(&e.event_type));
+    let mut terminals = result
+        .events
+        .iter()
+        .filter(|e| TERMINAL_EVENT_TYPES.contains(&e.event_type))
+        .peekable();
 
-    let status = if let Some(event) = terminal {
-        match event.parse_payload::<ProjectCompletedPayload>() {
-            Ok(p) if p.success => ProjectStatus::Success,
-            Ok(p) => {
-                let summary = if p.summary.is_empty() {
-                    "terminal event reported failure".to_string()
-                } else {
-                    p.summary
-                };
-                // Check whether the agent concluded no real correction was needed.
-                // "triage rejected", "no correction warranted", etc. are benign outcomes.
-                if super::triage_core::is_benign_decline(&summary) {
-                    ProjectStatus::Success
-                } else {
-                    ProjectStatus::Failed(summary)
-                }
-            }
-            Err(e) => {
-                // Record: a malformed terminal-event payload is not the same
-                // fault as a genuine project failure — keep the two
-                // distinguishable in the summary text rather than falling
-                // back to the generic "terminal event reported failure".
-                tracing::warn!(
-                    %project,
-                    error = %e,
-                    "terminal event payload unreadable while generating summary"
-                );
-                ProjectStatus::Failed(format!("payload unreadable: {e}"))
-            }
-        }
-    } else {
+    let status = if terminals.peek().is_none() {
         // Fallback: no terminal event — use block executions.
-        let failed_block = result.block_executions.iter().find(|b| !b.success);
-        if let Some(block) = failed_block {
-            ProjectStatus::Failed(block.summary.clone())
-        } else {
-            ProjectStatus::Success
-        }
+        result
+            .block_executions
+            .iter()
+            .find(|b| !b.success)
+            .map_or(ProjectStatus::Success, |block| ProjectStatus::Failed(block.summary.clone()))
+    } else if let Some(reason) = terminals.find_map(|event| terminal_failure(project, event)) {
+        ProjectStatus::Failed(reason)
+    } else if result.iteration_never_finished() {
+        let cause = result
+            .block_executions
+            .iter()
+            .rfind(|b| !b.success)
+            .map_or("no block reported why", |block| block.summary.as_str());
+        ProjectStatus::Failed(format!("iteration did not finish: {cause}"))
+    } else {
+        ProjectStatus::Success
     };
 
     ProjectResult {
         name: project.to_string(),
         status,
         duration_secs: Some(result.total_duration_ms / 1000),
+    }
+}
+
+/// Why a terminal event reports a failure, or `None` when it reports a success
+/// or a benign decline ("triage rejected", "no correction warranted").
+fn terminal_failure(project: &str, event: &Event) -> Option<String> {
+    match event.parse_payload::<ProjectCompletedPayload>() {
+        Ok(p) if p.success => None,
+        Ok(p) if p.summary.is_empty() => Some("terminal event reported failure".to_string()),
+        Ok(p) => (!super::triage_core::is_benign_decline(&p.summary)).then_some(p.summary),
+        Err(e) => {
+            // Record: a malformed terminal-event payload is not the same
+            // fault as a genuine project failure — keep the two
+            // distinguishable in the summary text rather than falling
+            // back to the generic "terminal event reported failure".
+            tracing::warn!(
+                %project,
+                error = %e,
+                "terminal event payload unreadable while generating summary"
+            );
+            Some(format!("payload unreadable: {e}"))
+        }
     }
 }
 
@@ -1521,6 +1531,52 @@ mod tests {
             ProjectStatus::Success,
             "terminal success must win over intermediate block failures"
         );
+    }
+
+    fn maintained_then(iteration: Option<(bool, &str)>) -> ProcessResult {
+        let event = |event_type, payload| {
+            Event::new(event_type, "both".to_string(), Throttle::Full, payload)
+        };
+        let mut events = vec![event(
+            EventType::ProjectMaintenanceCompleted,
+            serde_json::json!({
+                "project": "both", "success": true, "summary": "all required gates passed",
+                "workflow": "maintain",
+                "then_iterate": {"project": "both", "workflow": "iterate"},
+            }),
+        )];
+        events.extend(iteration.map(|(success, summary)| {
+            event(
+                EventType::ProjectIterationCompleted,
+                serde_json::json!({
+                    "project": "both", "success": success, "summary": summary,
+                    "workflow": "iterate",
+                }),
+            )
+        }));
+        ProcessResult {
+            events,
+            block_executions: vec![],
+            total_duration_ms: 1000,
+        }
+    }
+
+    #[test]
+    fn extract_project_result_reports_the_iteration_that_failed_after_maintenance() {
+        let status =
+            |iteration| super::extract_project_result("both", &maintained_then(iteration)).status;
+        assert!(matches!(
+            status(Some((true, "no correction warranted"))),
+            ProjectStatus::Success
+        ));
+        assert!(matches!(
+            status(Some((false, "preflight gates failed"))),
+            ProjectStatus::Failed(reason) if reason == "preflight gates failed"
+        ));
+        assert!(matches!(
+            status(None),
+            ProjectStatus::Failed(reason) if reason.starts_with("iteration did not finish")
+        ));
     }
 
     #[test]

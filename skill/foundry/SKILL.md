@@ -139,8 +139,10 @@ foundry run --project <name>
 foundry run --throttle dry_run
 ```
 
-Each project goes through validation, then routes to iterate or maintain based
-on its registry flags.
+Each project goes through validation, then maintains and iterates according to
+its registry flags. With both enabled, maintenance runs first and is committed
+before the iteration starts. If maintenance fails, the project does not iterate
+and the run fails. The run's result is that of its last workflow.
 
 Maintain works from a dependency brief decided in code under the project's
 `update_policy` (`patch` | `minor` | `major`; unset behaves as `minor`). The

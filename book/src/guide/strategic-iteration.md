@@ -153,7 +153,6 @@ it took — across all iterations of the loop.
 | `strategic` | bool | `false` | Must be `true` to activate strategic mode |
 | `max_iterations` | integer | 5 | Maximum number of inner loop cycles |
 | `strategic_prompt` | string | (built-in) | Custom directive for the assessment and continue checks (see below) |
-| `actions` | object | — | Optional `{maintain: true}` to chain maintenance after the loop completes |
 
 ### loop_context (internal)
 
@@ -249,19 +248,11 @@ a broken codebase.
 | `full` | Runs | Runs (modifies files) | Real commits |
 | `dry_run` | Runs | Simulated success | No commits |
 
-## Chaining with Maintenance
+## Maintenance and the strategic loop
 
-To run a strategic iteration and then chain into maintenance:
-
-```bash
-foundry emit iteration_requested my-project \
-  --payload '{"strategic": true, "max_iterations": 3, "actions": {"maintain": true}}'
-```
-
-Maintenance chaining is suppressed during the inner loop (to prevent
-maintenance from running after every cycle). It only fires after the
-strategic loop completes — the final `project_iteration_completed`
-event triggers `Route Gate Result`'s normal chaining logic.
+A strategic loop never starts maintenance. To update dependencies first, run
+`foundry emit project_maintenance_requested my-project`, wait for it to finish,
+then start the loop.
 
 ## Example: Full Session
 

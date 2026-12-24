@@ -2,18 +2,25 @@ use foundry_sdk::event::{Event, EventType};
 use foundry_sdk::payload::{ProjectCompletedPayload, ProjectRunCompletedPayload};
 use foundry_sdk::task_block::{BlockKind, TaskBlock};
 
-/// Emits a uniform `ProjectRunCompleted` terminal for a per-project run that
-/// is part of a scattered maintenance cycle.
+/// Decides what follows a finished workflow of a project run: the iteration
+/// that maintenance hands over to, or the end of the run.
 ///
 /// Observer — sinks on the genuine per-project terminal events
-/// (`ProjectIterationCompleted`, `ProjectMaintenanceCompleted`). When the
-/// trigger carries a `gather_id` — i.e. it descends from a `FanOutMaintenance`
-/// scatter — the block emits a `ProjectRunCompleted` so the cycle's gather can
-/// count this project's run.
+/// (`ProjectIterationCompleted`, `ProjectMaintenanceCompleted`).
 ///
-/// Outside a scattered cycle (no `gather_id`) the block emits nothing:
-/// standalone `foundry iterate` / `foundry maintain` runs, and direct
-/// single-project `foundry run --project X` runs, are unaffected.
+/// - A maintenance completion that carries `then_iterate` is not the end of
+///   the run. The block emits that `ProjectIterationRequested`, inside a cycle
+///   or not.
+/// - Otherwise, when the trigger carries a `gather_id` (it descends from a
+///   `FanOutMaintenance` scatter), the block emits a `ProjectRunCompleted` so
+///   the cycle's gather can count this project's run.
+/// - Otherwise the event is not for this block: the service layer completes a
+///   standalone run.
+///
+/// Requesting the iteration here, in answer to the maintenance completion,
+/// puts the maintenance commit first. `CommitAndPush` answers the same event,
+/// and the engine runs every block an event matches before it dispatches
+/// anything they emitted.
 ///
 /// The "this project's run reached no work" terminals — validation failure or
 /// no automation actions enabled — are emitted by `RouteProjectWorkflow`,
@@ -44,7 +51,7 @@ impl TaskBlock for CompleteProjectRun {
     }
 
     fn accepts(&self, trigger: &Event) -> bool {
-        in_maintenance_cycle(trigger)
+        in_maintenance_cycle(trigger) || trigger.payload.get("then_iterate").is_some()
     }
 
     fn execute(&self, trigger: &Event) -> foundry_sdk::task_block::BlockFuture<'_> {
@@ -54,6 +61,16 @@ impl TaskBlock for CompleteProjectRun {
         let p = parse_payload!(trigger, ProjectCompletedPayload);
 
         Box::pin(async move {
+            if let Some(iteration) = p.then_iterate {
+                tracing::info!(%project, "maintenance succeeded, continuing to iteration");
+                return super::emit_result(
+                    format!("{project}: maintenance succeeded, continuing to iteration"),
+                    EventType::ProjectIterationRequested,
+                    &project,
+                    throttle,
+                    &iteration,
+                );
+            }
             super::emit_result(
                 format!("{project}: project run completed (success={})", p.success),
                 EventType::ProjectRunCompleted,
@@ -119,6 +136,24 @@ mod tests {
         assert_eq!(emitted.project, "alpha");
         let payload: ProjectRunCompletedPayload = emitted.parse_payload().unwrap();
         assert!(payload.success);
+    }
+
+    #[tokio::test]
+    async fn maintenance_with_an_iteration_to_follow_requests_it_instead_of_completing() {
+        for gather_id in [Some("gth_x"), None] {
+            let mut trigger = terminal(EventType::ProjectMaintenanceCompleted, true, gather_id);
+            trigger.payload["then_iterate"] = serde_json::json!({
+                "project": "alpha", "workflow": "iterate", "agent_provider": "codex",
+            });
+            assert!(CompleteProjectRun.accepts(&trigger));
+            let result = CompleteProjectRun.execute(&trigger).await.unwrap();
+
+            assert_eq!(result.events.len(), 1, "the run is not complete yet");
+            let emitted = &result.events[0];
+            assert_eq!(emitted.event_type, EventType::ProjectIterationRequested);
+            assert_eq!(emitted.payload["workflow"], "iterate");
+            assert_eq!(emitted.payload["agent_provider"], "codex");
+        }
     }
 
     #[tokio::test]

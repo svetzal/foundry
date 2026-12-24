@@ -30,7 +30,6 @@ flowchart TD
     R -->|fail, retries left| T[[Retry Execution]]
     T --> O
     R -->|fail, retries exhausted| U([project_iteration_completed — failure])
-    S -->|maintain=true| V([maintenance_requested])
 ```
 
 ## Phase by Phase
@@ -38,9 +37,7 @@ flowchart TD
 ### 1. Gate Resolution
 
 `Resolve Gates` reads `.hone-gates.json` from the project directory and
-emits the gate definitions with `workflow: "iterate"`. The `actions` object
-from the trigger event is forwarded through the chain so that gate routing
-can chain into the maintenance workflow afterwards.
+emits the gate definitions with `workflow: "iterate"`.
 
 Each gate has a `name`, a `command`, a `required` flag, an optional
 `timeout` (seconds; 10 minutes when absent; both multiplied by the daemon's `FOUNDRY_GATE_TIMEOUT_SCALE`; the required gates' sum also limits the git commands that run repository hooks when a task lands, see [Git hooks and their time limit](campaigns.md#git-hooks-and-their-time-limit)), and an optional **`fix_command`** — an in-place command
@@ -215,12 +212,12 @@ another round.
 
 The maximum is 3 retries (4 total attempts: 1 initial + 3 retries).
 
-### 10. Chaining to Maintenance
+### 10. After the iteration
 
-On success, if `actions.maintain=true` was forwarded through the chain,
-`Route Gate Result` also emits `maintenance_requested`. This triggers the
-[Maintenance Workflow](maintenance-workflow.md) without re-querying the
-project configuration.
+An iteration is the last workflow of a project run. It never starts
+maintenance. When a project has both workflows enabled, maintenance has
+already run and its changes are committed. See
+[Routing Logic](maintenance-workflow.md#routing-logic).
 
 ## Self-Filtering
 
@@ -244,26 +241,17 @@ the condition does not match.
 To run the iterate workflow for a single project:
 
 ```bash
-foundry emit iteration_requested my-project \
-  --payload '{"actions":{"iterate":true,"maintain":false}}'
-```
-
-### With maintenance chaining
-
-To iterate and then run maintenance:
-
-```bash
-foundry emit iteration_requested my-project \
-  --payload '{"actions":{"iterate":true,"maintain":true}}'
+foundry emit project_iteration_requested my-project
 ```
 
 ### Via the maintenance run
 
-The full maintenance lifecycle triggers iteration automatically when
-`iterate=true` in the project's registry entry:
+A project run iterates when `iterate=true` in the project's registry entry.
+When `maintain=true` as well, the iteration starts only after maintenance
+succeeds:
 
 ```bash
-foundry emit maintenance_run_started my-project
+foundry run --project my-project
 ```
 
 ### Dry run
@@ -271,9 +259,8 @@ foundry emit maintenance_run_started my-project
 Only observers execute. Mutators are skipped entirely:
 
 ```bash
-foundry emit iteration_requested my-project \
-  --throttle dry_run \
-  --payload '{"actions":{"iterate":true,"maintain":false}}'
+foundry emit project_iteration_requested my-project \
+  --throttle dry_run
 ```
 
 ## Agent Capabilities
@@ -390,7 +377,7 @@ Foundry sets. The JSON recovery turn (`--resume`) keeps the same settings.
 
 | Field | Carried By | Purpose |
 | --- | --- | --- |
-| `actions` | All events | `{iterate, maintain}` flags for workflow routing |
+| `actions` | All events | Flags from the trigger, forwarded unchanged. The iterate chain does not act on them; the maintain chain reads `iterate` |
 | `gates` | Gates resolved through plan creation | Gate definitions for execution context |
 | `audit_name` | Assessment through plan creation | Kebab-case audit filename for traceability |
 | `severity` | Assessment through plan creation | Violation severity (1–10) |

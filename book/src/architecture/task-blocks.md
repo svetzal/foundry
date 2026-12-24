@@ -80,13 +80,18 @@ block focused on a single responsibility.
 | Block | Kind | Sinks On | Emits | Self-filters |
 |-------|------|----------|-------|--------------|
 | Validate Project | Observer | `maintenance_run_started` | `project_validation_completed` | Skips projects not in active registry |
-| Route Project Workflow | Observer | `project_validation_completed` | `iteration_requested` or `maintenance_requested` | Stops when `status != "ok"` or no actions enabled |
+| Route Project Workflow | Observer | `project_validation_completed` | `maintenance_requested` (maintain enabled) or `iteration_requested` (only iterate enabled) | Stops when `status != "ok"` or no actions enabled |
+| Complete Project Run | Observer | `project_iteration_completed`, `project_maintenance_completed` | `iteration_requested` when maintenance carries `then_iterate`, otherwise `project_run_completed` | Without `then_iterate`, skips runs outside a maintenance cycle |
 | Commit and Push | Mutator | `project_iteration_completed`, `project_maintenance_completed` | `project_changes_committed`, `project_changes_pushed` | Pushes whenever the branch is ahead of `origin/<branch>` |
 | Audit Release Tag | Observer | `project_changes_pushed` | `release_tag_audited` | Skips when project not in registry |
 
-The `actions.maintain` flag is forwarded inside the `iteration_requested`
-payload so that the gate routing can chain directly to `maintenance_requested`
-after a successful iteration without re-querying the project configuration.
+With both workflows enabled, `maintenance_requested` carries
+`actions.iterate = true` and the maintain chain forwards it. `Route Gate Result`
+turns it into `then_iterate` on a successful `project_maintenance_completed`,
+and `Complete Project Run` requests that iteration. It does not come from
+`Route Gate Result` directly because the maintenance commit must land first:
+`Commit and Push` answers the same completion event, and the engine runs every
+block an event matches before it dispatches what they emitted.
 
 ### Gate Orchestration
 
@@ -169,8 +174,8 @@ flowchart TD
     A([maintenance_run_started]) --> B[[Validate Project]]
     B --> C([project_validation_completed])
     C --> D[[Route Project Workflow]]
-    D -->|iterate=true| E([iteration_requested])
-    D -->|iterate=false, maintain=true| F([maintenance_requested])
+    D -->|maintain=true| F([maintenance_requested])
+    D -->|maintain=false, iterate=true| E([iteration_requested])
     D -->|no actions| G([end — no automation])
     E --> H[[Resolve Gates]]
     H --> I[[Run Preflight Gates]]
@@ -183,13 +188,14 @@ flowchart TD
     O --> P[[Route Gate Result]]
     P -->|pass| Q([project_iteration_completed])
     P -->|fail, retries left| R[[Retry Execution]]
-    Q -->|maintain=true| F
     F --> S[[Resolve Gates]]
     S --> T[[Execute Maintain]]
     T --> U[[Run Verify Gates]]
     U --> V[[Route Gate Result]]
     V -->|pass| W([project_maintenance_completed])
     V -->|fail, retries left| X[[Retry Execution]]
+    W --> Y[[Commit and Push]]
+    Y -->|iterate=true, after the commit| E
 ```
 
 ## Gateway Pattern

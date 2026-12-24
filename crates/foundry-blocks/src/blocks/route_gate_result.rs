@@ -4,7 +4,7 @@ use foundry_sdk::gateway::AgentFailureMetadata;
 use foundry_sdk::loop_context::has_loop_context;
 use foundry_sdk::payload::{
     ChainContext, GateVerificationCompletedPayload, LoopContext, ProjectCompletedPayload,
-    ProjectMaintenanceRequestedPayload, RetryRequestedPayload,
+    ProjectIterationRequestedPayload, RetryRequestedPayload,
 };
 use foundry_sdk::task_block::{BlockKind, TaskBlock, TaskBlockResult};
 use foundry_sdk::throttle::Throttle;
@@ -25,11 +25,15 @@ use super::TriggerContext;
 ///   agent pushed directly) → emit completion event with `success: false` and
 ///   the review reason, without retrying
 ///
+/// A maintain run that passes and was asked to iterate afterwards
+/// (`actions.iterate`) says so in its completion event (`then_iterate`).
+/// `CompleteProjectRun` then requests the iteration. A failed maintain run
+/// never does.
+///
 /// Loop awareness: when `loop_context` is present in the payload and the
 /// workflow is `iterate`, emits `InnerIterationCompleted` instead of
 /// `ProjectIterationCompleted`. This allows the strategic loop controller
-/// to decide whether to continue iterating. Maintenance chaining is also
-/// suppressed inside a loop.
+/// to decide whether to continue iterating.
 pub struct RouteGateResult;
 
 impl TaskBlock for RouteGateResult {
@@ -74,14 +78,7 @@ impl TaskBlock for RouteGateResult {
             };
 
             let result = if required_passed {
-                handle_gates_passed(
-                    &project,
-                    workflow,
-                    completion_event_type,
-                    in_loop,
-                    &context,
-                    throttle,
-                )
+                handle_gates_passed(&project, workflow, completion_event_type, &context, throttle)
             } else {
                 handle_retry_or_exhaustion(RetryDecision {
                     project: &project,
@@ -105,7 +102,6 @@ fn handle_gates_passed(
     project: &str,
     workflow: WorkflowType,
     completion_event_type: foundry_sdk::event::EventType,
-    in_loop: bool,
     context: &LoopContext,
     throttle: foundry_sdk::throttle::Throttle,
 ) -> TaskBlockResult {
@@ -113,7 +109,7 @@ fn handle_gates_passed(
 
     // Carry loop_context forward into the completion event so downstream blocks can see it
     let loop_context = context.loop_context.clone();
-    let mut events = vec![super::event_from_infallible_payload(
+    let events = vec![super::event_from_infallible_payload(
         completion_event_type,
         project,
         throttle,
@@ -124,36 +120,39 @@ fn handle_gates_passed(
             workflow: workflow.to_string(),
             loop_context,
             changes: None,
+            then_iterate: iteration_to_follow(project, workflow, context),
             failure: AgentFailureMetadata::default(),
         },
     )];
 
-    // Chain to maintenance if actions.maintain=true and this is an iterate workflow.
-    // Skip chaining when inside a nested loop — the strategic loop controller
-    // handles post-loop maintenance chaining.
-    if workflow == WorkflowType::Iterate && !in_loop {
-        let maintain = context
-            .actions
-            .as_ref()
-            .and_then(|a| a.get("maintain"))
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        if maintain {
-            tracing::info!(project = %project, "iterate succeeded with maintain=true, chaining to maintenance");
-            events.push(super::event_from_infallible_payload(
-                EventType::ProjectMaintenanceRequested,
-                project,
-                throttle,
-                &ProjectMaintenanceRequestedPayload {
-                    project: project.to_string(),
-                    workflow: WorkflowType::Maintain.to_string(),
-                    chain: ChainContext::default(),
-                },
-            ));
-        }
-    }
-
     TaskBlockResult::success(format!("{project}: all required gates passed"), events)
+}
+
+/// The iteration a successful maintain run hands over to, when the run was
+/// asked for one. It keeps the run's agent provider choices.
+fn iteration_to_follow(
+    project: &str,
+    workflow: WorkflowType,
+    context: &LoopContext,
+) -> Option<Box<ProjectIterationRequestedPayload>> {
+    let iterate = context
+        .actions
+        .as_ref()
+        .and_then(|a| a.get("iterate"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    (workflow == WorkflowType::Maintain && iterate).then(|| {
+        Box::new(ProjectIterationRequestedPayload {
+            project: project.to_string(),
+            workflow: WorkflowType::Iterate.to_string(),
+            chain: ChainContext {
+                agent_provider: context.agent_provider.clone(),
+                providers: context.providers,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    })
 }
 
 struct RetryDecision<'a> {
@@ -271,6 +270,7 @@ impl StoppedRun<'_> {
                 workflow: self.workflow.to_string(),
                 loop_context: context.loop_context,
                 changes: None,
+                then_iterate: None,
                 failure: self.failure,
             },
         )
@@ -476,51 +476,69 @@ mod tests {
         assert_eq!(result.events[0].payload["success"], false);
     }
 
-    #[tokio::test]
-    async fn iterate_success_with_maintain_true_chains_maintenance() {
-        let trigger = test_event!(EventType::GateVerificationCompleted, "my-project", {
+    fn verification_with_actions(
+        workflow: &str,
+        required_passed: bool,
+        retry_count: u64,
+        actions: &serde_json::Value,
+    ) -> Event {
+        test_event!(EventType::GateVerificationCompleted, "my-project", {
             "project": "my-project",
-            "required_passed": true,
-            "all_passed": true,
-            "retry_count": 0,
-            "workflow": "iterate",
-            "actions": {"maintain": true},
+            "required_passed": required_passed,
+            "all_passed": required_passed,
+            "retry_count": retry_count,
+            "workflow": workflow,
+            "actions": actions,
+            "agent_provider": "codex",
             "results": [],
-        });
-        let result = RouteGateResult.execute(&trigger).await.unwrap();
-
-        assert!(result.success);
-        assert_eq!(result.events.len(), 2);
-        assert_eq!(result.events[0].event_type, EventType::ProjectIterationCompleted);
-        assert_eq!(result.events[1].event_type, EventType::ProjectMaintenanceRequested);
+        })
     }
 
     #[tokio::test]
-    async fn iterate_success_without_maintain_does_not_chain() {
-        let trigger = verification_event("my-project", true, 0, "iterate");
+    async fn maintain_success_hands_over_to_the_iteration_it_was_asked_for() {
+        let trigger =
+            verification_with_actions("maintain", true, 1, &serde_json::json!({"iterate": true}));
         let result = RouteGateResult.execute(&trigger).await.unwrap();
 
-        assert!(result.success);
         assert_eq!(result.events.len(), 1);
-        assert_eq!(result.events[0].event_type, EventType::ProjectIterationCompleted);
+        let completed = &result.events[0];
+        assert_eq!(completed.event_type, EventType::ProjectMaintenanceCompleted);
+        assert_eq!(completed.payload["then_iterate"]["workflow"], "iterate");
+        assert_eq!(completed.payload["then_iterate"]["agent_provider"], "codex");
     }
 
     #[tokio::test]
-    async fn maintain_success_does_not_chain_maintenance() {
-        let trigger = test_event!(EventType::GateVerificationCompleted, "my-project", {
-            "project": "my-project",
-            "required_passed": true,
-            "all_passed": true,
-            "retry_count": 0,
-            "workflow": "maintain",
-            "actions": {"maintain": true},
-            "results": [],
-        });
+    async fn maintain_failure_hands_over_to_nothing() {
+        let trigger =
+            verification_with_actions("maintain", false, 3, &serde_json::json!({"iterate": true}));
         let result = RouteGateResult.execute(&trigger).await.unwrap();
 
-        assert!(result.success);
         assert_eq!(result.events.len(), 1);
         assert_eq!(result.events[0].event_type, EventType::ProjectMaintenanceCompleted);
+        assert_eq!(result.events[0].payload["success"], false);
+        assert!(result.events[0].payload.get("then_iterate").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_maintain_retry_keeps_the_iteration_it_was_asked_for() {
+        let trigger =
+            verification_with_actions("maintain", false, 0, &serde_json::json!({"iterate": true}));
+        let result = RouteGateResult.execute(&trigger).await.unwrap();
+
+        assert_eq!(result.events[0].event_type, EventType::RetryRequested);
+        assert_eq!(result.events[0].payload["actions"]["iterate"], true);
+        assert_eq!(result.events[0].payload["agent_provider"], "codex");
+    }
+
+    #[tokio::test]
+    async fn iterate_success_never_starts_maintenance() {
+        let actions = serde_json::json!({"iterate": true, "maintain": true});
+        let trigger = verification_with_actions("iterate", true, 0, &actions);
+        let result = RouteGateResult.execute(&trigger).await.unwrap();
+
+        assert_eq!(result.events.len(), 1);
+        assert_eq!(result.events[0].event_type, EventType::ProjectIterationCompleted);
+        assert!(result.events[0].payload.get("then_iterate").is_none());
     }
 
     // --- loop-aware behaviour ---
@@ -556,17 +574,6 @@ mod tests {
         assert_eq!(result.events[0].payload["success"], true);
         // loop_context should be forwarded
         assert!(result.events[0].payload.get("loop_context").is_some());
-    }
-
-    #[tokio::test]
-    async fn iterate_with_loop_context_does_not_chain_maintenance() {
-        let trigger = verification_event_with_loop_context("my-project", true, 0, "iterate");
-        let result = RouteGateResult.execute(&trigger).await.unwrap();
-
-        assert!(result.success);
-        // Only one event — no ProjectMaintenanceRequested chaining inside a loop
-        assert_eq!(result.events.len(), 1);
-        assert_eq!(result.events[0].event_type, EventType::InnerIterationCompleted);
     }
 
     #[tokio::test]

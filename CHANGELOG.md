@@ -18,6 +18,14 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- A project with both `maintain` and `iterate` enabled now maintains first and
+  iterates afterwards. Maintenance is committed, and pushed when enabled, before
+  the iteration starts, so it can repair a red gate that would stop iterate
+  preflight. If maintenance fails, the project does not iterate and the run
+  fails.
+- `project_maintenance_completed` has an optional `then_iterate` field: the
+  iteration that follows in the same run. `project_maintenance_requested` accepts
+  `actions.iterate = true` to ask for one.
 - The private directory an agent session uses is created with mode `0700`.
 - Tests of the pacing scheduler's decisions and waits no longer sleep.
 - Tests can no longer create worktrees or preservation bundles in the real
@@ -25,6 +33,21 @@ project adheres to [Semantic Versioning](https://semver.org/).
 - The tests of branch cleanup, audit scanning, agent streaming, task review and
   initiative steering use in-memory files and scripted commands. Those that
   need a real tool are in the integration suite, which the gates do not run.
+
+### Removed
+
+- An iteration no longer starts maintenance. `actions.maintain` on
+  `project_iteration_requested` has no effect.
+
+### Fixed
+
+- A project that ran both workflows in a cycle emitted `project_run_completed`
+  twice, and the cycle counted it before the second workflow had finished. It is
+  now emitted once, after the last workflow.
+- The maintenance summary shows a project as failed when its second workflow
+  failed.
+- An unreadable `.hone-gates.json` ends maintain and iterate with a failed
+  completion event. The chain used to stop without one.
 
 ## [0.66.0] - 2026-12-22
 

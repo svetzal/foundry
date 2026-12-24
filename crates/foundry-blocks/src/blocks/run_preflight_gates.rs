@@ -174,6 +174,7 @@ fn build_preflight_result(
                 workflow: workflow.to_string(),
                 loop_context: None,
                 changes: None,
+                then_iterate: None,
                 failure: AgentFailureMetadata::default(),
             },
         ));

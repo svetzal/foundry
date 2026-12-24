@@ -261,10 +261,7 @@ fn resolve_agent_override(agent: Option<&str>) -> Result<Option<String>> {
 
 pub async fn iterate(addr: &str, project: &str, agent: Option<&str>) -> Result<()> {
     let agent_provider = resolve_agent_override(agent)?;
-    let mut payload = serde_json::json!({
-        "project": project,
-        "actions": { "maintain": false },
-    });
+    let mut payload = serde_json::json!({ "project": project });
     if let Some(p) = &agent_provider {
         payload["agent_provider"] = serde_json::json!(p);
     }

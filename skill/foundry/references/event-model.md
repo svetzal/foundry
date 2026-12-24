@@ -281,7 +281,7 @@ and `--offline`, and all three are read-only.
 | `TriageCompleted`             | `accepted`, `reason`                                                                                                                            |
 | `DriftAssessmentCompleted`    | `candidate_count`, `high_value_count`, `candidates[]`                                                                                           |
 | `ProjectIterationCompleted`   | `success`, `project`                                                                                                                            |
-| `ProjectMaintenanceCompleted` | `success`, `project`                                                                                                                            |
+| `ProjectMaintenanceCompleted` | `success`, `project`, `then_iterate?` (the iteration that follows in the same run)                                                              |
 | `MaintenanceCycleCompleted`   | `project_count`, `skipped_count`, `projects[]`, `root_event_id` (service-level fan-out only)                                                    |
 | `PipelineChecked`             | `passing`, `logs`                                                                                                                               |
 | `TrunkCiChecked`              | `project`, `item_id`, `commit`, `state` (`passed`/`failed`/`no_run`/`unavailable`), `run_url?`, `failing_jobs[]`, `follow_up?`                  |

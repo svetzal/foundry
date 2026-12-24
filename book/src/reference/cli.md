@@ -125,8 +125,10 @@ foundry run [--project <project>] [--throttle <level>]
 | `--throttle` | No       | `full` or `dry_run` (default: `full`)                           |
 
 `foundry run` emits a `maintenance_run_started` event which triggers the
-maintenance workflow chain: validate → iterate (if enabled) → maintain (if
-enabled) → commit and push → post-push audit.
+maintenance workflow chain: validate → maintain (if enabled) → iterate (if
+enabled). Each of the two commits and pushes its own changes, and a push is
+followed by the release audit. If maintenance fails, the project does not
+iterate and the run fails.
 
 The command streams progress events in real time and **exits automatically**
 when the daemon broadcasts a `maintenance_run_completed` event at the end of the

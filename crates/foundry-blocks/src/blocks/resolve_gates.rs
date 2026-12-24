@@ -55,6 +55,7 @@ fn charter_failure_result(
                 workflow: workflow.to_string(),
                 loop_context: None,
                 changes: None,
+                then_iterate: None,
                 failure: AgentFailureMetadata::default(),
             },
         )
@@ -63,6 +64,43 @@ fn charter_failure_result(
     TaskBlockResult::success(
         format!("{project}: charter check failed, no gates to resolve"),
         vec![],
+    )
+}
+
+/// Build the result for a gate file that exists but cannot be read.
+///
+/// The maintain and iterate workflows end here with their failed completion
+/// event, so the project run ends too. The other workflows have no completion
+/// event of this shape and propagate the error.
+fn gates_unreadable_result(
+    project: &str,
+    workflow: &str,
+    throttle: foundry_sdk::throttle::Throttle,
+    error: anyhow::Error,
+) -> anyhow::Result<TaskBlockResult> {
+    let completion = match workflow {
+        "maintain" => EventType::ProjectMaintenanceCompleted,
+        "iterate" => EventType::ProjectIterationCompleted,
+        _ => return Err(error),
+    };
+    tracing::error!(%project, %workflow, error = %format!("{error:#}"), "gates could not be resolved");
+    let summary = format!("gates could not be resolved: {error:#}");
+    super::emit_event_result(
+        format!("{project}: {summary}"),
+        false,
+        completion,
+        project,
+        throttle,
+        &ProjectCompletedPayload {
+            project: project.to_string(),
+            success: false,
+            summary,
+            workflow: workflow.to_string(),
+            loop_context: None,
+            changes: None,
+            then_iterate: None,
+            failure: AgentFailureMetadata::default(),
+        },
     )
 }
 
@@ -99,6 +137,7 @@ fn charter_payload_unreadable_result(
             workflow: "iterate".to_string(),
             loop_context: None,
             changes: None,
+            then_iterate: None,
             failure: AgentFailureMetadata::default(),
         },
     )
@@ -165,7 +204,12 @@ impl TaskBlock for ResolveGates {
             };
 
             let project_path = std::path::Path::new(&entry.path);
-            let gates = crate::gate_file::read_gates(project_path)?;
+            let gates = match crate::gate_file::read_gates(project_path) {
+                Ok(gates) => gates,
+                Err(error) => {
+                    return gates_unreadable_result(&project, &workflow, throttle, error);
+                }
+            };
 
             let gates_json: Vec<serde_json::Value> = gates
                 .iter()
@@ -340,6 +384,41 @@ mod tests {
         let gates = result.events[0].payload.get("gates").unwrap().as_array().unwrap();
         assert!(gates.is_empty(), "expected `gates` to be empty: {gates:?}");
         assert_eq!(result.events[0].payload["workflow"], "maintain");
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_gates_file_ends_maintenance_and_iteration_as_failed() {
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::write(dir.path().join(".hone-gates.json"), "not json").unwrap();
+        let registry =
+            test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());
+        let block = ResolveGates::new(registry);
+        let payload = serde_json::json!({
+            "project": "my-project", "success": true, "actions": {"iterate": true},
+        });
+
+        for (request, completion) in [
+            (EventType::ProjectMaintenanceRequested, EventType::ProjectMaintenanceCompleted),
+            (EventType::CharterCheckCompleted, EventType::ProjectIterationCompleted),
+        ] {
+            let trigger =
+                Event::new(request, "my-project".to_string(), Throttle::Full, payload.clone());
+            let result = block.execute(&trigger).await.unwrap();
+
+            assert!(!result.success);
+            assert_eq!(result.events.len(), 1);
+            assert_eq!(result.events[0].event_type, completion);
+            assert_eq!(result.events[0].payload["success"], false);
+            assert!(result.events[0].payload.get("then_iterate").is_none());
+        }
+
+        let validate = Event::new(
+            EventType::ValidationRequested,
+            "my-project".to_string(),
+            Throttle::Full,
+            payload,
+        );
+        assert!(block.execute(&validate).await.is_err());
     }
 
     #[tokio::test]

@@ -51,6 +51,7 @@ fn triage_rejection_result(
             workflow: WorkflowType::Iterate.to_string(),
             loop_context: None,
             changes: None,
+            then_iterate: None,
             failure: AgentFailureMetadata::default(),
         },
     )

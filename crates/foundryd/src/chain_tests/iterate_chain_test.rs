@@ -9,7 +9,6 @@
 //! - Preflight failure stops chain
 //! - Triage rejection stops chain
 //! - Retry loop on gate failure
-//! - Iterate with maintain chaining
 
 use std::sync::{Arc, RwLock};
 
@@ -26,16 +25,12 @@ use foundry_blocks::shell::CommandResult;
 use foundry_engine::engine::Engine;
 use foundry_sdk::gateway::fakes::{FakeAgentGateway, FakeShellGateway};
 
-fn iteration_requested_event(maintain: bool) -> Event {
+fn iteration_requested_event() -> Event {
     Event::new(
         EventType::ProjectIterationRequested,
         "test-project".to_string(),
         Throttle::Full,
-        serde_json::json!({
-            "project": "test-project",
-            "workflow": "iterate",
-            "actions": { "iterate": true, "maintain": maintain },
-        }),
+        serde_json::json!({ "project": "test-project", "workflow": "iterate" }),
     )
 }
 
@@ -149,7 +144,7 @@ async fn happy_path_iterate_chain() {
     ]);
 
     let engine = iterate_engine(shell, agent, registry);
-    let result = engine.process(iteration_requested_event(false)).await;
+    let result = engine.process(iteration_requested_event()).await;
 
     let event_types: Vec<String> = result.events.iter().map(|e| e.event_type.as_str()).collect();
 
@@ -225,7 +220,7 @@ async fn charter_failure_stops_chain() {
     let agent = FakeAgentGateway::success();
 
     let engine = iterate_engine(shell, agent, registry);
-    let result = engine.process(iteration_requested_event(false)).await;
+    let result = engine.process(iteration_requested_event()).await;
 
     let event_types: Vec<String> = result.events.iter().map(|e| e.event_type.as_str()).collect();
 
@@ -275,7 +270,7 @@ async fn preflight_failure_stops_chain() {
     let agent = FakeAgentGateway::success();
 
     let engine = iterate_engine(shell, agent, registry);
-    let result = engine.process(iteration_requested_event(false)).await;
+    let result = engine.process(iteration_requested_event()).await;
 
     let event_types: Vec<String> = result.events.iter().map(|e| e.event_type.as_str()).collect();
 
@@ -356,7 +351,7 @@ async fn triage_busywork_rejection_stops_chain_as_success() {
     ]);
 
     let engine = iterate_engine(shell, agent, registry);
-    let result = engine.process(iteration_requested_event(false)).await;
+    let result = engine.process(iteration_requested_event()).await;
 
     let event_types: Vec<String> = result.events.iter().map(|e| e.event_type.as_str()).collect();
 
@@ -428,7 +423,7 @@ async fn triage_below_threshold_rejection_stops_chain_as_success() {
     ]);
 
     let engine = iterate_engine(shell, agent, registry);
-    let result = engine.process(iteration_requested_event(false)).await;
+    let result = engine.process(iteration_requested_event()).await;
 
     let event_types: Vec<String> = result.events.iter().map(|e| e.event_type.as_str()).collect();
 
@@ -616,7 +611,7 @@ async fn gate_verification_retry_loop() {
     ]);
 
     let engine = iterate_engine(shell, agent, registry);
-    let result = engine.process(iteration_requested_event(false)).await;
+    let result = engine.process(iteration_requested_event()).await;
 
     let event_types: Vec<String> = result.events.iter().map(|e| e.event_type.as_str()).collect();
 
@@ -660,189 +655,6 @@ async fn gate_verification_retry_loop() {
     assert!(
         event_types.iter().any(|t| t == "summarize_completed"),
         "should summarize after success"
-    );
-}
-
-// End-to-end chain assertion; length is inherent.
-#[tokio::test]
-#[allow(clippy::too_many_lines)]
-async fn iterate_with_maintain_chaining() {
-    let dir = test_helpers::test_project_dir();
-    let registry =
-        test_helpers::registry_with_project("test-project", dir.path().to_str().unwrap());
-    // Shell sequence:
-    // 1. Preflight gate — pass
-    // 2. ExecutePlan: rev-parse HEAD
-    // 3. ExecutePlan: git diff --name-only <sha> — changes present (prevents silent no-op override)
-    // 4. Verify gate (iterate) — pass
-    // 5. ExecuteMaintain: rev-parse HEAD
-    // 6. ExecuteMaintain: git diff --name-only <sha> — empty (maintain does not override)
-    // 7. Verify gate (maintain) — pass
-    let shell = FakeShellGateway::sequence(vec![
-        // Preflight gate
-        CommandResult {
-            stdout: String::new(),
-            stderr: String::new(),
-            exit_code: 0,
-            success: true,
-        },
-        // Run guard: no recorded start (see test_helpers::no_run_base)
-        test_helpers::no_run_base(),
-        // ExecutePlan: rev-parse HEAD
-        CommandResult {
-            stdout: "abc123\n".to_string(),
-            stderr: String::new(),
-            exit_code: 0,
-            success: true,
-        },
-        // Run guard: suppression diff and untracked listing find nothing
-        test_helpers::nothing_suppressed(),
-        test_helpers::nothing_suppressed(),
-        // ExecutePlan: git diff --name-only — changes
-        CommandResult {
-            stdout: "src/lib.rs\n".to_string(),
-            stderr: String::new(),
-            exit_code: 0,
-            success: true,
-        },
-        // Verify gate (iterate)
-        CommandResult {
-            stdout: String::new(),
-            stderr: String::new(),
-            exit_code: 0,
-            success: true,
-        },
-        // ExecuteMaintain: rev-parse HEAD
-        CommandResult {
-            stdout: "def456\n".to_string(),
-            stderr: String::new(),
-            exit_code: 0,
-            success: true,
-        },
-        // ExecuteMaintain: git diff --name-only — clean (maintain does not override)
-        CommandResult {
-            stdout: String::new(),
-            stderr: String::new(),
-            exit_code: 0,
-            success: true,
-        },
-        // Verify gate (maintain)
-        CommandResult {
-            stdout: String::new(),
-            stderr: String::new(),
-            exit_code: 0,
-            success: true,
-        },
-    ]);
-    // Agent: assess, name, triage, plan, execute, summarize (iterate), then maintain chain agents...
-    // We only verify ProjectMaintenanceRequested is emitted; the maintain chain needs its own engine blocks.
-    let agent = FakeAgentGateway::sequence(vec![
-        // AssessProject — assessment
-        AgentResponse {
-            stdout: r#"{"severity": 5, "principle": "clarity", "category": "clarity", "assessment": "Unclear naming."}"#.to_string(),
-            stderr: String::new(),
-            exit_code: 0,
-            success: true,
-        failure: None,
-        },
-        // AssessProject — name
-        AgentResponse {
-            stdout: "improve-naming".to_string(),
-            stderr: String::new(),
-            exit_code: 0,
-            success: true,
-        failure: None,
-        },
-        // TriageAssessment — accepted
-        AgentResponse {
-            stdout: r#"{"accepted": true, "reason": "severity warrants fix"}"#.to_string(),
-            stderr: String::new(),
-            exit_code: 0,
-            success: true,
-        failure: None,
-        },
-        // CreatePlan
-        AgentResponse {
-            stdout: "1. Rename unclear variables".to_string(),
-            stderr: String::new(),
-            exit_code: 0,
-            success: true,
-        failure: None,
-        },
-        // ExecutePlan
-        AgentResponse {
-            stdout: "Names improved".to_string(),
-            stderr: String::new(),
-            exit_code: 0,
-            success: true,
-        failure: None,
-        },
-        // SummarizeResult (iterate)
-        AgentResponse {
-            stdout: "HEADLINE: Improve naming\nSUMMARY: Renamed unclear variables.".to_string(),
-            stderr: String::new(),
-            exit_code: 0,
-            success: true,
-        failure: None,
-        },
-        // ExecuteMaintain (from chained ProjectMaintenanceRequested -> GateResolutionCompleted -> ExecuteMaintain)
-        AgentResponse {
-            stdout: "Dependencies updated".to_string(),
-            stderr: String::new(),
-            exit_code: 0,
-            success: true,
-        failure: None,
-        },
-        // SummarizeResult (maintain)
-        AgentResponse {
-            stdout: "HEADLINE: Update deps\nSUMMARY: Updated.".to_string(),
-            stderr: String::new(),
-            exit_code: 0,
-            success: true,
-        failure: None,
-        },
-    ]);
-
-    // Build engine with BOTH iterate and maintain chain blocks
-    let mut engine = Engine::new();
-    test_helpers::register_iterate_chain(&mut engine, shell, agent.clone(), registry.clone());
-    // Also register maintain blocks so the chained ProjectMaintenanceRequested is handled
-    engine.register(Box::new(foundry_blocks::blocks::ClassifyDependencyUpdates::with_source(
-        Arc::new(foundry_blocks::dependency_updates::fakes::FakeVersionSource::with(&[])),
-        registry.clone(),
-        std::env::temp_dir().join("foundry-chain-test-no-events"),
-    )));
-    engine.register(Box::new(foundry_blocks::blocks::ExecuteMaintain::new(
-        agent.clone(),
-        registry.clone(),
-    )));
-
-    let result = engine.process(iteration_requested_event(true)).await;
-
-    let event_types: Vec<String> = result.events.iter().map(|e| e.event_type.as_str()).collect();
-
-    // Verify iterate completed successfully
-    assert!(
-        event_types.iter().any(|t| t == "project_iteration_completed"),
-        "should complete iterate"
-    );
-    let completion = result
-        .events
-        .iter()
-        .find(|e| e.event_type == EventType::ProjectIterationCompleted)
-        .unwrap();
-    assert_eq!(completion.payload["success"], true);
-
-    // Verify ProjectMaintenanceRequested was emitted
-    assert!(
-        event_types.iter().any(|t| t == "project_maintenance_requested"),
-        "should emit maintenance_requested when actions.maintain=true"
-    );
-
-    // Verify the maintain chain also ran
-    assert!(
-        event_types.iter().any(|t| t == "project_maintenance_completed"),
-        "should complete the chained maintain workflow"
     );
 }
 
@@ -933,7 +745,7 @@ async fn silent_no_op_iterate_triggers_retry_and_eventually_fails() {
     ]);
 
     let engine = iterate_engine(shell, agent, registry);
-    let result = engine.process(iteration_requested_event(false)).await;
+    let result = engine.process(iteration_requested_event()).await;
 
     let event_types: Vec<String> = result.events.iter().map(|e| e.event_type.as_str()).collect();
 
@@ -1072,7 +884,7 @@ async fn legitimate_no_op_iterate_succeeds_without_retry() {
     ]);
 
     let engine = iterate_engine(shell, agent, registry);
-    let result = engine.process(iteration_requested_event(false)).await;
+    let result = engine.process(iteration_requested_event()).await;
 
     let event_types: Vec<String> = result.events.iter().map(|e| e.event_type.as_str()).collect();
 
@@ -1174,7 +986,7 @@ async fn terminal_provider_failure_chain_stops_without_retry() {
         Arc::new(RoutingAgentGateway::new(gateways, AgentProvider::Claude));
 
     let engine = iterate_engine(shell, agent, registry);
-    let result = engine.process(iteration_requested_event(false)).await;
+    let result = engine.process(iteration_requested_event()).await;
 
     assert!(
         result.events.iter().all(|event| event.event_type != EventType::RetryRequested),
@@ -1230,7 +1042,6 @@ async fn gilt_cli_preflight_failure_regression() {
             serde_json::json!({
                 "project": "gilt-cli",
                 "workflow": "iterate",
-                "actions": { "iterate": true, "maintain": false },
             }),
         ))
         .await;

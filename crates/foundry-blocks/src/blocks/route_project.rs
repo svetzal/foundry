@@ -8,8 +8,13 @@ use foundry_sdk::task_block::{BlockKind, TaskBlock, TaskBlockResult};
 /// Routes a validated project to the correct maintenance sub-workflow.
 ///
 /// Observer — sinks on `ProjectValidationCompleted` and emits either
-/// `ProjectIterationRequested` or `ProjectMaintenanceRequested` based on the action flags
+/// `ProjectMaintenanceRequested` or `ProjectIterationRequested` based on the action flags
 /// forwarded in the validation payload.
+///
+/// Maintenance runs first. When both actions are enabled the request carries
+/// `actions.iterate = true`, and the iteration is requested after maintenance
+/// succeeds (see `RouteGateResult` and `CompleteProjectRun`), so a fault that
+/// maintenance can fix does not fail the iterate preflight first.
 ///
 /// When validation did not succeed (`status != "ok"`), or when neither
 /// `actions.iterate` nor `actions.maintain` is enabled, the per-project chain
@@ -70,7 +75,23 @@ impl TaskBlock for RouteProjectWorkflow {
                 ));
             }
 
-            if iterate {
+            if maintain {
+                tracing::info!(%project, then_iterate = iterate, "routing to maintenance workflow");
+                super::emit_result(
+                    format!("{project}: routing to maintenance workflow"),
+                    EventType::ProjectMaintenanceRequested,
+                    &project,
+                    throttle,
+                    &ProjectMaintenanceRequestedPayload {
+                        project: project.clone(),
+                        workflow: "maintain".to_string(),
+                        chain: ChainContext {
+                            actions: iterate.then(|| serde_json::json!({ "iterate": true })),
+                            ..Default::default()
+                        },
+                    },
+                )
+            } else if iterate {
                 tracing::info!(%project, "routing to iteration workflow");
                 super::emit_result(
                     format!("{project}: routing to iteration workflow"),
@@ -80,24 +101,7 @@ impl TaskBlock for RouteProjectWorkflow {
                     &ProjectIterationRequestedPayload {
                         project: project.clone(),
                         workflow: "iterate".to_string(),
-                        chain: ChainContext {
-                            actions: Some(serde_json::json!({ "maintain": maintain })),
-                            ..Default::default()
-                        },
                         ..Default::default()
-                    },
-                )
-            } else if maintain {
-                tracing::info!(%project, "routing to maintenance workflow");
-                super::emit_result(
-                    format!("{project}: routing to maintenance workflow"),
-                    EventType::ProjectMaintenanceRequested,
-                    &project,
-                    throttle,
-                    &ProjectMaintenanceRequestedPayload {
-                        project: project.clone(),
-                        workflow: "maintain".to_string(),
-                        chain: ChainContext::default(),
                     },
                 )
             } else if in_cycle {
@@ -156,31 +160,16 @@ mod tests {
         assert_eq!(result.events.len(), 1);
         assert_eq!(result.events[0].event_type, EventType::ProjectIterationRequested);
         assert_eq!(result.events[0].project, "my-project");
-        // maintain=false forwarded in payload
-        let maintain = result.events[0]
-            .payload
-            .get("actions")
-            .and_then(|a| a.get("maintain"))
-            .and_then(serde_json::Value::as_bool)
-            .unwrap();
-        assert!(!maintain);
     }
 
     #[tokio::test]
-    async fn status_ok_iterate_true_maintain_true_emits_iteration_requested_with_maintain_flag() {
+    async fn both_actions_request_maintenance_first_and_carry_the_iteration() {
         let trigger = validation_event("ok", true, true);
         let result = RouteProjectWorkflow.execute(&trigger).await.unwrap();
 
         assert_eq!(result.events.len(), 1);
-        assert_eq!(result.events[0].event_type, EventType::ProjectIterationRequested);
-        // maintain=true forwarded so iterate chain can route to maintain
-        let maintain = result.events[0]
-            .payload
-            .get("actions")
-            .and_then(|a| a.get("maintain"))
-            .and_then(serde_json::Value::as_bool)
-            .unwrap();
-        assert!(maintain);
+        assert_eq!(result.events[0].event_type, EventType::ProjectMaintenanceRequested);
+        assert_eq!(result.events[0].payload["actions"]["iterate"], true);
     }
 
     #[tokio::test]
@@ -192,6 +181,7 @@ mod tests {
         assert_eq!(result.events.len(), 1);
         assert_eq!(result.events[0].event_type, EventType::ProjectMaintenanceRequested);
         assert_eq!(result.events[0].project, "my-project");
+        assert!(result.events[0].payload.get("actions").is_none(), "no iteration to follow");
     }
 
     #[tokio::test]

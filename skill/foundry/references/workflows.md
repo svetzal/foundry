@@ -27,8 +27,9 @@ The original delegation, owner controls, and cycle budget still apply.
 
 ## Iterate Workflow
 
-Triggered by `foundry iterate <project>` or routed from a maintenance run when
-`actions.iterate=true`.
+Triggered by `foundry iterate <project>`, or by a project run when
+`actions.iterate=true`: directly after validation, or after maintenance succeeds
+when `actions.maintain=true` as well. An iteration never starts maintenance.
 
 ```text
 ProjectIterationRequested
@@ -64,14 +65,10 @@ ProjectIterationRequested
 - Retries exhausted (3 failures) — emits ProjectIterationCompleted with
   `success: false`
 
-**Maintain chaining:** If the trigger payload has `actions.maintain=true` and
-iterate succeeds, RouteGateResult also emits `ProjectMaintenanceRequested` to
-chain into the maintain workflow.
-
 ## Maintain Workflow
 
-Triggered by `foundry emit project_maintenance_requested` or chained from
-iterate.
+Triggered by `foundry emit project_maintenance_requested`, or by a project run
+when `actions.maintain=true`.
 
 ```text
 ProjectMaintenanceRequested
@@ -91,6 +88,12 @@ ProjectMaintenanceRequested
                                                └─ [failed, retries < 3] RetryRequested
                                                     └─ RetryExecution → loops back (no further dependency moves)
 ```
+
+**Iteration afterwards:** If the trigger payload has `actions.iterate=true` and
+the required gates pass, ProjectMaintenanceCompleted carries `then_iterate` and
+CompleteProjectRun emits `ProjectIterationRequested` from it. CommitAndPush
+answers the same event, so the maintenance commit and push finish before the
+first iterate block. Failed maintenance never iterates.
 
 The update policy (`patch` / `minor` / `major`, registry field
 `update_policy`, unset behaves as `minor`) decides what the brief lists. Majors
@@ -267,8 +270,9 @@ MaintenanceCycleStarted {project: "system"}
        ├─ ProjectRunStarted {project: "alpha"}
        │    └─ ValidateProject → ProjectValidationCompleted
        │         └─ RouteProjectWorkflow
-       │              └─ ProjectIterationRequested or ProjectMaintenanceRequested (per project flags)
-       │                   └─ ... (iterate or maintain chain)
+       │              └─ ProjectMaintenanceRequested, or ProjectIterationRequested when only iterate is enabled
+       │                   └─ ... (maintain chain, then the iterate chain when both are enabled)
+       │                        └─ ProjectRunCompleted (once, after the last workflow)
        ├─ ProjectRunStarted {project: "beta"}
        │    └─ ... (same pattern)
        └─ MaintenanceCycleCompleted {project_count, skipped_count}

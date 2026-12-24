@@ -159,6 +159,7 @@ before it started, and the local commits it did not push.
 | `success`  | bool            | Whether the maintain workflow succeeded |
 | `summary`  | string          | Human-readable summary of the result    |
 | `changes`  | bool (optional) | Whether code changes were made          |
+| `then_iterate` | object (optional) | The iteration requested next, as a `project_iteration_requested` payload. Present only when maintenance succeeded and the run iterates afterwards; the project run is then not finished yet |
 
 **`project_changes_committed` payload**
 
@@ -185,7 +186,7 @@ before it started, and the local commits it did not push.
 | Type                    | Payload       | Description                                                |
 | ----------------------- | ------------- | ---------------------------------------------------------- |
 | `iteration_requested`   | `{ project }` | Triggers the iterate sub-workflow for a validated project  |
-| `maintenance_requested` | `{ project }` | Triggers the maintain sub-workflow for a validated project |
+| `maintenance_requested` | `{ project, actions? }` | Triggers the maintain sub-workflow for a validated project. `actions.iterate = true` asks for an iteration after it succeeds |
 
 ## Task Lifecycle
 

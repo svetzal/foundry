@@ -1,6 +1,6 @@
 # Maintenance Workflow
 
-The maintenance workflow runs iterate and maintain automation against each
+The maintenance workflow runs maintain and then iterate automation against each
 registered project, committing and pushing any changes they produce. It is
 triggered nightly by the in-daemon `nightly-maintenance` sentinel (see
 [Sentinels](sentinels.md)) and can also be invoked manually via
@@ -18,8 +18,8 @@ flowchart TD
     A([maintenance_run_started]) --> B[[Validate Project]]
     B --> C([project_validation_completed])
     C --> D[[Route Project Workflow]]
-    D -->|iterate=true| E([iteration_requested])
-    D -->|iterate=false, maintain=true| F([maintenance_requested])
+    D -->|maintain=true| F([maintenance_requested])
+    D -->|maintain=false, iterate=true| E([iteration_requested])
     D -->|no actions enabled| G([end])
     E --> H[[Resolve Gates]]
     H --> I[[Run Preflight Gates]]
@@ -32,16 +32,18 @@ flowchart TD
     O --> P[[Route Gate Result]]
     P -->|pass| Q([project_iteration_completed])
     P -->|fail, retries left| R[[Retry Execution]]
-    Q -->|maintain=true| F
     F --> S[[Resolve Gates]]
-    S --> C[[Classify Dependency Updates]]
-    C -->|dependency_updates_classified, phase before| T[[Execute Maintain]]
+    S --> C1[[Classify Dependency Updates]]
+    C1 -->|dependency_updates_classified, phase before| T[[Execute Maintain]]
     T --> U[[Run Verify Gates]]
     U --> V[[Route Gate Result]]
     V -->|pass| W([project_maintenance_completed])
     V -->|fail, retries left| X[[Retry Execution]]
+    V -->|fail, retries exhausted| Z([project_maintenance_completed, failure])
     W --> C2[[Classify Dependency Updates]]
     C2 --> Y([dependency_updates_classified, phase after])
+    W --> C3[[Commit and Push]]
+    C3 -->|iterate=true, after the commit| E
 ```
 
 A failed maintain or retry session records why it failed. `execution_completed`
@@ -282,14 +284,33 @@ worktrees, on a larger disk, set `FOUNDRY_HOME` (see
 | Condition | Emits |
 | --- | --- |
 | `status != "ok"` | nothing — chain stops |
-| `actions.iterate = true` | `iteration_requested` |
-| `actions.iterate = false`, `actions.maintain = true` | `maintenance_requested` |
+| `actions.maintain = true` | `maintenance_requested` |
+| `actions.maintain = false`, `actions.iterate = true` | `iteration_requested` |
 | both false | nothing — no automation enabled |
 
-When `iterate = true`, the `actions.maintain` flag is forwarded inside the
-`iteration_requested` payload. After a successful iteration, the gate routing
-emits `maintenance_requested` automatically when that flag is `true`,
-so the maintain sub-workflow starts without an extra routing step.
+When both flags are `true`, maintenance runs first and iteration follows:
+
+- `maintenance_requested` carries `actions.iterate = true`. Every event of the
+  maintain chain forwards it, retries included.
+- When the required gates pass, `project_maintenance_completed` carries
+  `then_iterate`, the iteration to request next.
+- `Commit and Push` and `Complete Project Run` both answer that event.
+  `Complete Project Run` requests the iteration. The engine runs every block an
+  event matches before it dispatches what they emitted, so the commit and push
+  step has finished when the first iterate block starts.
+- When maintenance fails for any reason, `then_iterate` is absent. The project
+  does not iterate and the run ends as failed.
+
+Maintenance goes first because it can repair a required gate that an outdated
+or vulnerable dependency has turned red. Iterate preflight stops on a red gate.
+
+The project run ends once, with the last workflow. A run whose maintenance
+succeeded and whose iteration failed is a failed run. An iteration that triage
+rejected is a successful one. In a cycle, `project_run_completed` is emitted
+only at that point.
+
+If the push is refused, the maintenance commit stays local and the iteration
+builds on it. The iteration's own `Commit and Push` tries the push again.
 
 ## Triggering a Maintenance Run
 
@@ -303,7 +324,7 @@ foundry emit project_validation_completed my-project \
 To trigger the full nightly cycle:
 
 ```bash
-foundry emit maintenance_run_started my-project
+foundry run --project my-project
 ```
 
 ## Throttle Behaviour

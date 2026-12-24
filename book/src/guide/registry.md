@@ -144,8 +144,8 @@ flags default to `false` when the `actions` key is absent.
 
 | Flag | What it enables |
 |------|-----------------|
-| `iterate` | Runs the iterate workflow (assess, plan, execute) after project validation passes |
-| `maintain` | Runs the maintain workflow — either after `iterate` completes (when both are enabled) or directly after validation (when only `maintain` is enabled) |
+| `iterate` | Runs the iterate workflow (assess, plan, execute). When `maintain` is also enabled, it runs after maintenance succeeds; otherwise it runs directly after validation |
+| `maintain` | Runs the maintain workflow directly after validation. If it fails, the project does not iterate in that run |
 | `push` | Pushes commits to the remote via `git push` after a commit is made |
 | `audit` | (Reserved for future use — currently informational only) |
 | `release` | (Reserved for future use — currently informational only) |

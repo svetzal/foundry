@@ -86,7 +86,8 @@ These blocks appear in multiple formations:
 | Block                  | Kind     | Sinks On                       | Emits                                           |
 | ---------------------- | -------- | ------------------------------ | ----------------------------------------------- |
 | Validate Project       | Observer | `maintenance_run_started`      | `project_validation_completed`                  |
-| Route Project Workflow | Observer | `project_validation_completed` | `iteration_requested` / `maintenance_requested` |
+| Route Project Workflow | Observer | `project_validation_completed` | `maintenance_requested` (maintain enabled) / `iteration_requested` (only iterate enabled) |
+| Complete Project Run | Observer | `project_iteration_completed`, `project_maintenance_completed` | `iteration_requested` when maintenance hands over (`then_iterate`) / `project_run_completed` in a cycle |
 
 ## Current Formations
 
@@ -97,19 +98,19 @@ emit.
 
 Entry event: `maintenance_run_started`
 
-This is the broadest formation. It validates the project, routes to iteration
-and/or maintenance based on the project's registry flags, and chains the two
-sub-workflows together when both are enabled.
+This is the broadest formation. It validates the project and routes to
+maintenance or iteration by the project's registry flags. When both are enabled,
+iteration follows maintenance that succeeded and was committed.
 
 ```mermaid
 flowchart TD
     A([maintenance_run_started]) --> B[[Validate Project]]
     B --> C[[Route Project Workflow]]
-    C -->|iterate=true| D([iteration_requested])
+    C -->|maintain=false, iterate=true| D([iteration_requested])
     C -->|maintain=true| E([maintenance_requested])
     D --> F[Iterate Formation]
-    F -->|success + maintain=true| E
     E --> G[Maintain Formation]
+    G -->|committed, iterate=true| D
 ```
 
 ### Iterate Formation
@@ -388,13 +389,11 @@ you can trigger these directly.
 
 ### Iterate Without Maintenance
 
-Emit `iteration_requested` with `actions.maintain=false`. The iterate formation
-runs, and on success `Route Gate Result` emits `project_iteration_completed`
-without chaining to `maintenance_requested`.
+Emit `project_iteration_requested`. The iterate formation runs on its own and
+ends with `project_iteration_completed`. An iteration never starts maintenance.
 
 ```bash
-foundry emit iteration_requested my-project \
-  --payload '{"actions":{"iterate":true,"maintain":false}}'
+foundry emit project_iteration_requested my-project
 ```
 
 This is useful when you want to improve code quality without touching
@@ -402,11 +401,19 @@ dependencies — a focused structural improvement pass.
 
 ### Maintenance Without Iteration
 
-Emit `maintenance_requested` directly. The maintain formation runs on its own,
+Emit `project_maintenance_requested` directly. The maintain formation runs on its own,
 skipping assessment, triage, and planning entirely.
 
 ```bash
-foundry emit maintenance_requested my-project
+foundry emit project_maintenance_requested my-project
+```
+
+To iterate after the maintenance succeeds, as a project run does when both
+flags are enabled, add the intent:
+
+```bash
+foundry emit project_maintenance_requested my-project \
+  --payload '{"actions":{"iterate":true}}'
 ```
 
 This is a pure dependency update pass — update libraries, run gates, commit if
