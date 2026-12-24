@@ -7,6 +7,12 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Commits that Claude makes in a campaign, initiative or review session no longer
+  name it as an author. These sessions do not read the settings of the host, so
+  Foundry's own settings now turn the `Co-Authored-By` line off.
+
 ## [0.68.0] - 2026-12-24
 
 ### Added

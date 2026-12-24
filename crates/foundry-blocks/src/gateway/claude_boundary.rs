@@ -76,6 +76,9 @@ fn settings(
     let mut policy = json!({
         "permissions": { "allow": ["Read", "Glob", "Grep", "Bash", "WebFetch", "WebSearch"], "deny": ["mcp__*"] },
         "disableAllHooks": true,
+        // This session does not read the host's settings, where the owner
+        // turns the AI author line of a commit off, so turn it off here too.
+        "attribution": { "commit": "", "pr": "", "sessionUrl": false },
         "sandbox": { "enabled": true, "allowUnsandboxedCommands": false, "failIfUnavailable": true, "filesystem": {"denyWrite": [policy_directory]} }
     });
     if access == AgentAccess::ReadOnly {
@@ -171,6 +174,23 @@ mod tests {
         assert_eq!(policy["sandbox"]["failIfUnavailable"], true);
         assert!(policy["sandbox"]["filesystem"]["allowWrite"].is_null());
         assert_eq!(policy["disableAllHooks"], true);
+    }
+
+    #[test]
+    fn commits_name_no_ai_author_in_either_kind_of_session() {
+        for access in [AgentAccess::Full, AgentAccess::ReadOnly] {
+            let policy = settings(
+                std::path::Path::new("/repo"),
+                access,
+                std::path::Path::new("/scratch"),
+                std::path::Path::new("/policy"),
+                None,
+            );
+            assert_eq!(
+                policy["attribution"],
+                serde_json::json!({"commit": "", "pr": "", "sessionUrl": false})
+            );
+        }
     }
 
     #[test]
