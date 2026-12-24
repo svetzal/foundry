@@ -7,6 +7,8 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.70.0] - 2026-12-24
+
 ### Added
 
 - The executive looks after blocked campaigns. When an active campaign outside an
