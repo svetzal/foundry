@@ -935,7 +935,9 @@ authentication, or an open circuit breaker), the campaign records a
 `runner_unavailable` recovery rather than escalating, whether that surfaces
 during formation or as the executor's `runner_error` verdict. Nothing about the
 campaign's own work is wrong, so the pending run result is preserved. Once the
-provider is usable again, `foundry campaign recover` rechecks the campaign.
+provider is usable again, `foundry campaign recover` rechecks the campaign. For a
+campaign outside an initiative, the
+[executive](executive.md#blocked-campaigns) makes that check by itself.
 
 A cycle that the provider refused as unavailable (`provider_unavailable`) is
 different: it did no work, so the campaign does not form again. It dispatches
@@ -1494,6 +1496,11 @@ prerequisite that it cannot correct within the campaign's authority.
 A recheck returns to full mission assessment and retains preserved work.
 It does not replay the old runner failure as a new failure.
 No recovery record authorizes more cycles, publishing or a contract change.
+
+You need not watch for a recovery on a campaign outside an initiative. The
+executive checks again by itself when something was unavailable, and asks you
+once when evidence or a precondition is missing. See
+[Blocked campaigns](executive.md#blocked-campaigns).
 
 ### Dependency readiness
 

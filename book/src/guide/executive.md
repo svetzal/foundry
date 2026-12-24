@@ -23,7 +23,9 @@ obligation, with one record:
 | A failed task | Runs it again. Landing settles the failed one |
 | A project whose newest maintenance run failed | Repairs the gates that failed |
 | An escalated campaign outside an initiative | Decides, or asks you |
-| An active campaign that a failed advance left standing still | Advances it |
+| An active campaign that has run a cycle and that nothing continues | Advances it |
+| An active campaign that stopped because something was unavailable | Waits, then checks again |
+| An active campaign that waits for evidence or a precondition | Asks you once |
 | A failed run that a later run of the same kind has done again | Closes it, and names the later run |
 | A failed release, remediation or other run that may change a repository | Asks you once |
 | A failed run that only reads, and that no schedule repeats | Closes it after ten minutes |
@@ -111,10 +113,40 @@ by, or when no nightly would take it up.
 
 ### Campaigns that stand still
 
-When an advance of an active campaign fails and nothing else will advance the
-campaign, the executive advances it, ten minutes later at the earliest. The
-limit of two attempts applies. It never advances a paused campaign or a member
-of an initiative.
+An active campaign can stop with nothing left to continue it. Its last advance
+failed, or its last work settled and no advance followed. The executive advances
+it, ten minutes later at the earliest. The limit of two attempts applies. When
+you cancelled or closed the campaign's last work, the executive asks first.
+
+It never advances a paused campaign or a member of an initiative. It also leaves
+a campaign alone that has run no cycle or has used all its cycles, unless a
+failed advance is what stopped it.
+
+### Blocked campaigns
+
+A campaign that meets a problem outside its project records an
+[operational recovery](./campaigns.md#operational-recovery) and stops. For an
+active campaign outside an initiative, the next step depends on the kind:
+
+| Kind | What the executive does |
+|------|-------------------------|
+| `runner_unavailable`, `environment_unavailable`, `capability_unavailable`, `access_unavailable` | These can pass without anyone doing something. It checks again 15 minutes after the campaign stopped. If the campaign is still blocked, it checks once more an hour after that. Then it asks you |
+| `missing_evidence`, `unmet_precondition` | Only you can say when this is fixed. It asks you straight away |
+
+A check resolves the recovery and advances the campaign, as
+`foundry campaign recover` followed by `foundry campaign advance` would. It
+records no owner decision and adds no cycles.
+
+The question is **Is what blocks the campaign fixed?**
+
+- **It is fixed, try again** checks the campaign now. Your words go to the
+  campaign as the evidence of what changed. When it is still blocked, Foundry
+  asks again.
+- **Leave it** pauses the campaign. Continue it with `foundry campaign resume`.
+
+A blocked campaign is one record, however often a check fails. It shows in
+`foundry queue open` even when no work item stopped. If you recover the campaign
+yourself, the record completes.
 
 ### Failed maintenance
 
@@ -171,6 +203,8 @@ write an answer, or do both.
 - **For a repair,** **Try again** starts another repair with your words as
   guidance and allows two attempts. **Leave it** closes the unfinished work. For
   maintenance, a later failed night starts again.
+- **For a stopped or blocked campaign,** trying again advances it. **Leave it**
+  pauses it.
 - **For an instruction that follows work,** your answer goes to that task,
   campaign or initiative.
 - **For any other instruction or observation,** your answer starts a new

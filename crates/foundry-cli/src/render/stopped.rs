@@ -270,6 +270,29 @@ pub fn answer_receipt(
     out
 }
 
+/// Whether `record` is work Foundry has under way that no item in `open` stands
+/// for. A blocked or idle campaign can leave none.
+fn stands_alone(record: &ExecutiveInvestigation, open: &[&WorkItem]) -> bool {
+    record.origin == "standing"
+        && record.campaign.is_empty()
+        && is_underway(record)
+        && !open.iter().any(|item| {
+            item.id == record.work_item_id
+                || item.care.as_ref().is_some_and(|care| care.investigation_id == record.id)
+        })
+}
+
+/// The row of a record that [`stands_alone`].
+fn record_row(record: &ExecutiveInvestigation, now: UtcDateTime) -> Row {
+    let step = record.updates.last().map_or("", |update| update.detail.as_str());
+    Row {
+        project: record.project.clone(),
+        age: record_age(record, now),
+        what: shorten(&record.title, 160),
+        detail: vec![shorten(step, 200)],
+    }
+}
+
 fn initiative_row(initiative: &Initiative, now: UtcDateTime) -> Row {
     let questions = &initiative.open_questions;
     let what = match questions.first() {
@@ -393,6 +416,15 @@ fn arrange<'a>(queue: &Queue<'a>) -> Board<'a> {
             "kept" => board.kept.push(row(vec![settle_commands(item)])),
             _ => board.unclaimed.push(item),
         }
+    }
+    // A daemon that says nothing about its items cannot tell these from the rest.
+    if board.unclaimed.is_empty() {
+        board.foundry.extend(
+            records
+                .iter()
+                .filter(|record| stands_alone(record, &open))
+                .map(|record| record_row(record, now)),
+        );
     }
     board
 }
@@ -750,6 +782,35 @@ mod tests {
         assert!(!out.contains("wi_b"), "{out}");
         assert!(out.contains("wi_c") && out.contains("wi_d"), "unlinked work stays apart: {out}");
         assert!(out.starts_with("Needs you\n  Nothing needs you.\n"), "{out}");
+    }
+
+    #[test]
+    fn a_stopped_campaign_without_a_stopped_item_is_still_listed_once() {
+        let mut waiting = record("ex1", "waiting", "", "Foundry tries again in a while.");
+        waiting.origin = "standing".into();
+        waiting.title = "The campaign ship is blocked".into();
+        let row = "Foundry is on it\n  alpha  2d  The campaign ship is blocked\n             \
+                   Foundry tries again in a while.\n";
+        let mut instruction = record("ex2", "waiting", "", "Following it.");
+        instruction.origin = "operator".into();
+        let records = [waiting.clone(), instruction];
+        let out = render(&[], &[], &[], Decisions::Known(&records));
+        assert!(out.contains(row), "{out}");
+        assert!(!out.contains("Following it."), "only stopped work belongs here: {out}");
+
+        let care = Some(("foundry", "Foundry tries again in a while.", "ex1"));
+        let out = render(&[stopped("wi_a", "failed", care)], &[], &[], Decisions::Known(&records));
+        assert!(out.contains("wi_a") && !out.contains("is blocked"), "{out}");
+
+        // An older daemon says nothing about its items, so this stays apart.
+        let out = render(&[stopped("wi_a", "failed", None)], &[], &[], Decisions::Known(&records));
+        assert!(out.contains("wi_a") && !out.contains("is blocked"), "{out}");
+
+        let mut asking = record("ex1", "needs_attention", "", "Is what blocks ship fixed?");
+        asking.origin = "standing".into();
+        let out = render(&[], &[], &[], Decisions::Known(&[asking]));
+        assert!(out.starts_with("Needs you\n  alpha  2d  Is what blocks ship fixed?"), "{out}");
+        assert!(out.contains("Foundry is on it\n  (none)"), "{out}");
     }
 
     #[test]

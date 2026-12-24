@@ -558,6 +558,7 @@ fn preserved_work_is_resumed_from_where_it_stopped_until_it_conflicts() {
             sentinels: &foundry_sdk::sentinel::SentinelStore::default_seed(),
             policy: &super::super::policy::ExecutivePolicy::default(),
             runs: &std::collections::BTreeMap::new(),
+            tracked: &[],
             now: UtcDateTime::now(),
         }
         .sense();
@@ -1008,4 +1009,5 @@ async fn preserved_work_is_resumed_once_under_standing_authority() {
     assert_eq!(root.payload["base_ref"], "foundry-task/kept");
 }
 
+mod campaigns;
 mod care;

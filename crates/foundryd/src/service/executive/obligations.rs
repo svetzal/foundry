@@ -1,16 +1,22 @@
 //! Sense what Foundry owes, from the stores alone.
 //!
 //! One obligation is one thing to settle: a chain of work items under its
-//! root, a project whose maintenance is failing, or a campaign's escalation.
+//! root, a project whose maintenance is failing, a campaign's escalation, or a
+//! campaign that is blocked or stands still.
 use super::{
     care::Care,
     maintenance::{GateFailure, RunFailure},
     policy::ExecutivePolicy,
     wording,
 };
-use crate::service::work_item_ops::is_staged;
+use crate::{
+    service::{campaign_ops, work_item_ops::is_staged},
+    workflow_tracker::ActiveWorkflow,
+};
 use foundry_sdk::{
-    campaign::{CampaignStatus, CampaignStore, EXECUTIVE_AUTHORITY},
+    campaign::{Campaign, CampaignStatus, CampaignStore, EXECUTIVE_AUTHORITY},
+    event::EventType,
+    recovery::{RecoveryKind, RecoveryState},
     registry::{ProjectEntry, Registry},
     sentinel::SentinelStore,
     time::UtcDateTime,
@@ -39,6 +45,8 @@ pub(super) struct Facts<'a> {
     /// Why failed maintenance runs failed, by work item id. A run is absent
     /// while its trace is still being stored.
     pub runs: &'a BTreeMap<String, RunFailure>,
+    /// Workflows under way that may not have reached the ledger yet.
+    pub tracked: &'a [ActiveWorkflow],
     pub now: UtcDateTime,
 }
 
@@ -65,8 +73,79 @@ pub(super) enum Need {
     },
     /// Start the next cycle of a live campaign that has stopped.
     Advance { campaign: String },
+    /// Check again whether what blocks a campaign is gone, and continue it.
+    /// Once the recovery is resolved, only the advance is still owed.
+    Recover {
+        campaign: String,
+        recovery: RecoveryState,
+    },
     /// No rule settles this. Only the owner may say what happens to it.
     Ask(Ask),
+}
+
+impl Need {
+    /// The campaign it is about, if it is about one.
+    pub(super) fn campaign(&self) -> Option<&str> {
+        match self {
+            Self::Decide { campaign, .. }
+            | Self::Advance { campaign }
+            | Self::Recover { campaign, .. } => Some(campaign),
+            Self::Resume { .. }
+            | Self::Restart { .. }
+            | Self::Gates { .. }
+            | Self::Unexplained { .. }
+            | Self::NextRun
+            | Self::Ask(_) => None,
+        }
+    }
+
+    /// What only the owner can say is fixed, if this waits for that.
+    pub(super) fn waits_for_a_fix(&self) -> Option<&RecoveryState> {
+        match self {
+            Self::Recover { recovery, .. } => {
+                Some(recovery).filter(|state| state.is_pending() && !can_pass(state.kind))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Whether a fault of this kind can pass without anyone doing something.
+///
+/// An agent picks the kind, and it has reported a moment without a name server
+/// as each of the first four. A check is cheaper than a question.
+fn can_pass(kind: RecoveryKind) -> bool {
+    match kind {
+        RecoveryKind::RunnerUnavailable
+        | RecoveryKind::EnvironmentUnavailable
+        | RecoveryKind::CapabilityUnavailable
+        | RecoveryKind::AccessUnavailable => true,
+        RecoveryKind::MissingEvidence | RecoveryKind::UnmetPrecondition => false,
+    }
+}
+
+/// The key of the obligation to advance the campaign `name`.
+pub(super) fn advance_key(name: &str) -> String {
+    format!("advance:{name}")
+}
+
+/// Whether `item` is an advance of a campaign that the executive started.
+pub(super) fn is_own_advance(item: &WorkItem) -> bool {
+    item.root_type() == Some(&EventType::CampaignAdvanceRequested)
+        && item
+            .started_root
+            .as_ref()
+            .or(item.pending_root.as_ref())
+            .is_some_and(|root| root.payload_str("operator_origin") == Some(EXECUTIVE_AUTHORITY))
+}
+
+/// Whether the owner stopped `item`, rather than Foundry or its campaign.
+fn stopped_by_owner(item: &WorkItem) -> bool {
+    item.state == WorkItemState::Cancelled
+        && item.operator_action.as_ref().is_some_and(|action| {
+            matches!(action.command.as_str(), "cancel" | "close")
+                && action.origin != EXECUTIVE_AUTHORITY
+        })
 }
 
 /// A question about work Foundry has no rule for.
@@ -510,6 +589,119 @@ impl Facts<'_> {
             })
     }
 
+    /// Whether an advance or a cycle of the campaign `name` waits or runs.
+    pub(super) fn is_moving(&self, name: &str) -> bool {
+        campaign_ops::find_campaign_work_in_flight(name, self.ledger, self.tracked).is_some()
+    }
+
+    /// Whether `campaign` continues once CI on the main branch has finished.
+    pub(super) fn awaits_trunk_ci(&self, campaign: &Campaign) -> bool {
+        let project = &campaign.project;
+        !self.ledger.trunk_ci_pending(project).is_empty()
+            && self
+                .ledger
+                .campaigns_awaiting_trunk_ci(project)
+                .iter()
+                .any(|(waiting, _)| *waiting == campaign.name)
+    }
+
+    /// Whether `campaign` should be moving and the executive may see to it.
+    fn is_ours(&self, campaign: &Campaign) -> bool {
+        campaign.status == CampaignStatus::Active
+            && campaign.initiative.is_none()
+            && self.healable(&campaign.project).is_some()
+    }
+
+    fn work_of<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a WorkItem> {
+        self.ledger.items.iter().filter(move |item| item.campaign_name() == Some(name))
+    }
+
+    /// What `campaign` owes while an operational recovery stops it, and until
+    /// the advance that a recheck asked for has ended.
+    ///
+    /// A failed recheck records a new recovery, so the key names the campaign
+    /// and the cycle it cannot get past, never the recovery.
+    pub(super) fn recovery_obligation(&self, campaign: &Campaign) -> Option<Obligation> {
+        let recovery = campaign.recovery.as_ref().filter(|_| self.is_ours(campaign))?;
+        let name = &campaign.name;
+        let moving = self.is_moving(name) || self.awaits_trunk_ci(campaign);
+        let busy = match &recovery.resolution {
+            None => moving,
+            Some(resolved) => {
+                let mut since =
+                    self.work_of(name).filter(|item| item.submitted_at >= resolved.resolved_at);
+                match (since.next(), since.next()) {
+                    // The daemon stopped before the advance was admitted.
+                    (None, _) => moving || self.is_fresh(resolved.resolved_at),
+                    (Some(_), None) if moving => true,
+                    // Its cycle, or the campaign's end, is on its way.
+                    (Some(advance), None)
+                        if advance.state == WorkItemState::Landed && self.is_recent(advance) =>
+                    {
+                        true
+                    }
+                    _ => return None,
+                }
+            }
+        };
+        Some(Obligation {
+            key: format!("recovery:{name}:{}", campaign.cycles_completed),
+            project: campaign.project.clone(),
+            title: format!("The campaign {name} is blocked"),
+            opened_at: Some(recovery.recorded_at),
+            items: BTreeSet::new(),
+            open: Vec::new(),
+            continues: Vec::new(),
+            busy,
+            stopped: Some(recovery.detail.clone()),
+            ask_first: None,
+            need: Need::Recover {
+                campaign: name.clone(),
+                recovery: recovery.clone(),
+            },
+        })
+    }
+
+    /// A campaign that has started, may still run cycles, and has nothing that
+    /// would continue it. One that never ran a cycle waits for its owner.
+    fn idle_obligation(&self, campaign: &Campaign) -> Option<Obligation> {
+        let name = &campaign.name;
+        if !self.is_ours(campaign)
+            || campaign.cycles_completed == 0
+            || campaign.cycles_completed >= campaign.budget.max_cycles
+            || campaign.recovery.as_ref().is_some_and(RecoveryState::is_pending)
+        {
+            return None;
+        }
+        // Its record stays open until the advance it started has ended.
+        let busy = self.work_of(name).any(|item| is_active(item) && is_own_advance(item));
+        let moves = self.is_moving(name)
+            || self.awaits_trunk_ci(campaign)
+            || self.work_of(name).any(|item| self.is_recent(item));
+        if moves && !busy {
+            return None;
+        }
+        let newest = self.work_of(name).max_by_key(|item| item.settled_at)?;
+        Some(Obligation {
+            key: advance_key(name),
+            project: campaign.project.clone(),
+            title: format!("The campaign {name} has stopped"),
+            opened_at: newest.settled_at,
+            items: BTreeSet::new(),
+            open: Vec::new(),
+            continues: Vec::new(),
+            busy,
+            stopped: Some("The campaign is active, but none of its work waits or runs.".into()),
+            ask_first: stopped_by_owner(newest).then(|| {
+                "Its last work was cancelled or closed by hand, and nothing else continues it."
+                    .to_owned()
+            }),
+            need: Need::Advance {
+                campaign: name.clone(),
+            },
+        })
+    }
+
     /// The maintenance run a chain of the executive's repairs answers.
     pub(super) fn answered_run(&self, chain: &[&WorkItem]) -> Option<&WorkItem> {
         chain
@@ -567,7 +759,20 @@ impl Facts<'_> {
             }
         }
         sensed.obligations.extend(self.escalations());
+        let campaigns = &self.campaigns.campaigns;
+        sensed
+            .obligations
+            .extend(campaigns.iter().filter_map(|campaign| self.recovery_obligation(campaign)));
         self.place_the_rest(&all, &mut sensed);
+        for campaign in campaigns {
+            let known = sensed
+                .obligations
+                .iter()
+                .any(|owed| owed.need.campaign() == Some(campaign.name.as_str()));
+            if !known {
+                sensed.obligations.extend(self.idle_obligation(campaign));
+            }
+        }
         sensed
             .obligations
             .sort_by(|a, b| (a.opened_at, &a.key).cmp(&(b.opened_at, &b.key)));

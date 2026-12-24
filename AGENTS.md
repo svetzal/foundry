@@ -521,11 +521,24 @@ authority. `book/src/guide/executive.md` states the rules for operators.
   `state` and the ids in `work_item_ids`; none when nothing changed.
 - A failed `workflow` that a later landed run of the same root, project and
   campaign or initiative did again settles `landed`
-  (`WorkItemStore::settle_overtaken`). An active standalone campaign that
-  nothing else advances is advanced under the two-attempt limit. Failed releases,
+  (`WorkItemStore::settle_overtaken`). Failed releases,
   remediations and other runs no schedule repeats are asked about, one record per
   project and root type, at most three such questions open at once
   (`heal::OPEN_ASKS`). Foundry never repeats a release by itself.
+- An active standalone campaign never stands still unseen. An advance settles
+  `landed` even when it only records a recovery, so `sense` reads the campaign
+  store and not just stopped items. A pending recovery is `Need::Recover`, keyed
+  `recovery:<name>:<cycles_completed>`: each failed recheck records a new
+  recovery id, so never key on that. `obligations::can_pass` names the kinds the
+  executive rechecks by itself (15 minutes after `recorded_at`, then one hour,
+  under `ATTEMPTS`); every other kind asks at once. A recheck resolves the
+  recovery and then advances under the reserved trace; a crash between the two
+  heals because a resolved recovery with no later work is still owed. It records
+  no owner decision.
+- An active standalone campaign with a completed cycle, budget left and nothing
+  in flight is `Need::Advance`, keyed `advance:<name>`, whether or not an item
+  stopped. "Leave it" on either need pauses the campaign. One campaign has at
+  most one of these obligations.
 - No failure waits for a schedule forever. After `UNEXPLAINED_RUNS` (3) failures
   in a row of one root type and project, the next scheduled run is no longer
   promised and the owner is asked. `Facts::failed_in_a_row` counts back to the

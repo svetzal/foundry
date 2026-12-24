@@ -7,6 +7,23 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- The executive looks after blocked campaigns. When an active campaign outside an
+  initiative stops because a runner, environment, capability or login is
+  unavailable, Foundry checks it again after 15 minutes and after a further hour,
+  then asks: "It is fixed, try again" or "Leave it". For missing evidence or an
+  unmet precondition it asks straight away. Trying again records no owner
+  decision.
+- The executive advances an active campaign that has run a cycle, has cycles left
+  and has nothing waiting or running, also when no work item stopped.
+- `foundry queue open` lists a blocked or idle campaign that has no stopped item.
+
+### Changed
+
+- "Leave it" on the question about a stopped campaign now also pauses the
+  campaign. Before, the campaign stayed active.
+
 ## [0.69.0] - 2026-12-24
 
 ### Added

@@ -638,7 +638,8 @@ Stopped work is under these headings:
 - **Needs you** — one row per question Foundry asks, escalated initiative,
   escalated campaign Foundry does not decide, and item Foundry may not act on,
   each with a `next:` command. `Nothing needs you.` when there is none.
-- **Foundry is on it** — the rest, with Foundry's next step.
+- **Foundry is on it** — the rest, with Foundry's next step. A blocked or idle
+  campaign is listed here even when it has no stopped item.
 - **Kept** — work kept by `campaign cancel --now`; nothing is owed.
 - **Stopped** — with `--offline` or an older daemon only: nobody said who settles
   it.
@@ -1202,6 +1203,10 @@ recovery records no owner decision and adds no cycles. A campaign pause stays.
 A provider outage needs no recovery while the campaign repeats the refused
 cycle by itself; the recheck of a `runner_unavailable` recovery left after
 those repeats dispatches the same objective without forming.
+For an active campaign outside an initiative, the executive rechecks
+the four `*_unavailable` kinds by itself after 15 minutes and again after an hour,
+then asks. It asks about `missing_evidence` and `unmet_precondition` straight away.
+Recover it by hand only after a real correction.
 New RPCs refuse older daemons without a decision or resume fallback.
 Standalone operational blockers preserve work; use `queue resume <id>` after
 correcting their prerequisite. `blocker.json` in the run's scratch directory can set `recovery_kind`

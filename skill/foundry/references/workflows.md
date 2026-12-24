@@ -15,8 +15,11 @@ obligation has one record:
 - It decides an escalated standalone campaign, or asks the owner. It asks about
   scope, public API, production, credentials, money, releases, data deletion and
   weaker gates, and whenever the campaign's budget is spent.
-- It advances an active standalone campaign that a failed advance left standing
-  still.
+- It advances an active standalone campaign that has run a cycle and that nothing
+  continues, or that a failed advance left standing still.
+- It rechecks a standalone campaign blocked by one of the four `*_unavailable`
+  kinds after 15 minutes and again after an hour, then asks. For
+  `missing_evidence` and `unmet_precondition` it asks at once.
 - It closes a failed run that a later run of the same kind has done again.
 - It asks about a failed release or remediation, and about any other failed run
   that may change a repository and that no schedule repeats. It never repeats one
@@ -40,7 +43,8 @@ A question has options. Answer with an option, in words, or both, with
 `foundry queue answer <id> --option <option-id> --text "..."` or on the Executive
 page. For a campaign
 the answer is recorded as the owner's decision. For a repair, `retry` allows two
-more attempts and `close` closes the unfinished work. An answer given on the
+more attempts and `close` closes the unfinished work. For a stopped or blocked
+campaign, `retry` advances it, with the words as evidence, and `close` pauses it. An answer given on the
 campaign or through the queue CLI completes the question too.
 
 `executive-policy.json` beside the work-item ledger sets `self_heal`,
@@ -674,6 +678,8 @@ recovery records no owner decision and adds no cycles. A campaign pause stays.
 A provider outage needs no recovery while the campaign repeats the refused
 cycle by itself; the recheck of a `runner_unavailable` recovery left after
 those repeats dispatches the same objective without forming.
+The executive rechecks or asks about a blocked campaign outside an initiative;
+see Executive investigations above.
 New RPCs refuse older daemons without a decision or resume fallback.
 Standalone operational blockers preserve work; use `queue resume <id>` after
 correcting their prerequisite. `blocker.json` in the run's scratch directory can set `recovery_kind`

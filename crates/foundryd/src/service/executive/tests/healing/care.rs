@@ -37,7 +37,7 @@ fn failed(id: &str, kind: EventType, project: &str, second: i64) -> WorkItem {
     run(id, kind, project, WorkItemState::Failed, second)
 }
 
-fn advance_of(campaign: &str, id: &str, second: i64) -> WorkItem {
+pub(super) fn advance_of(campaign: &str, id: &str, second: i64) -> WorkItem {
     let mut advance = failed(id, EventType::CampaignAdvanceRequested, "sample", second);
     advance.started_root = Some(root(
         EventType::CampaignAdvanceRequested,
@@ -48,7 +48,7 @@ fn advance_of(campaign: &str, id: &str, second: i64) -> WorkItem {
 }
 
 /// Every advance the executive started, oldest first.
-fn advances(service: &FoundryService) -> Vec<WorkItem> {
+pub(super) fn advances(service: &FoundryService) -> Vec<WorkItem> {
     let of_executive = |item: &WorkItem| {
         let root = item.started_root.as_ref().or(item.pending_root.as_ref());
         root.is_some_and(|root| root.payload_str("operator_origin") == Some(EXECUTIVE_AUTHORITY))
@@ -57,7 +57,7 @@ fn advances(service: &FoundryService) -> Vec<WorkItem> {
 }
 
 /// Run `id` and fail it, so long ago that its campaign is not about to move.
-fn fail_long_ago(service: &FoundryService, id: &str, reason: &str) {
+pub(super) fn fail_long_ago(service: &FoundryService, id: &str, reason: &str) {
     let mut store = ledger(service);
     let item = store.find_mut(id).unwrap();
     item.started_root = item.pending_root.take();
@@ -67,17 +67,17 @@ fn fail_long_ago(service: &FoundryService, id: &str, reason: &str) {
     store.save(&service.work_items_path).unwrap();
 }
 
-struct World {
-    items: Vec<WorkItem>,
-    campaigns: Vec<Campaign>,
+pub(super) struct World {
+    pub(super) items: Vec<WorkItem>,
+    pub(super) campaigns: Vec<Campaign>,
     registry: Registry,
     sentinels: SentinelStore,
-    policy: ExecutivePolicy,
+    pub(super) policy: ExecutivePolicy,
     runs: BTreeMap<String, RunFailure>,
 }
 
 impl World {
-    fn new(items: Vec<WorkItem>) -> Self {
+    pub(super) fn new(items: Vec<WorkItem>) -> Self {
         let home = foundry_sdk::test_support::MemoryDir::new();
         let registry = open(home.path()).ctx.registry.read().unwrap().clone();
         Self {
@@ -90,7 +90,11 @@ impl World {
         }
     }
 
-    fn survey(&self) -> Survey {
+    pub(super) fn registry_skip(&mut self, why: Option<&str>) {
+        self.registry.projects[0].skip = why.map(str::to_owned);
+    }
+
+    pub(super) fn survey(&self) -> Survey {
         let ledger = WorkItemStore {
             version: WORK_ITEM_STORE_VERSION,
             items: self.items.clone(),
@@ -106,6 +110,7 @@ impl World {
             sentinels: &self.sentinels,
             policy: &self.policy,
             runs: &self.runs,
+            tracked: &[],
             now: at(1_000_000),
         }
         .sense();
@@ -129,12 +134,12 @@ impl World {
             .collect()
     }
 
-    fn care(&self, id: &str) -> Care {
+    pub(super) fn care(&self, id: &str) -> Care {
         self.cares().remove(id).unwrap()
     }
 }
 
-fn holder(world: &World, id: &str) -> Holder {
+pub(super) fn holder(world: &World, id: &str) -> Holder {
     world.care(id).holder
 }
 

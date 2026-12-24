@@ -6,8 +6,8 @@ use super::{
     care::Care,
     maintenance::RunFailure,
     obligations::{
-        Act, Ask, Facts, Moot, Need, Obligation, Sensed, UNEXPLAINED_RUNS, chain_obligation,
-        is_active, is_executive_work, original_objective,
+        Act, Ask, Facts, Moot, Need, Obligation, Sensed, UNEXPLAINED_RUNS, advance_key,
+        chain_obligation, is_active, is_executive_work, is_own_advance, original_objective,
     },
     wording,
 };
@@ -20,7 +20,7 @@ use foundry_sdk::{
     recovery::RecoveryState,
     registry::UpdatePolicy,
     sentinel::SentinelEntry,
-    time::SignedDuration,
+    time::{SignedDuration, UtcDateTime},
     work_item::{WorkItem, WorkItemKind, WorkItemState},
     work_source::WorkSourceKind,
 };
@@ -349,9 +349,13 @@ impl Facts<'_> {
         )
     }
 
-    fn is_recent(&self, item: &WorkItem) -> bool {
-        item.settled_at
-            .is_some_and(|at| at > self.now - SignedDuration::from_secs(GRACE_SECS))
+    pub(super) fn is_recent(&self, item: &WorkItem) -> bool {
+        item.settled_at.is_some_and(|at| self.is_fresh(at))
+    }
+
+    /// Whether `at` is so recent that the next step may still be on its way.
+    pub(super) fn is_fresh(&self, at: UtcDateTime) -> bool {
+        at > self.now - SignedDuration::from_secs(GRACE_SECS)
     }
 
     fn place_task(&self, item: &WorkItem, chain: &[&WorkItem]) -> Place {
@@ -627,7 +631,7 @@ impl Facts<'_> {
         let name = &campaign.name;
         let advance = |busy| {
             let mut place = about(
-                format!("advance:{name}"),
+                advance_key(name),
                 &format!("The campaign {name} has stopped"),
                 &[item],
                 Need::Advance {
@@ -639,21 +643,19 @@ impl Facts<'_> {
             }
             place
         };
-        if campaign_ops::find_campaign_work_in_flight(name, self.ledger, &[]).is_some() {
+        if let Some(mut owed) = self.recovery_obligation(campaign) {
+            owed.items.insert(item.id.clone());
+            owed.open.push(item.id.clone());
+            return Place::Owed(Box::new(owed));
+        }
+        if self.is_moving(name) {
             return if self.forbids(&item.project).is_none() && initiative.is_none() {
                 advance(true)
             } else {
                 foundry(format!("The campaign {name} is working on this."))
             };
         }
-        let project = &campaign.project;
-        if !self.ledger.trunk_ci_pending(project).is_empty()
-            && self
-                .ledger
-                .campaigns_awaiting_trunk_ci(project)
-                .iter()
-                .any(|(waiting, _)| waiting == name)
-        {
+        if self.awaits_trunk_ci(campaign) {
             return foundry(format!(
                 "The campaign {name} continues once CI on the main branch has finished."
             ));
@@ -670,13 +672,15 @@ impl Facts<'_> {
                  {name}`."
             ));
         }
+        // Only where Foundry may not act. Elsewhere it is the recovery's own obligation.
         if campaign.recovery.as_ref().is_some_and(RecoveryState::is_pending) {
             return owner(format!(
                 "The campaign {name} waits for something outside its project. Read it with \
                  `foundry campaign show {name}`."
             ));
         }
-        if self.is_recent(item) {
+        // Nothing but the executive follows up its own failed advance.
+        if self.is_recent(item) && !is_own_advance(item) {
             return foundry(format!("The campaign {name} is about to continue."));
         }
         advance(false)

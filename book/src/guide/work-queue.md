@@ -413,8 +413,9 @@ Foundry is on it
   answers it. Work behind a question is not listed again. When there is
   nothing, the section says `Nothing needs you.`
 - **Foundry is on it** lists stopped work that Foundry settles, and campaigns it
-  is deciding. Work that shares one repair is one row, with the number of other
-  items.
+  is deciding or continuing. A blocked campaign is listed even when none of its
+  work items stopped. Work that shares one repair is one row, with the number of
+  other items.
 - **Kept** lists work you kept when you cancelled a campaign. It shows only when
   there is some.
 

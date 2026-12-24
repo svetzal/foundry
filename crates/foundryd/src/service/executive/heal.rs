@@ -9,14 +9,20 @@ use super::{
     store::{Answer, Record},
     wording,
 };
-use crate::proto::{AdvanceCampaignRequest, ExecutiveInvestigation, ExecutiveQuestion};
+use crate::proto::{
+    AdvanceCampaignRequest, ExecutiveInvestigation, ExecutiveQuestion, RecoverRequest,
+};
 use crate::service::{
     campaign_ops,
     executive_actions::{self, TaskRequest},
+    recovery_ops, spawn_workflow,
     work_item_ops::{self, DirectedResume, ResumeSource, ScheduleHints},
 };
 use foundry_sdk::{
-    campaign::{CampaignStore, EXECUTIVE_AUTHORITY, escalation::resolve_open_escalations},
+    campaign::{
+        CampaignStatus, CampaignStore, EXECUTIVE_AUTHORITY, escalation::resolve_open_escalations,
+    },
+    recovery::RecoveryState,
     time::{SignedDuration, UtcDateTime},
     work_item::{WorkItem, WorkItemKind, WorkItemState, WorkItemStore},
 };
@@ -37,6 +43,11 @@ const OPEN_ASKS: usize = 3;
 /// Who the ledger names for work the owner asked for by answering a question.
 pub(super) const OWNER_ANSWER: &str = "Owner answer to Foundry executive";
 
+/// How long a blocked campaign rests before Foundry checks it by itself, for
+/// the first time and after a check that failed.
+const FIRST_RECHECK_SECS: i64 = 15 * 60;
+const LATER_RECHECK_SECS: i64 = 60 * 60;
+
 /// How long a settled run may lack its trace before it counts as lost.
 const TRACE_GRACE_SECS: i64 = 600;
 
@@ -55,6 +66,13 @@ pub(super) struct Standing {
     pub guidance: String,
     /// A decision written down before it is recorded on its campaign.
     pub decision: Option<Decided>,
+}
+
+impl Standing {
+    /// Whether the owner has asked for another try that has not begun.
+    fn just_allowed(&self) -> bool {
+        self.allowed == Some(self.attempts.len() + ATTEMPTS)
+    }
 }
 
 /// One repair, reserved here before its work item exists.
@@ -225,7 +243,43 @@ fn objective(obligation: &Obligation) -> Option<String> {
         | Need::NextRun
         | Need::Decide { .. }
         | Need::Advance { .. }
+        | Need::Recover { .. }
         | Need::Ask(_) => None,
+    }
+}
+
+/// What the owner is asked about `campaign` when it is blocked or has stopped.
+fn campaign_question(campaign: &str, blocked: bool, why: &str) -> ExecutiveQuestion {
+    let resume = format!("Continue it later with `foundry campaign resume {campaign}`.");
+    let (text, retry, leave) = if blocked {
+        (
+            format!("Is what blocks the campaign {campaign} fixed?"),
+            // Only the owner knows, so neither option is recommended.
+            wording::option(
+                "retry",
+                "It is fixed, try again",
+                "Check the campaign again now. Words you add tell it what changed.",
+                false,
+            ),
+            format!("Pause the campaign. {resume}"),
+        )
+    } else {
+        (
+            format!("Should Foundry keep trying to continue {campaign}?"),
+            wording::option(
+                "retry",
+                "Try again",
+                "Start the campaign's next cycle again. Words you add are recorded as your \
+                 decision for it.",
+                true,
+            ),
+            format!("Close the stopped runs and pause the campaign. {resume}"),
+        )
+    };
+    ExecutiveQuestion {
+        text,
+        background: wording::brief(why, 600),
+        options: vec![retry, wording::option("close", "Leave it", &leave, false)],
     }
 }
 
@@ -259,26 +313,9 @@ fn repair_question(obligation: &Obligation, why: &str) -> ExecutiveQuestion {
                 .collect(),
         };
     }
-    if let Need::Advance { campaign } = &obligation.need {
-        return ExecutiveQuestion {
-            text: format!("Should Foundry keep trying to continue {campaign}?"),
-            background: wording::brief(why, 600),
-            options: vec![
-                wording::option(
-                    "retry",
-                    "Try again",
-                    "Start the campaign's next cycle again. Words you add are recorded as your \
-                     decision for it.",
-                    true,
-                ),
-                wording::option(
-                    "close",
-                    "Leave it",
-                    "Close the stopped runs. The campaign stays as it is until you advance it.",
-                    false,
-                ),
-            ],
-        };
+    if let Need::Advance { campaign } | Need::Recover { campaign, .. } = &obligation.need {
+        let blocked = matches!(obligation.need, Need::Recover { .. });
+        return campaign_question(campaign, blocked, why);
     }
     if obligation.ask_first.is_some() {
         return ExecutiveQuestion {
@@ -322,18 +359,36 @@ fn repair_question(obligation: &Obligation, why: &str) -> ExecutiveQuestion {
     }
 }
 
-fn outcome_of_landing(record: &Record, ledger: &WorkItemStore) -> Option<String> {
+/// The campaign a record about continuing one names in its key.
+fn continued_campaign(key: &str) -> Option<&str> {
+    key.strip_prefix("advance:").or_else(|| {
+        key.strip_prefix("recovery:")
+            .and_then(|rest| rest.rsplit_once(':'))
+            .map(|(name, _)| name)
+    })
+}
+
+fn outcome_of_landing(record: &Record, survey: &Survey) -> Option<String> {
+    let campaign = continued_campaign(&record.standing.key);
+    // An advance also lands when it only finds the campaign blocked again.
+    let blocked_at = campaign
+        .and_then(|name| survey.campaigns.find(name))
+        .and_then(|campaign| campaign.recovery.as_ref())
+        .map(|recovery| recovery.recorded_at);
     let landed = record.standing.attempts.iter().any(|attempt| {
         attempt
             .item
             .as_deref()
-            .and_then(|id| ledger.find(id))
-            .is_some_and(|item| item.state == WorkItemState::Landed)
+            .and_then(|id| survey.ledger.find(id))
+            .is_some_and(|item| {
+                item.state == WorkItemState::Landed
+                    && blocked_at.is_none_or(|at| item.submitted_at >= at)
+            })
     });
     landed.then(|| {
         if record.standing.key.starts_with("maintenance:") {
             format!("Repaired what made maintenance fail in {}.", record.view.project)
-        } else if let Some(campaign) = record.standing.key.strip_prefix("advance:") {
+        } else if let Some(campaign) = campaign {
             format!("Started {campaign} again.")
         } else {
             format!("Finished the work in {} and landed it.", record.view.project)
@@ -354,7 +409,11 @@ pub(super) fn concerns(record: &Record, obligation: &Obligation) -> bool {
 /// makes a question or an advance of the executive's own one too many.
 fn followed_by<'a>(records: &'a [Record], obligation: &Obligation) -> Option<&'a Record> {
     let campaign = match &obligation.need {
-        Need::Advance { campaign } => Some(campaign),
+        // It watches the campaign's stopped work, and asks what a recovery
+        // needs. It sees neither a campaign that merely stands still nor a
+        // fault that can pass.
+        Need::Advance { campaign } if !obligation.open.is_empty() => Some(campaign.as_str()),
+        need if need.waits_for_a_fix().is_some() => need.campaign(),
         _ if obligation.asks_first() => None,
         _ => return None,
     };
@@ -363,7 +422,7 @@ fn followed_by<'a>(records: &'a [Record], obligation: &Obligation) -> Option<&'a
         !record.is_standing()
             && !target.is_empty()
             && !matches!(record.view.state.as_str(), "completed" | "failed")
-            && (obligation.items.contains(target) || campaign == Some(target))
+            && (obligation.items.contains(target) || campaign == Some(target.as_str()))
     })
 }
 
@@ -444,7 +503,7 @@ pub(super) fn match_records(
             && record.answer.is_none()
             && record.standing.decision.is_none();
         if settled {
-            let outcome = outcome_of_landing(record, &survey.ledger);
+            let outcome = outcome_of_landing(record, survey);
             record.complete("Nothing is left to do here.", outcome);
             changed.insert(record.view.id.clone());
         }
@@ -486,6 +545,8 @@ impl FoundryService {
         let sentinels =
             self.sentinels.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         let policy = policy.clone();
+        // Read before the ledger, so work on its way from one to the other shows.
+        let tracked = self.ctx.workflow_tracker.list();
         let now = UtcDateTime::now();
         let recent = now - SignedDuration::from_secs(TRACE_GRACE_SECS);
         let (survey, runs) = tokio::task::spawn_blocking(move || {
@@ -511,6 +572,7 @@ impl FoundryService {
                 sentinels: &sentinels,
                 policy: &policy,
                 runs: &runs,
+                tracked: &tracked,
                 now,
             }
             .sense();
@@ -635,6 +697,11 @@ impl FoundryService {
                 record.ask(repair_question(obligation, &why));
                 return self.persist_executive(record).await;
             }
+            if let Some(wait) = recheck_wait(&record.standing, &obligation.need, UtcDateTime::now())
+            {
+                record.update("waiting", wait);
+                return self.persist_executive(record).await;
+            }
             if load.active >= policy.max_active_repairs {
                 record.update("queued", wait_for_a_turn(policy.max_active_repairs));
                 return self.persist_executive(record).await;
@@ -694,6 +761,10 @@ impl FoundryService {
         if let Need::Advance { campaign } = &obligation.need {
             return self.advance_stopped_campaign(campaign, trace).await;
         }
+        if let Need::Recover { campaign, recovery } = &obligation.need {
+            let evidence = recheck_evidence(&record.standing);
+            return self.recheck_blocked_campaign(campaign, recovery, evidence, trace).await;
+        }
         let guidance = guidance(obligation, &record.standing.guidance);
         if let Need::Resume { item } = &obligation.need {
             let directed = DirectedResume {
@@ -721,6 +792,45 @@ impl FoundryService {
         })
         .await
         .map(Some)
+    }
+
+    /// Resolve `recovery` with `evidence` and advance `campaign` under
+    /// `trace`. Returns `None` when somebody else saw to the recovery first.
+    pub(super) async fn recheck_blocked_campaign(
+        &self,
+        campaign: &str,
+        recovery: &RecoveryState,
+        evidence: String,
+        trace: String,
+    ) -> Result<Option<String>, Status> {
+        if recovery.is_pending() {
+            let request = RecoverRequest {
+                name: campaign.to_owned(),
+                recovery_id: recovery.id.clone(),
+                evidence: vec![evidence],
+            };
+            let rechecked = self
+                .campaign_operation(move |path, ctx| {
+                    let guard = CampaignStore::lock_exclusive(path).map_err(internal)?;
+                    let still_blocked = guard.store.find(&request.name).is_some_and(|campaign| {
+                        campaign.status == CampaignStatus::Active
+                            && campaign.recovery.as_ref().is_some_and(|state| {
+                                state.is_pending() && state.id == request.recovery_id
+                            })
+                    });
+                    if !still_blocked {
+                        return Ok(false);
+                    }
+                    let checked = recovery_ops::campaign_locked(guard, &request)?;
+                    spawn_workflow(checked.fact, ctx);
+                    Ok(true)
+                })
+                .await?;
+            if !rechecked {
+                return Ok(None);
+            }
+        }
+        self.advance_stopped_campaign(campaign, trace).await
     }
 
     /// Advance `campaign` under `trace`. Asking again returns the same item,
@@ -792,7 +902,11 @@ impl FoundryService {
         answer: &Answer,
         obligation: Option<&Obligation>,
     ) -> Result<(), Status> {
-        let Some(obligation) = obligation else {
+        // A campaign that moves again needs no pause.
+        let overtaken = |owed: &&Obligation| {
+            owed.busy && answer.option_id == "close" && owed.need.campaign().is_some()
+        };
+        let Some(obligation) = obligation.filter(|owed| !overtaken(owed)) else {
             record.complete("This was settled before the answer was carried out.", None);
             return Ok(());
         };
@@ -802,21 +916,32 @@ impl FoundryService {
             return self.act_as_asked(record, answer, obligation, ask.act.as_ref()).await;
         }
         if answer.option_id == "close" {
+            let campaign = obligation.need.campaign();
+            if let Some(campaign) = campaign {
+                // First, so that nothing starts it again in between.
+                self.pause_stopped_campaign(campaign).await?;
+            }
+            // A blocked campaign keeps its stopped work for when it is resumed.
+            let closes = !matches!(obligation.need, Need::Recover { .. });
             let reason = if answer.text.trim().is_empty() {
                 "The owner chose to stop trying."
             } else {
                 &answer.text
             };
-            for id in &obligation.open {
+            for id in obligation.open.iter().filter(|_| closes) {
                 self.close_open_item(id, reason, OWNER_ANSWER).await?;
             }
-            record.complete(
-                "Closed as you asked.",
-                Some(format!(
-                    "Closed the unfinished work in {} as you asked.",
-                    record.view.project
-                )),
-            );
+            let (detail, outcome) = match campaign {
+                Some(campaign) => (
+                    "Paused as you asked.",
+                    format!("Paused the campaign {campaign} as you asked."),
+                ),
+                None => (
+                    "Closed as you asked.",
+                    format!("Closed the unfinished work in {} as you asked.", record.view.project),
+                ),
+            };
+            record.complete(detail, Some(outcome));
             return Ok(());
         }
         if let Need::Advance { campaign } = &obligation.need
@@ -827,6 +952,24 @@ impl FoundryService {
         record.standing.allowed = Some(record.standing.attempts.len() + ATTEMPTS);
         record.standing.guidance.clone_from(&answer.text);
         Ok(())
+    }
+
+    /// Pause `campaign` unless it has moved on by itself.
+    async fn pause_stopped_campaign(&self, campaign: &str) -> Result<(), Status> {
+        let name = campaign.to_owned();
+        self.campaign_operation(move |path, _| {
+            let mut guard = CampaignStore::lock_exclusive(path).map_err(internal)?;
+            let active = guard
+                .store
+                .find_mut(&name)
+                .filter(|found| found.status == CampaignStatus::Active);
+            let Some(campaign) = active else {
+                return Ok(());
+            };
+            campaign.pause();
+            guard.save().map_err(internal)
+        })
+        .await
     }
 
     /// Record the owner's words as a decision on `campaign`, once.
@@ -913,6 +1056,38 @@ fn wait_for_a_turn(places: usize) -> String {
     }
 }
 
+/// What a blocked campaign's record says while it is too early to check again.
+pub(super) fn recheck_wait(standing: &Standing, need: &Need, now: UtcDateTime) -> Option<String> {
+    let Need::Recover { recovery, .. } = need else {
+        return None;
+    };
+    if !recovery.is_pending() || standing.just_allowed() {
+        return None;
+    }
+    let (rest, words) = if standing.attempts.is_empty() {
+        (FIRST_RECHECK_SECS, "15 minutes")
+    } else {
+        (LATER_RECHECK_SECS, "one hour")
+    };
+    (now < recovery.recorded_at + SignedDuration::from_secs(rest)).then(|| {
+        format!("This can pass by itself. Foundry tries again {words} after the campaign stopped.")
+    })
+}
+
+/// What the reserved recheck tells the campaign about its recovery.
+fn recheck_evidence(standing: &Standing) -> String {
+    let by_owner = standing.allowed == Some(standing.attempts.len() + ATTEMPTS - 1);
+    if !by_owner {
+        "Nobody reported a change. Foundry checks again because this kind of fault can pass by \
+         itself."
+            .into()
+    } else if standing.guidance.is_empty() {
+        "The owner says that this is fixed.".into()
+    } else {
+        standing.guidance.clone()
+    }
+}
+
 /// Why the owner is asked instead of starting another repair.
 fn why_ask(standing: &Standing, obligation: &Obligation, ledger: &WorkItemStore) -> Option<String> {
     let last = standing.attempts.last();
@@ -920,13 +1095,16 @@ fn why_ask(standing: &Standing, obligation: &Obligation, ledger: &WorkItemStore)
         return Some(ask.why.clone());
     }
     // The owner has just asked for another try.
-    if standing.allowed == Some(standing.attempts.len() + ATTEMPTS) {
+    if standing.just_allowed() {
         return None;
     }
     if let Some(item) = last.and_then(|a| a.item.as_deref()).and_then(|id| ledger.find(id))
         && item.state == WorkItemState::Cancelled
     {
         return Some(format!("The last repair was stopped by hand: {}", item.reason));
+    }
+    if let Some(recovery) = obligation.need.waits_for_a_fix() {
+        return Some(recovery.detail.clone());
     }
     if let Need::Unexplained { reason, .. } = &obligation.need
         && standing.allowed.is_none()

@@ -419,7 +419,8 @@ impl FoundryService {
                 *dealt != Dealt::Followed(record.view.id.clone())
                     && (obligation.items.contains(target)
                         || (record.view.authority == "campaign"
-                            && matches!(&obligation.need, Need::Decide { campaign, .. } if campaign == target)))
+                            && dealt.record().is_some()
+                            && obligation.need.campaign() == Some(target.as_str())))
             })
     }
 
