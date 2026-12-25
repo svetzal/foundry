@@ -15,15 +15,6 @@ project adheres to [Semantic Versioning](https://semver.org/).
   Steering keeps its published examples and completion leaves draft edits alone.
 - Check intervening Tracker publications in order. Steering keeps unrelated
   work moving, asks about changes in scope and cancels withdrawn work.
-- `foundry iterate` works from the engineering intents that a project adopted.
-  When the project has `.intent/codebase.ttl`, it runs `assay check --json` and
-  the agent picks one of the adopted intents that are not held. Triage accepts
-  it without an agent, and the plan corrects the code without editing `.intent/`
-  or weakening a check. Without such intents, iterate works as before. When
-  `assay` gives no readable report, iterate also works as before, and the
-  summary of Assess Project gives the reason.
-- `assessment_completed` and `triage_completed` have an optional `intent`, the
-  key of the adopted intent to correct.
 
 ## [0.70.0] - 2026-12-24
 

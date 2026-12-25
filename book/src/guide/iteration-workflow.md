@@ -1,8 +1,8 @@
 # Iteration Workflow
 
-The iteration workflow is Foundry's code quality improvement engine. It picks
-an engineering intent that the project adopted and does not hold, or else the
-most-violated engineering principle, creates a targeted fix plan, executes it, and verifies the result against quality
+The iteration workflow is Foundry's code quality improvement engine. It
+identifies the most-violated engineering principle in a project, creates a
+targeted fix plan, executes it, and verifies the result against quality
 gates — with automatic retries on failure.
 
 ## The Chain
@@ -128,40 +128,7 @@ the chain stops at this point — there is no assessment without context.
 
 ### 4. Assessment
 
-`Assess Project` decides what to correct next. It works from what the project
-decided when it can, and from an agent's own judgement when it cannot.
-
-#### Adopted intents that are not held
-
-A project can record the engineering intents that it adopted in `.intent/`.
-When `.intent/codebase.ttl` is there, `Assess Project` runs
-`assay check --json` in the project, for at most 10 minutes, and reads the
-intents in the group `adopted_not_held`. Intents that the project has not
-adopted are not used, because they are not its obligation.
-
-When there are such intents, the agent gets a list of at most 20, each with its
-key, its title, the note of the check and up to 5 places. It picks exactly one.
-The event then has:
-
-- `intent`, the key of that intent
-- `principle`, its title
-- `assessment`, the agent's description, followed by the note of the check and
-  up to 20 places
-
-If the answer names no intent of the list, Foundry takes the first one, with
-only what the check found, and logs a warning.
-
-The daemon needs `assay` on its `PATH`, and `ALLOY_CATALOGUE_DIR` in its
-environment. When `assay` is missing, runs out of time or prints no readable
-report, the iteration goes on with the agent's own judgement. The block's
-summary then says `adopted intents not checked` with the reason, and the daemon
-logs a warning. The exit code of `assay` does not matter when its report is
-readable: 1 and 2 also come with a full report.
-
-#### The agent's own judgement
-
-Without `.intent/codebase.ttl`, or when no adopted intent is found not held, the
-block invokes an AI agent with reasoning capability and
+`Assess Project` invokes an AI agent with reasoning capability and
 read-only access to analyse the codebase. It identifies the single
 most-violated engineering principle, returning a severity score (1–10),
 the principle name, category, and a detailed assessment.
@@ -177,9 +144,6 @@ that amount to busy-work rather than substantive improvement. On agent
 failure, triage defaults to accepted — it is better to attempt a fix than
 to silently skip.
 
-An assessment with an `intent` is accepted without asking an agent, whatever its
-severity. The project already decided that it wants the intent held.
-
 If triage rejects the finding, `Create Plan` self-filters on
 `accepted=false` and the chain stops cleanly.
 
@@ -189,11 +153,6 @@ If triage rejects the finding, `Create Plan` self-filters on
 access to produce a step-by-step correction plan. The plan is concrete —
 it names exact files and functions — minimal, and testable. Gate definitions
 are forwarded so the execution phase knows what must pass.
-
-When the assessment has an `intent`, the plan agent is told to read the part of
-that intent in `.intent/guidance.md`. The plan must correct the code. It may not
-edit `.intent/`, weaken a lint, gate or check, or record a decision to get rid
-of the finding.
 
 The plan agent is also asked to emit a machine-readable JSON block at the
 end of its response declaring whether correction is actually needed:
@@ -425,7 +384,6 @@ Foundry sets. The JSON recovery turn (`--resume`) keeps the same settings.
 | `principle` | Assessment through plan creation | Name of the violated principle |
 | `category` | Assessment through plan creation | Category of the violation |
 | `assessment` | Assessment through plan creation | Detailed assessment text |
-| `intent` | Assessment and triage | Key of the adopted intent to correct. Absent when the agent used its own judgement |
 | `retry_count` | Execution through gate routing | Current retry attempt (0-based) |
 | `failure_context` | Retry requested | Gate output from failed verification |
 | `correction_needed` | Plan completed through execution | `false` when plan agent concluded no changes are warranted; defaults to `true` |

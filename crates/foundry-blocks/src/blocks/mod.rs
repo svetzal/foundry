@@ -7,7 +7,6 @@ use std::sync::{Arc, RwLock, RwLockReadGuard};
 
 use foundry_sdk::task_block::TaskBlockResult;
 
-mod adopted_intents;
 mod agent_helpers;
 mod branch_guard;
 mod change_detection;

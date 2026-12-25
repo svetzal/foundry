@@ -62,10 +62,6 @@ pub struct AssessmentCompletedPayload {
     pub category: String,
     pub assessment: String,
     pub workflow: String,
-    /// Key of the adopted engineering intent that this assessment corrects.
-    /// Present only when a check of the project found that intent not held.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub intent: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audit_name: Option<String>,
     #[serde(flatten)]
@@ -83,9 +79,6 @@ pub struct TriageCompletedPayload {
     pub category: String,
     pub assessment: String,
     pub workflow: String,
-    /// The assessment's `intent`, forwarded for the planner.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub intent: Option<String>,
     #[serde(flatten)]
     pub chain: ChainContext,
 }

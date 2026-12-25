@@ -91,7 +91,6 @@ impl TaskBlock for CreatePlan {
         let principle = p.principle.clone();
         let category = p.category.clone();
         let assessment = p.assessment.clone();
-        let intent = p.intent.clone();
 
         Box::pin(async move {
             let project_path = PathBuf::from(&entry.path);
@@ -100,8 +99,7 @@ impl TaskBlock for CreatePlan {
             let category = category.as_str();
             let assessment = assessment.as_str();
 
-            let prompt =
-                build_plan_prompt(&project, principle, category, assessment, intent.as_deref());
+            let prompt = build_plan_prompt(&project, principle, category, assessment);
 
             let agent_file = super::resolve_agent_file(&entry.agent);
 
@@ -163,33 +161,13 @@ impl TaskBlock for CreatePlan {
     }
 }
 
-/// `intent` is the key of the adopted engineering intent to correct. Its title is
-/// then the `principle`, and its places are in the `assessment`.
-fn build_plan_prompt(
-    project: &str,
-    principle: &str,
-    category: &str,
-    assessment: &str,
-    intent: Option<&str>,
-) -> String {
-    let intent_rules = intent.map_or_else(String::new, |key| {
-        format!(
-            "This is the engineering intent `{key}`. The project adopted it, and a check found \
-             that the code does not hold it. Before you plan, read the part \"{principle}\" in \
-             `.intent/guidance.md`: it says what the intent asks and how it is judged.\n\
-             The plan corrects the code until it holds the intent. It never edits anything in \
-             `.intent/`, never weakens a lint, gate or check, and never records a decision to \
-             get rid of the finding. Write these limits in the plan, because the agent that \
-             carries it out sees only the plan.\n\n"
-        )
-    });
+fn build_plan_prompt(project: &str, principle: &str, category: &str, assessment: &str) -> String {
     super::with_single_turn_discipline(&format!(
         "You are creating a correction plan for project '{project}'.\n\n\
          Assessment:\n\
          - Principle violated: {principle}\n\
          - Category: {category}\n\
          - Details: {assessment}\n\n\
-         {intent_rules}\
          Create a step-by-step plan to correct this violation. Each step should be:\n\
          - Specific (name exact files and functions where possible)\n\
          - Minimal (only changes needed to address this violation)\n\
@@ -434,9 +412,7 @@ mod tests {
             "DRY",
             "duplication",
             "Duplicate validation found in three locations.",
-            None,
         );
-        assert!(!prompt.contains(".intent"), "no intent, so nothing about intents: {prompt}");
         assert!(prompt.contains("my-project"), "expected project name in prompt");
         assert!(prompt.contains("DRY"), "expected principle in prompt");
         assert!(prompt.contains("duplication"), "expected category in prompt");
@@ -448,38 +424,6 @@ mod tests {
             prompt.trim_end().ends_with(super::super::SINGLE_TURN_JSON_DISCIPLINE),
             "plan prompt must close with the single-turn rule: {prompt}"
         );
-    }
-
-    #[tokio::test]
-    async fn an_adopted_intent_reaches_the_planner_with_its_places_and_limits() {
-        let agent = FakeAgentGateway::success_with("1. Do the thing");
-        let registry = test_helpers::registry_with_project("my-project", "/tmp/test");
-        let block = CreatePlan::new(agent.clone(), registry);
-        let trigger = test_event!(EventType::TriageCompleted, "my-project", {
-            "project": "my-project",
-            "accepted": true,
-            "reason": "adopted",
-            "severity": 2,
-            "principle": "Centralize lints",
-            "category": "conventions",
-            "assessment": "Scattered.\n\nFound by `assay check`:\nPlaces:\n- Cargo.toml: no lint policy",
-            "workflow": "iterate",
-            "intent": "b/lints",
-        });
-
-        block.execute(&trigger).await.unwrap();
-
-        let prompt = &agent.invocations()[0].prompt;
-        for expected in [
-            "the engineering intent `b/lints`",
-            "- Cargo.toml: no lint policy",
-            "read the part \"Centralize lints\" in `.intent/guidance.md`",
-            "never edits anything in `.intent/`",
-            "never weakens a lint, gate or check",
-            "never records a decision to get rid of the finding",
-        ] {
-            assert!(prompt.contains(expected), "missing {expected:?} in {prompt}");
-        }
     }
 
     // --- parse_correction_needed unit tests ---

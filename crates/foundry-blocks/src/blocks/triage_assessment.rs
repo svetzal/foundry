@@ -19,10 +19,6 @@ pub(crate) const TRIAGE_SEVERITY_THRESHOLD: u64 = 4;
 agent_block_new!(
     /// Filters assessments: rejects low-severity issues and busy-work.
     ///
-    /// An assessment that names an adopted `intent` is accepted without asking
-    /// an agent: the project decided to keep that intent, and a check found that
-    /// its code does not.
-    ///
     /// Observer — sinks on `AssessmentCompleted`.
     /// Uses `AgentGateway` with `Quick` capability and `ReadOnly` access.
     /// Emits `TriageCompleted` with `accepted: true/false` and a reason.
@@ -57,33 +53,27 @@ impl TaskBlock for TriageAssessment {
             let category = assessment_payload.category.clone();
             let assessment = assessment_payload.assessment.clone();
 
-            let intent = assessment_payload.intent.clone();
+            let agent_file = super::resolve_agent_file(&entry.agent);
+            let prompt = build_triage_prompt(
+                &project,
+                severity,
+                &principle,
+                &category,
+                &assessment,
+                TRIAGE_SEVERITY_THRESHOLD,
+            );
 
-            let (accepted, reason) = if let Some(key) = &intent {
-                (true, format!("the project adopted `{key}`, and a check found it not held"))
-            } else {
-                let agent_file = super::resolve_agent_file(&entry.agent);
-                let prompt = build_triage_prompt(
-                    &project,
-                    severity,
-                    &principle,
-                    &category,
-                    &assessment,
-                    TRIAGE_SEVERITY_THRESHOLD,
-                );
-
-                let provider = super::chain_agent_provider(&payload);
-                run_triage_agent(
-                    &*agent,
-                    project_path,
-                    agent_file,
-                    prompt,
-                    provider,
-                    &project,
-                    trace_id.clone(),
-                )
-                .await
-            };
+            let provider = super::chain_agent_provider(&payload);
+            let (accepted, reason) = run_triage_agent(
+                &*agent,
+                project_path,
+                agent_file,
+                prompt,
+                provider,
+                &project,
+                trace_id.clone(),
+            )
+            .await;
 
             tracing::info!(
                 project = %project,
@@ -113,7 +103,6 @@ impl TaskBlock for TriageAssessment {
                     category: category.clone(),
                     assessment: assessment.clone(),
                     workflow: WorkflowType::Iterate.to_string(),
-                    intent,
                     chain,
                 },
             )
@@ -284,29 +273,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn accepts_an_adopted_intent_that_is_not_held_without_asking_an_agent() {
-        let agent = FakeAgentGateway::success_with(r#"{"accepted": false, "reason": "trivial"}"#);
-        let registry = test_helpers::registry_with_project("my-project", "/tmp/test");
-        let block = TriageAssessment::new(agent.clone(), registry);
-        let trigger = test_event!(EventType::AssessmentCompleted, "my-project", {
-            "project": "my-project",
-            "severity": 1,
-            "principle": "Centralize lints",
-            "category": "conventions",
-            "assessment": "Lints are scattered.",
-            "workflow": "iterate",
-            "intent": "b/lints",
-        });
-
-        let result = block.execute(&trigger).await.unwrap();
-
-        assert_eq!(result.events[0].payload["accepted"], true);
-        assert_eq!(result.events[0].payload["intent"], "b/lints");
-        assert!(result.events[0].payload["reason"].as_str().unwrap().contains("b/lints"));
-        assert!(agent.invocations().is_empty());
-    }
-
-    #[tokio::test]
     async fn forwards_assessment_fields() {
         let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success_with(r#"{"accepted": true, "reason": "ok"}"#);
@@ -328,7 +294,6 @@ mod tests {
         assert_eq!(result.events[0].payload["severity"], 7);
         assert_eq!(result.events[0].payload["principle"], "DRY");
         assert_eq!(result.events[0].payload["audit_name"], "fix-duplication");
-        assert!(result.events[0].payload.get("intent").is_none());
     }
 
     #[test]

@@ -101,17 +101,6 @@ ProjectIterationRequested
 - Retries exhausted (3 failures) — emits ProjectIterationCompleted with
   `success: false`
 
-**What gets corrected:** when the project has `.intent/codebase.ttl`,
-AssessProject first runs `assay check --json` there. If adopted intents are not
-held, the agent picks one of them, `AssessmentCompleted` carries its key as
-`intent`, triage accepts it without an agent, and the plan corrects the code
-without touching `.intent/` or weakening a check. Otherwise the agent names the
-most-violated principle by its own judgement. When `assay` gives no readable
-answer, the iteration goes on that way too, and the Assess Project summary says
-`adopted intents not checked` with the reason. The usual cause is that `assay`
-is not on the daemon's `PATH`, or `ALLOY_CATALOGUE_DIR` is not in its
-environment.
-
 ## Maintain Workflow
 
 Triggered by `foundry emit project_maintenance_requested`, or by a project run
