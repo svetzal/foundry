@@ -300,6 +300,7 @@ async fn main() -> Result<()> {
     .with_shell(Arc::new(foundry_blocks::gateway::ProcessShellGateway));
 
     service.start_executive(executive_agent);
+    service.start_publication_reports();
 
     tracing::info!("foundryd listening on {addr}");
 

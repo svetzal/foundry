@@ -637,8 +637,29 @@ can settle. Foundry does not continuously poll Tracker. Use
 Admission and completion reject superseded evidence even between steers.
 
 Owner confirmation completes the Foundry initiative only. It leaves the
-working screenplay open. Report evidence against the numbered publication
-separately.
+working screenplay open.
+
+### Follow delivery in Tracker
+
+Open the original publication in Tracker. Foundry reports the interaction
+ID and current progress there. Staged and active work appear as running.
+An owner question or a pending outcome review appears as blocked. A
+cancelled attempt appears as failed. A completed initiative appears as
+completed. That status describes the initiative. Check deployment and
+journey evidence separately before drawing conclusions about production.
+
+The report summarizes assessments, findings, the latest audit classification,
+gate results and affirmed reviews. It includes the revision for a confirmed
+outcome with one clean repository at its reviewed trunk. Foundry omits
+private notes, command output and file paths.
+
+The daemon checks the campaign store at startup, on initiative and finding
+events and once a minute. It reports the current state, so rapid changes can
+appear together. It saves a pending request beside the campaign store and
+uses the same run ID for retries. If Tracker is unavailable, work can continue.
+Check daemon warnings for unconfirmed delivery and restore access in the
+source repository. The next pass retries the pending report before sending
+new progress. A mismatch with the original published scope stops delivery.
 
 ### Follow the working screenplay
 

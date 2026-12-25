@@ -414,6 +414,10 @@ It does not request steering or change questions, budgets, holds or campaigns.
 `initiative_decided` records binding policy and the explicit `question_ids`
 answered by that decision. An empty list means no questions were answered.
 
+Initiative and finding events prompt a check for outstanding Tracker reports.
+The daemon also checks at startup and every minute. Reports describe the
+latest saved state and can combine several events.
+
 A publication uses the same initiative events. The derivation source retains
 the number, journey and interaction across restarts. A changed checkpoint
 can skip assessment with an owner question. Withdrawal records a status

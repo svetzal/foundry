@@ -43,6 +43,7 @@ mod executive_actions;
 mod initiative_completion;
 mod initiative_ops;
 mod pacing_ops;
+mod publication_reports;
 mod readiness_ops;
 mod recovery;
 mod recovery_ops;

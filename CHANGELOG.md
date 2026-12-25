@@ -9,6 +9,8 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Foundry reports progress and reviewed outcomes to the original Tracker
+  publication. Interrupted deliveries resume with the same run ID.
 - Derive an initiative for one interaction in a numbered Tracker publication.
   Steering keeps its published examples and completion leaves draft edits alone.
 - Check intervening Tracker publications in order. Steering keeps unrelated

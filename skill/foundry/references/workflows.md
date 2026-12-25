@@ -732,6 +732,8 @@ With `--from et:publication:7:journey:inspect:interaction:services` the named
 publication supplies the interaction and examples. A gap in subsequent
 publications blocks steering. Advance to check for scope changes and
 withdrawals. Cancel a superseded initiative before deriving its replacement. Completing it never closes live Tracker items.
+The daemon sends progress, audit and outcome summaries to that number.
+Pending reports survive restart. A failed delivery does not reopen work.
 
 Initiative integration gates use `done_evidence` entries of kind `gate`, with
 `command`, optional `host`, `required` and repository-relative `artifacts`.

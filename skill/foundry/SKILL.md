@@ -1162,7 +1162,9 @@ Steering checks later publications in order. Unrelated edits keep the pin.
 Changed scope raises an owner question. Withdrawal cancels affected work,
 even after reintroduction. Advance to check now. Retire superseded work
 before deriving a replacement. Completion leaves the draft untouched.
-Report evidence against the original publication separately.
+Check the original publication for automatic progress and outcome reports.
+A cancelled initiative reports failed. For unconfirmed delivery check the
+Tracker access of the source repository. The daemon retries every minute.
 
 For goal and journey sources a committed projection is preferred. Otherwise the et CLI reads intent from
 that repository root. Foundry never reads its credentials. Derivation changes no
