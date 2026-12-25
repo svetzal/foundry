@@ -37,6 +37,7 @@ use foundry_blocks::trace_writer::TraceWriter;
 use foundry_engine::engine::Engine;
 
 mod campaign_ops;
+mod deployment;
 pub(crate) mod eventing_ops;
 mod executive;
 mod executive_actions;
@@ -695,7 +696,23 @@ impl Foundry for FoundryService {
         &self,
         request: Request<crate::proto::EndInitiativeRequest>,
     ) -> Result<Response<crate::proto::InitiativeResponse>, Status> {
-        self.finish_review(request.into_inner(), None).await
+        self.finish_review(request.into_inner(), None, None).await
+    }
+
+    async fn complete_with_deployment(
+        &self,
+        request: Request<crate::proto::CompleteWithDeploymentRequest>,
+    ) -> Result<Response<crate::proto::InitiativeResponse>, Status> {
+        let request = request.into_inner();
+        self.finish_review(
+            crate::proto::EndInitiativeRequest {
+                name: request.name,
+                reason: request.reason,
+            },
+            Some(request.execution_id),
+            Some(request.installation),
+        )
+        .await
     }
 
     async fn complete_with_journey(
@@ -703,14 +720,13 @@ impl Foundry for FoundryService {
         request: Request<crate::proto::CompleteWithJourneyRequest>,
     ) -> Result<Response<crate::proto::InitiativeResponse>, Status> {
         let request = request.into_inner();
-        let id = uuid::Uuid::parse_str(&request.execution_id)
-            .map_err(|_| Status::invalid_argument("expected a journey execution UUID"))?;
         self.finish_review(
             crate::proto::EndInitiativeRequest {
                 name: request.name,
                 reason: request.reason,
             },
-            Some(id.to_string()),
+            Some(request.execution_id),
+            None,
         )
         .await
     }
@@ -1169,13 +1185,18 @@ impl FoundryService {
         &self,
         request: crate::proto::EndInitiativeRequest,
         execution: Option<String>,
+        installation: Option<String>,
     ) -> Result<Response<crate::proto::InitiativeResponse>, Status> {
+        let execution = execution
+            .map(|s| uuid::Uuid::parse_str(&s).map(|id| id.to_string()))
+            .transpose()
+            .map_err(|_| Status::invalid_argument("expected a journey execution UUID"))?;
         let reason = request.reason.clone();
         let work_items_path = self.work_items_path.clone();
         let (initiative, changed, waiting) = self
             .campaign_operation(move |path, ctx| {
                 let registry = ctx.registry.read().map_err(|_| Status::internal("registry lock poisoned"))?.clone();
-                let (initiative, changed) = initiative_completion::complete(path, &work_items_path, &registry, &request.name, &request.reason, execution.as_deref())?;
+                let (initiative, changed) = initiative_completion::complete(path, &work_items_path, &registry, &request.name, &request.reason, initiative_completion::Evidence {execution:execution.as_deref(), installation:installation.as_deref()})?;
                 let members = initiative.members.iter().filter(|member| member.kind == "campaign")
                     .map(|member| member.name.clone()).collect::<Vec<_>>();
                 let waiting = match work_item_ops::cancel_waiting_initiative(&work_items_path, &request.name, &members, &request.reason) {

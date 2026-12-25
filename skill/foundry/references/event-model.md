@@ -430,6 +430,11 @@ owner's selection. Delivery retains that ID across restarts. Foundry checks
 that Tracker returned available evidence for the journey and revision
 before it marks the report delivered.
 
+The optional `completion_confirmation.deployment_installation` identifies
+the installation that answered the fresh revision check. Read it with
+`confirmed_at` and the reviewed repository revision. Delivery retries keep
+the same observation. An absent installation carries no deployment claim.
+
 ### Operational recovery
 
 `campaign_recovery_recorded` and `initiative_recovery_recorded` retain typed

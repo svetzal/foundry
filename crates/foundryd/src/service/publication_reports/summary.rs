@@ -74,7 +74,18 @@ pub(super) fn describe(
             proposal.reviews.len()
         );
     }
-    (status, summary, confirmed_revision(initiative))
+    let revision = confirmed_revision(initiative);
+    if revision.is_some()
+        && let Some(c) = &initiative.completion_confirmation
+        && let Some(target) = &c.deployment_installation
+    {
+        let _ = write!(
+            summary,
+            " Observed the reviewed revision on {target} at {}.",
+            c.confirmed_at.to_rfc3339()
+        );
+    }
+    (status, summary, revision)
 }
 
 /// A report has one revision field. Never guess which repository it represents.
@@ -165,7 +176,7 @@ mod tests {
         assert_eq!(describe(&work, &[]).0, "blocked");
         work.completion_confirmation = Some(
             serde_json::from_value(json!({
-                "proposal_id":"proposal","reason":"private","confirmed_at":AT
+                "proposal_id":"proposal","reason":"private","confirmed_at":AT,"deployment_installation":"pilot"
             }))
             .unwrap(),
         );
@@ -177,7 +188,9 @@ mod tests {
         assert_eq!(reported, Some(revision));
         assert_eq!(summary.matches("1 of 1").count(), 2);
         assert!(!summary.contains("private"));
+        assert!(summary.contains("Observed the reviewed revision on pilot at"));
         work.projects.push("second".into());
+        assert!(!describe(&work, &[]).1.contains("pilot"));
         assert_eq!(describe(&work, &[]).2, None);
     }
 }

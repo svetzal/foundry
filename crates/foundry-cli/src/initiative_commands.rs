@@ -125,6 +125,9 @@ pub enum Commands {
         /// Attach a published Tracker journey execution at the reviewed revision.
         #[arg(long)]
         journey_execution_id: Option<String>,
+        /// Check the reviewed revision on this configured installation.
+        #[arg(long, requires = "journey_execution_id")]
+        deployment: Option<String>,
         #[arg(long)]
         reason: String,
         #[arg(long)]
@@ -411,10 +414,14 @@ async fn run_online(command: Commands, addr: &str) -> Result<String> {
         | Commands::Milestone { .. }) => owner_command_online(command, &mut client).await,
         Commands::Complete {
             journey_execution_id,
+            deployment,
             name,
             reason,
             json: as_json,
-        } => complete_online(&mut client, name, reason, journey_execution_id, as_json).await,
+        } => {
+            complete_online(&mut client, name, reason, journey_execution_id, deployment, as_json)
+                .await
+        }
         Commands::Cancel { name, reason } => {
             client
                 .cancel_initiative(proto::EndInitiativeRequest {
@@ -457,10 +464,22 @@ async fn complete_online(
     name: String,
     reason: String,
     journey_execution_id: Option<String>,
+    deployment: Option<String>,
     as_json: bool,
 ) -> Result<String> {
-    let initiative = match journey_execution_id {
-        Some(execution_id) => {
+    let initiative = match (journey_execution_id, deployment) {
+        (Some(execution_id), Some(installation)) => {
+            client
+                .complete_with_deployment(proto::CompleteWithDeploymentRequest {
+                    name,
+                    reason,
+                    execution_id,
+                    installation,
+                })
+                .await
+        }
+        (None, Some(_)) => anyhow::bail!("deployment requires a journey execution"),
+        (Some(execution_id), None) => {
             client
                 .complete_with_journey(proto::CompleteWithJourneyRequest {
                     name,
@@ -469,7 +488,9 @@ async fn complete_online(
                 })
                 .await
         }
-        None => client.complete_initiative(proto::EndInitiativeRequest { name, reason }).await,
+        (None, None) => {
+            client.complete_initiative(proto::EndInitiativeRequest { name, reason }).await
+        }
     }
     .map_err(status_to_anyhow)?
     .into_inner()
@@ -1049,6 +1070,7 @@ mod steering_transport_tests {
             },
             Commands::Complete {
                 journey_execution_id: None,
+                deployment: None,
                 name: "shared".into(),
                 reason: "Owner confirmation".into(),
                 json: true,

@@ -95,15 +95,40 @@ fn reality(state: &str) -> Option<&'static str> {
     }
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Debug)]
+pub(super) struct Evidence<'a> {
+    pub execution: Option<&'a str>,
+    pub installation: Option<&'a str>,
+}
+
+impl<'a> Evidence<'a> {
+    fn resolve(self, initiative: &'a Initiative) -> Result<Self, Status> {
+        let confirmation = initiative.completion_confirmation.as_ref();
+        let saved = Self {
+            execution: confirmation.and_then(|c| c.journey_execution_id.as_deref()),
+            installation: confirmation.and_then(|c| c.deployment_installation.as_deref()),
+        };
+        if confirmation.is_some() || initiative.status == InitiativeStatus::Completed {
+            if self != Self::default() && self != saved {
+                return Err(Status::failed_precondition(
+                    "cannot change journey evidence after confirmation",
+                ));
+            }
+            return Ok(saved);
+        }
+        Ok(self)
+    }
+}
+
 pub(super) fn complete(
     path: &Path,
     ledger: &Path,
     registry: &Registry,
     name: &str,
     reason: &str,
-    execution: Option<&str>,
+    evidence: Evidence<'_>,
 ) -> Result<(crate::proto::Initiative, bool), Status> {
-    complete_with(path, ledger, registry, name, reason, execution, &TrackerCli)
+    complete_with(path, ledger, registry, name, reason, evidence, &TrackerCli)
 }
 
 /// Confirmation is durable before any external mutation. Restart may resume
@@ -138,7 +163,7 @@ fn recover_with(
             registry,
             &initiative.name,
             &confirmation.reason,
-            confirmation.journey_execution_id.as_deref(),
+            Evidence::default(),
             tracker,
         ) {
             Ok((view, changed)) => {
@@ -185,25 +210,12 @@ fn complete_with(
     registry: &Registry,
     name: &str,
     reason: &str,
-    execution: Option<&str>,
+    evidence: Evidence<'_>,
     tracker: &dyn Tracker,
 ) -> Result<(crate::proto::Initiative, bool), Status> {
     let initial = CampaignStore::load(path).map_err(|error| Status::internal(error.to_string()))?;
     let initiative = initial.initiative_view(name).map_err(initiative_ops::error)?;
-    let saved = initiative
-        .completion_confirmation
-        .as_ref()
-        .and_then(|c| c.journey_execution_id.as_deref());
-    if execution.is_some()
-        && (initiative.completion_confirmation.is_some()
-            || initiative.status == InitiativeStatus::Completed)
-        && saved != execution
-    {
-        return Err(Status::failed_precondition(
-            "cannot change journey evidence after confirmation",
-        ));
-    }
-    let execution = execution.or(saved);
+    let evidence = evidence.resolve(&initiative)?;
     if initiative.status == InitiativeStatus::Completed {
         return Ok((initiative_ops::to_proto(&initial, &initiative), false));
     }
@@ -240,8 +252,8 @@ fn complete_with(
         .outcome_snapshot(name, context.repositories.clone())
         .map_err(initiative_ops::error)?;
     require_trunk_checkouts(&snapshot)?;
-    if let Some(id) = execution {
-        check_journey(&initiative, id)?;
+    if let Some(id) = evidence.execution {
+        check_journey(&initiative, id, evidence.installation)?;
     }
     let mut guard =
         CampaignStore::lock_exclusive(path).map_err(|error| Status::internal(error.to_string()))?;
@@ -263,7 +275,8 @@ fn complete_with(
         .find_initiative_mut(name)
         .and_then(|i| i.completion_confirmation.as_mut())
         .ok_or_else(|| Status::internal("missing confirmation"))?;
-    confirmation.journey_execution_id = execution.map(str::to_owned);
+    confirmation.journey_execution_id = evidence.execution.map(str::to_owned);
+    confirmation.deployment_installation = evidence.installation.map(str::to_owned);
     guard.save().map_err(|error| Status::internal(error.to_string()))?;
     drop(guard);
     let result = close_and_finish(path, ledger, registry, name, reason, &snapshot, tracker);
@@ -279,7 +292,11 @@ fn complete_with(
     result
 }
 
-fn check_journey(initiative: &Initiative, execution: &str) -> Result<(), Status> {
+fn check_journey(
+    initiative: &Initiative,
+    execution: &str,
+    installation: Option<&str>,
+) -> Result<(), Status> {
     let revision = super::publication_reports::reviewed_revision(initiative).ok_or_else(|| {
         Status::failed_precondition("journey evidence requires a single clean reviewed repository")
     })?;
@@ -301,13 +318,27 @@ fn check_journey(initiative: &Initiative, execution: &str) -> Result<(), Status>
             runs.push(run);
         }
     }
+    if let Some(target) = installation
+        && runs.iter().any(|run| run["environment"] != target)
+    {
+        return Err(Status::failed_precondition(
+            "journey environment differs from the selected installation",
+        ));
+    }
     super::journey_evidence::verify(
         &publication,
         &serde_json::Value::Array(runs),
         &source.from,
         execution,
         revision,
-    )
+    )?;
+    if let Some(target) = installation {
+        let [project] = initiative.projects.as_slice() else {
+            return Err(Status::failed_precondition("expected one reviewed project"));
+        };
+        super::deployment::observe(project, target, revision)?;
+    }
+    Ok(())
 }
 
 fn close_and_finish(

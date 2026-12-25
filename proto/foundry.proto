@@ -656,6 +656,7 @@ message InitiativeCompletionConfirmation {
     string confirmed_at = 3;
     optional string last_error = 4;
     optional string journey_execution_id = 5;
+    optional string deployment_installation = 6;
 }
 message InitiativeEtCloseReceipt { string intent_ref = 1; string completed_at = 2; string proposal_id = 3; }
 message DeriveSource { string repo = 1; string from = 2; }
@@ -721,6 +722,7 @@ message DecideInitiativeRequest {
     repeated string question_ids = 5;
 }
 message RecordInitiativeStatusRequest { string name = 1; string text = 2; }
+message CompleteWithDeploymentRequest { string name = 1; string reason = 2; string execution_id = 3; string installation = 4; }
 message CompleteWithJourneyRequest { string name = 1; string reason = 2; string execution_id = 3; }
 message EndInitiativeRequest { string name = 1; string reason = 2; }
 message SetInitiativeBriefRequest { string name = 1; string content = 2; }
@@ -1522,6 +1524,7 @@ service Foundry {
     rpc RecordInitiativeStatus(RecordInitiativeStatusRequest) returns (InitiativeResponse);
     rpc RecoverInitiative(RecoverRequest) returns (RecoverResponse);
     rpc RecoverCampaign(RecoverRequest) returns (RecoverResponse);
+    rpc CompleteWithDeployment(CompleteWithDeploymentRequest) returns (InitiativeResponse);
     rpc CompleteWithJourney(CompleteWithJourneyRequest) returns (InitiativeResponse);
     rpc CompleteInitiative(EndInitiativeRequest) returns (InitiativeResponse);
     rpc CancelInitiative(EndInitiativeRequest) returns (InitiativeResponse);

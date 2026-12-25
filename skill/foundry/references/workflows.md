@@ -741,6 +741,13 @@ Check that each recorded step passed at its published position and that
 the selected interaction has a screenshot in each run. Tracker retains
 the latest run per viewport. Inspect the links before running another test.
 
+For deployment evidence, configure the project and installation in the
+daemon's `deployment-targets.json`. See the initiative guide for the
+challenge response. Exercise the selected installation and supply its
+label as the journey environment. Add `--deployment <label>` when confirming
+the journey. Resolve mismatches before retrying. The observation covers
+one responding instance at confirmation.
+
 Initiative integration gates use `done_evidence` entries of kind `gate`, with
 `command`, optional `host`, `required` and repository-relative `artifacts`.
 The default host is the daemon's host. Named remote hosts use SSH and their

@@ -82,6 +82,9 @@ pub struct CompletionConfirmation {
     pub intent_json: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub journey_execution_id: Option<String>,
+    /// Installation observed serving the reviewed revision at confirmation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_installation: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -489,6 +492,7 @@ impl CampaignStore {
             last_error: None,
             intent_json: None,
             journey_execution_id: None,
+            deployment_installation: None,
         });
         Ok(())
     }

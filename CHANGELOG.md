@@ -9,6 +9,10 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Foundry can ask a named installation which revision it serves when the
+  owner confirms a journey. Tracker receives the installation label and
+  confirmation time with the reviewed revision.
+
 - Owners can attach a Tracker journey execution when confirming a published
   interaction. Foundry checks the screenshots and reviewed revision before
   it records confirmation and verifies the link in Tracker's receipt.

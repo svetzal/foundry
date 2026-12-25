@@ -1171,6 +1171,10 @@ Use the execution you reviewed on the single project's clean trunk.
 Verify its viewport links on the original publication. Confirmation fixes
 the execution ID for all retries.
 
+Add `--deployment <installation>` with `--journey-execution-id` to check
+the running build at confirmation. Match the journey environment to a
+configured installation. Verify the observation on the original publication.
+
 For goal and journey sources a committed projection is preferred. Otherwise the et CLI reads intent from
 that repository root. Foundry never reads its credentials. Derivation changes no
 Tracker state. Candidates come from `create`, `update`, `delete` interactions in

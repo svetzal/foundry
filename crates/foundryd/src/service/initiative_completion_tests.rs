@@ -205,7 +205,7 @@ impl Fixture {
             &self.registry,
             "proof",
             "Owner verified outcome",
-            None,
+            Evidence::default(),
             &self.tracker,
         )
     }
@@ -474,4 +474,32 @@ fn only_missing_viewports_can_be_skipped_when_reading_journey_runs() {
         super::decode_tracker(args, false, br#"{"success":false,"error":"Forbidden"}"#).is_err()
     );
     assert!(super::decode_tracker(args, true, b"invalid").is_err());
+}
+
+#[test]
+fn restart_preserves_the_installation_and_a_retry_cannot_change_or_drop_it() {
+    let work: Initiative = serde_json::from_value(json!({
+        "name":"sample","outcome":"done","projects":["app"],
+        "done_evidence":[{"kind":"gate","command":"check"}],
+        "completion_confirmation":{"proposal_id":"p","reason":"reviewed",
+            "confirmed_at":"2026-12-24T00:00:00Z","journey_execution_id":"run",
+            "deployment_installation":"pilot"}
+    }))
+    .unwrap();
+    let saved = Evidence {
+        execution: Some("run"),
+        installation: Some("pilot"),
+    };
+    assert_eq!(Evidence::default().resolve(&work).unwrap(), saved);
+    assert_eq!(saved.resolve(&work).unwrap(), saved);
+    for installation in [None, Some("other")] {
+        assert!(
+            Evidence {
+                installation,
+                ..saved
+            }
+            .resolve(&work)
+            .is_err()
+        );
+    }
 }

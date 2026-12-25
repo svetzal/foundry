@@ -155,6 +155,11 @@ pub fn completion(initiative: &Initiative) -> String {
 }
 
 fn render_journey(out: &mut String, initiative: &Initiative) {
+    if let Some(c) = &initiative.completion_confirmation
+        && let Some(target) = &c.deployment_installation
+    {
+        let _ = writeln!(out, "Reviewed revision observed on {target} at {}", c.confirmed_at);
+    }
     if let Some(id) = initiative
         .completion_confirmation
         .as_ref()
@@ -398,6 +403,7 @@ mod tests {
             completion_confirmation: Some(crate::proto::InitiativeCompletionConfirmation {
                 reason: "Owner inspected the contract".into(),
                 journey_execution_id: Some("reviewed-run".into()),
+                deployment_installation: Some("pilot".into()),
                 last_error: Some("Tracker unavailable".into()),
                 ..Default::default()
             }),
@@ -413,6 +419,7 @@ mod tests {
         assert!(out.contains("Capture: capture/contract.md"));
         assert!(out.contains("affirmed: The owner can use the contract"));
         assert!(out.contains("Journey execution: reviewed-run"));
+        assert!(out.contains("Reviewed revision observed on pilot at"));
         assert!(completion(&initiative).contains("Journey execution: reviewed-run"));
         assert!(out.contains("Completion held: Tracker unavailable"));
         assert!(out.contains("Retry: foundry initiative complete shared"));

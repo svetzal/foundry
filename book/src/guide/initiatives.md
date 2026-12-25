@@ -674,6 +674,64 @@ Foundry keeps the execution ID in `initiative show` and retries delivery
 with that ID. You cannot replace it after confirmation. Omit the option
 to complete without attaching a journey.
 
+### Check the running installation
+
+Use this check when one product installation can identify its running
+build. Choose a public label such as `pilot` for the installation and use
+that exact label in the journey run's `environment` field. Labels allow
+1 to 48 lowercase ASCII letters, digits and internal hyphens.
+
+On the daemon host, add the registered project and its installation to
+`$FOUNDRY_HOME/deployment-targets.json` (default
+`~/.foundry/deployment-targets.json`). Keep the file under operator control.
+
+```json
+{
+  "sample-rs": {
+    "pilot": "http://127.0.0.1:8080/identity"
+  }
+}
+```
+
+Use HTTPS except on literal loopback addresses `127.0.0.1` and `[::1]`.
+Omit credentials, query strings and fragments. The daemon needs `curl`.
+It sends a GET with a new `?challenge=<uuid>` and follows no redirects.
+Return HTTP 200 with up to 16 KiB of JSON within ten seconds.
+
+```json
+{
+  "project": "sample-rs",
+  "installation": "pilot",
+  "revision": "<full Git revision embedded in the running build>",
+  "challenge": "<uuid received in this request>"
+}
+```
+
+Read the revision from the running artifact. Never substitute the desired
+release or a branch tip. Serve this response from the installation that
+handles the journey. The challenge detects a replayed reply. The operator
+still has to trust the endpoint to identify its own build accurately.
+
+Exercise the journey against that installation and publish its screenshots.
+Then confirm the outcome with both options.
+
+```sh
+foundry initiative complete "$initiative" --reason "Reviewed the pilot" \
+  --journey-execution-id "$execution_id" --deployment pilot
+```
+
+Foundry checks the environment on every matching viewport. It then compares
+the response with the registered project, installation and reviewed
+revision. A missing target, failed request, stale challenge or mismatch
+leaves the proposal unconfirmed. Correct the cause and retry.
+
+Check `initiative show` and the original Tracker publication. The report
+names the installation and confirmation time. The endpoint URL and response
+stay out of Tracker. A retry cannot change the installation. This observation
+covers the responding instance at confirmation. It cannot establish what
+every replica served or which build handled an earlier browser session.
+Without `--deployment`, Foundry makes no deployment claim.
+
 The daemon checks the campaign store at startup, on initiative and finding
 events and once a minute. It reports the current state, so rapid changes can
 appear together. It saves a pending request beside the campaign store and
