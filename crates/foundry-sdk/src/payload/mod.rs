@@ -314,6 +314,22 @@ mod tests {
     }
 
     #[test]
+    fn assessments_and_triages_from_before_intents_keep_their_shape() {
+        let old = serde_json::json!({
+            "project": "p", "accepted": true, "reason": "ok", "severity": 7,
+            "principle": "DRY", "category": "duplication", "assessment": "Copies.",
+            "workflow": "iterate",
+        });
+
+        let assessment: AssessmentCompletedPayload = serde_json::from_value(old.clone()).unwrap();
+        let triage: TriageCompletedPayload = serde_json::from_value(old.clone()).unwrap();
+
+        assert_eq!(assessment.intent, None);
+        assert_eq!(serde_json::to_value(&triage).unwrap(), old);
+        assert!(serde_json::to_value(&assessment).unwrap().get("intent").is_none());
+    }
+
+    #[test]
     fn project_iteration_requested_payload_flattens_chain() {
         let chain = ChainContext {
             actions: Some(serde_json::json!({"maintain": true})),

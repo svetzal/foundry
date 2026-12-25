@@ -284,8 +284,8 @@ and `--offline`, and all three are read-only.
 | `ExecutionCompleted`          | `success`, `workflow`, `summary`                                                                                                                |
 | `GateVerificationCompleted`   | `required_passed`, `all_passed`, `retry_count`, `results[]`                                                                                     |
 | `CharterCheckCompleted`       | `success`, `sources[]`, `guidance`                                                                                                              |
-| `AssessmentCompleted`         | `success`, `severity`, `principle`, `category`, `assessment`                                                                                    |
-| `TriageCompleted`             | `accepted`, `reason`                                                                                                                            |
+| `AssessmentCompleted`         | `severity`, `principle`, `category`, `assessment`, `intent?` (key of the adopted intent to correct)                                             |
+| `TriageCompleted`             | `accepted`, `reason`, `intent?` (always accepted when present)                                                                                  |
 | `DriftAssessmentCompleted`    | `candidate_count`, `high_value_count`, `candidates[]`                                                                                           |
 | `ProjectIterationCompleted`   | `success`, `project`                                                                                                                            |
 | `ProjectMaintenanceCompleted` | `success`, `project`, `then_iterate?` (the iteration that follows in the same run)                                                              |

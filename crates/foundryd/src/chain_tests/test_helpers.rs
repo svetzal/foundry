@@ -132,7 +132,7 @@ pub fn register_gate_scaffold(
 /// `ExecutePlan`, `RetryExecution`, `SummarizeResult`.
 ///
 /// The `shell` gateway is shared by ALL shell-using blocks, including the
-/// execution blocks (`ExecutePlan`, `RetryExecution`), so change detection
+/// execution blocks (`ExecutePlan`, `RetryExecution`) and `AssessProject`, so change detection
 /// uses the fake shell rather than spawning a real `git` process.
 ///
 /// Chain-specific blocks (e.g. `ExecuteMaintain`, `CommitAndPush`) must be
@@ -146,7 +146,11 @@ pub fn register_iterate_chain(
     use foundry_blocks::blocks as b;
     engine.register(Box::new(b::CheckCharter::new(registry.clone())));
     register_gate_scaffold(engine, shell.clone(), registry.clone());
-    engine.register(Box::new(b::AssessProject::new(agent.clone(), registry.clone())));
+    engine.register(Box::new(b::AssessProject::with_gateways(
+        agent.clone(),
+        registry.clone(),
+        shell.clone(),
+    )));
     engine.register(Box::new(b::TriageAssessment::new(agent.clone(), registry.clone())));
     engine.register(Box::new(b::CreatePlan::new(agent.clone(), registry.clone())));
     engine.register(Box::new(b::ExecutePlan::with_gateways(
