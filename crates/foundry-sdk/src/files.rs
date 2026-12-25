@@ -143,7 +143,7 @@ impl DirEntry {
     /// The entry's name within the listed directory.
     #[must_use]
     pub fn file_name(&self) -> OsString {
-        self.path.file_name().map(OsStr::to_os_string).unwrap_or_default()
+        self.path.file_name().map_or_default(OsStr::to_os_string)
     }
 
     /// The entry's kind, without following a symbolic link.

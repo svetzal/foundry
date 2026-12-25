@@ -15,7 +15,7 @@ brew install foundry
 
 ### From source
 
-Source builds require Rust 1.85 or newer and the Protocol Buffers compiler.
+Source builds require Rust 1.101 or newer and the Protocol Buffers compiler.
 
 ```bash
 brew install protobuf

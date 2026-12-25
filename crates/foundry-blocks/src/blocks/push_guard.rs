@@ -160,8 +160,7 @@ pub(crate) async fn detect_direct_push(
     let range = format!("{from}..{to}");
     let commits = git_line(shell, dir, &["log", "--reverse", "--format=%h %s", &range])
         .await
-        .map(|out| out.lines().map(str::to_string).collect())
-        .unwrap_or_default();
+        .map_or_default(|out| out.lines().map(str::to_string).collect());
     Some(DirectPush { to, commits })
 }
 

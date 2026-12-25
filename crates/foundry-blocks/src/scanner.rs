@@ -24,7 +24,7 @@ const DEPENDENCY_CHECK_REPORTS: [&str; 2] = [
 /// Dependency-Check downloads and refreshes the NVD database before it scans,
 /// which routinely takes several minutes and far longer on a cold cache. The
 /// shell's five-minute default would kill a healthy scan.
-const KOTLIN_AUDIT_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+const KOTLIN_AUDIT_TIMEOUT: Duration = Duration::from_hours(1);
 
 /// How a stack's audit runs and where its findings are read from.
 #[derive(Debug, PartialEq)]
@@ -231,8 +231,7 @@ pub(crate) fn project_dirs(root: &Path) -> Vec<PathBuf> {
         }
     }
     let marked = foundry_sdk::files::read_to_string(root.join(".gitattributes"))
-        .map(|t| crate::dependency_updates::gitattributes_vendored(&t))
-        .unwrap_or_default();
+        .map_or_default(|t| crate::dependency_updates::gitattributes_vendored(&t));
     let mut dirs = Vec::new();
     walk(root, root, &marked, 0, &mut dirs);
     dirs
@@ -501,7 +500,7 @@ fn audit_plan(path: &Path, stack: &Stack) -> AuditPlan {
 }
 
 /// How long `mix deps.get` may take before the audit gives up on a project.
-const MIX_DEPS_GET_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const MIX_DEPS_GET_TIMEOUT: Duration = Duration::from_mins(15);
 
 /// Run `mix deps.get` in a Mix project. `None` on success; otherwise the
 /// reason, naming the project, for the scan's error.
@@ -811,8 +810,7 @@ fn parse_cargo_audit(output: &str) -> AuditResult {
 fn string_array(value: &Value) -> Vec<String> {
     value
         .as_array()
-        .map(|items| items.iter().filter_map(Value::as_str).map(str::to_owned).collect())
-        .unwrap_or_default()
+        .map_or_default(|items| items.iter().filter_map(Value::as_str).map(str::to_owned).collect())
 }
 
 /// Reduce a version requirement (`">= 0.2.5"`, `"^1.2.3"`, `"0.2.5, < 0.3"`) to
@@ -1189,8 +1187,7 @@ fn parse_mix_audit(output: &str) -> AuditResult {
 
     let vulnerabilities = report["vulnerabilities"]
         .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default()
+        .map_or_default(Vec::as_slice)
         .iter()
         .map(|item| {
             let advisory = &item["advisory"];
@@ -1328,9 +1325,7 @@ struct OsvGroup<'a> {
 /// is lost.
 fn osv_groups<'a>(pkg: &'a Value, vulns: &'a [Value]) -> Vec<OsvGroup<'a>> {
     let strs = |v: &'a Value| -> Vec<&'a str> {
-        v.as_array()
-            .map(|a| a.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_default()
+        v.as_array().map_or_default(|a| a.iter().filter_map(Value::as_str).collect())
     };
     match pkg["groups"].as_array() {
         Some(groups) => groups
@@ -1695,7 +1690,7 @@ mod tests {
 
     use super::*;
 
-    const HOUR: Duration = Duration::from_secs(60 * 60);
+    const HOUR: Duration = Duration::from_hours(1);
 
     /// When every audit in these tests starts.
     fn run_start() -> SystemTime {

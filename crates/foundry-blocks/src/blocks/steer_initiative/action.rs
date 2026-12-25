@@ -96,7 +96,7 @@ impl ApplyInitiativeAction {
             error: Some(error.to_string()),
             initiative: supplied.initiative.clone(),
             steer_id: supplied.id.clone(),
-            prompt: record.map(|record| record.prompt.clone()).unwrap_or_default(),
+            prompt: record.map_or_default(|record| record.prompt.clone()),
             decision: Some(supplied.decision),
             provider: record.and_then(|record| record.provider),
             action: None,

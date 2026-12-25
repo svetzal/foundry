@@ -64,8 +64,7 @@ pub(super) fn run_failure(trace: &ProcessResult) -> RunFailure {
             trace
                 .parsed_events_of::<PreflightCompletedPayload>(EventType::PreflightCompleted)
                 .last()
-                .map(|gates| failed_gates(&gates.results))
-                .unwrap_or_default()
+                .map_or_default(|gates| failed_gates(&gates.results))
         },
         |last| failed_gates(&last.results),
     );

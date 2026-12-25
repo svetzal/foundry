@@ -70,7 +70,7 @@ pub(super) fn project_to_proto(entry: &foundry_sdk::registry::ProjectEntry) -> P
             _ => String::new(),
         },
         audit_exceptions: entry.audit_exceptions.clone(),
-        update_policy: entry.update_policy.map(|p| p.to_string()).unwrap_or_default(),
+        update_policy: entry.update_policy.map_or_default(|p| p.to_string()),
     }
 }
 

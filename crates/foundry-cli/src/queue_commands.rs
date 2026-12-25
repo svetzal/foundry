@@ -352,8 +352,8 @@ pub(crate) fn list_request(source: Option<&SourceFilter>) -> ListWorkItemsReques
     ListWorkItemsRequest {
         project: String::new(),
         state: String::new(),
-        source_kind: source.map(|filter| filter.kind.tag().to_string()).unwrap_or_default(),
-        source_ref: source.map(|filter| filter.reference.clone()).unwrap_or_default(),
+        source_kind: source.map_or_default(|filter| filter.kind.tag().to_string()),
+        source_ref: source.map_or_default(|filter| filter.reference.clone()),
     }
 }
 
@@ -758,7 +758,7 @@ pub async fn resume_item(
             id: id.to_string(),
             operator_origin: crate::origin::local_operator_origin(origin),
             depends_on: after.to_vec(),
-            not_before: not_before.map(|at| at.to_rfc3339()).unwrap_or_default(),
+            not_before: not_before.map_or_default(|at| at.to_rfc3339()),
         })
         .await
         .map_err(status_to_anyhow)?

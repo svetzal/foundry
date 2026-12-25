@@ -32,7 +32,7 @@ pub(crate) const GIT_HOOK_TIMEOUT_FLOOR: Duration = crate::shell::DEFAULT_TIMEOU
 /// scale 1.0 (its own gate file sums to 90 minutes), so a working hook is never
 /// cut short by the cap. A hung one costs one lane at most two hours per
 /// command.
-pub(crate) const GIT_HOOK_TIMEOUT_CEILING: Duration = Duration::from_secs(2 * 60 * 60);
+pub(crate) const GIT_HOOK_TIMEOUT_CEILING: Duration = Duration::from_hours(2);
 
 /// Where a [`GitHookTimeout`]'s limit came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

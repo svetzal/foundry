@@ -175,10 +175,9 @@ pub(super) fn read_native_observation(path: &Path) -> anyhow::Result<NativeForma
             let outputs: Vec<&str> = if let Some(text) = p["output"].as_str() {
                 vec![text]
             } else {
-                p["output"]
-                    .as_array()
-                    .map(|parts| parts.iter().filter_map(|v| v["text"].as_str()).collect())
-                    .unwrap_or_default()
+                p["output"].as_array().map_or_default(|parts| {
+                    parts.iter().filter_map(|v| v["text"].as_str()).collect()
+                })
             };
             for output in outputs {
                 report.tool_output_text_bytes += output.len() as u64;

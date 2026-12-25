@@ -152,8 +152,7 @@ impl TraceWriter {
             let (event_type, project) = result
                 .events
                 .first()
-                .map(|e| (e.event_type.to_string(), e.project.clone()))
-                .unwrap_or_default();
+                .map_or_default(|e| (e.event_type.to_string(), e.project.clone()));
             if let Some(filter) = project_filter
                 && project != filter
             {
@@ -161,11 +160,8 @@ impl TraceWriter {
             }
             let success = result.is_success();
             let trace_id = result.events.first().and_then(|e| e.trace_id.clone());
-            let occurred_at = result
-                .events
-                .first()
-                .map(|event| event.occurred_at.to_rfc3339())
-                .unwrap_or_default();
+            let occurred_at =
+                result.events.first().map_or_default(|event| event.occurred_at.to_rfc3339());
             indices_with_time.push((
                 occurred_at,
                 TraceIndex {

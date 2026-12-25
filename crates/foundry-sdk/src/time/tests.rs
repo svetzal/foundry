@@ -184,7 +184,7 @@ fn chrono_display_forms_parse_back_and_long_fractions_truncate() {
 
 #[test]
 fn days_matches_chrono_and_refuses_to_wrap() {
-    assert_eq!(days(2), SignedDuration::from_hours(48));
+    assert_eq!(days(2), SignedDuration::from_hours(2 * 24));
     assert!(std::panic::catch_unwind(|| days(768_614_336_404_564_651)).is_err());
 }
 

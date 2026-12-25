@@ -1232,7 +1232,7 @@ async fn sweep_fixture(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
     (checkout, aged_tree, young_tree)
 }
 
-const SWEEP_AFTER: Option<Duration> = Some(Duration::from_secs(7 * 24 * 60 * 60));
+const SWEEP_AFTER: Option<Duration> = Some(Duration::from_hours(7 * 24));
 
 fn record(root: &Path, items: Vec<foundry_sdk::work_item::WorkItem>) {
     foundry_sdk::work_item::WorkItemStore { version: 1, items }
@@ -1413,12 +1413,9 @@ async fn the_sweep_removes_only_aged_orphans_no_open_item_references() {
 
 #[test]
 fn the_sweep_age_defaults_to_seven_days_and_zero_turns_it_off() {
-    let week = Some(Duration::from_secs(7 * 24 * 60 * 60));
+    let week = Some(Duration::from_hours(7 * 24));
     assert_eq!(super::parse_sweep_after(None), week);
     assert_eq!(super::parse_sweep_after(Some("not a number")), week);
-    assert_eq!(
-        super::parse_sweep_after(Some(" 2 ")),
-        Some(Duration::from_secs(2 * 24 * 60 * 60))
-    );
+    assert_eq!(super::parse_sweep_after(Some(" 2 ")), Some(Duration::from_hours(2 * 24)));
     assert_eq!(super::parse_sweep_after(Some("0")), None);
 }

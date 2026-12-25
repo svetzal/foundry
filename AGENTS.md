@@ -817,7 +817,7 @@ See `book/src/architecture/tracing.md` for the full model. `EventType::is_span_o
 
 ## Key Conventions
 
-- Edition 2024, Rust 1.85+, `unsafe_code` is denied
+- Edition 2024, Rust 1.101+, `unsafe_code` is denied
 - Clippy pedantic warnings enabled with selective exceptions (see any crate's `Cargo.toml`), including `unwrap_used` and `expect_used` at `warn` in `[workspace.lints.clippy]` — see the Failure Policy section above
 - gRPC via tonic/prost, proto definition in `proto/foundry.proto`
 - Both `foundryd` and `foundry-cli` compile the proto in their `build.rs`

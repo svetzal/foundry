@@ -89,9 +89,8 @@ fn render_gate(g: &foundry_sdk::gates::GateResult) -> String {
     };
     // Section-aware: a byte tail of the whole view would keep only stderr
     // when a tool floods it, dropping the stdout line that names the failure.
-    let logs = crate::gate_runner::full_logs_note(&g.logs)
-        .map(|note| format!("\n({note})"))
-        .unwrap_or_default();
+    let logs =
+        crate::gate_runner::full_logs_note(&g.logs).map_or_default(|note| format!("\n({note})"));
     format!(
         "- {} [{}]: {} (exit {})\n{}{logs}",
         g.name,

@@ -1524,7 +1524,7 @@ mod claude_foreground_tests {
 
     #[test]
     fn a_full_access_run_cannot_background_work_and_gets_the_session_budget_per_command() {
-        let inv = invocation(&request(AgentAccess::Full, Duration::from_secs(900)));
+        let inv = invocation(&request(AgentAccess::Full, Duration::from_mins(15)));
 
         assert_eq!(env_value(&inv, CLAUDE_DISABLE_BACKGROUND_TASKS), Some("1"));
         assert_eq!(env_value(&inv, CLAUDE_BASH_DEFAULT_TIMEOUT_MS), Some("900000"));
@@ -1583,7 +1583,7 @@ mod claude_foreground_tests {
             run: crate::agent_stream::StreamRun<'a>,
         ) -> Pin<Box<dyn std::future::Future<Output = Result<AgentStreamOutcome>> + Send + 'a>>
         {
-            *self.env.lock().expect("env") = run.env.map(<[_]>::to_vec).unwrap_or_default();
+            *self.env.lock().expect("env") = run.env.map_or_default(<[_]>::to_vec);
             let log_path = run.log_path.to_path_buf();
             Box::pin(async move {
                 foundry_sdk::files::nonblocking::write(&log_path, "").await?;
@@ -1604,7 +1604,7 @@ mod claude_foreground_tests {
             test_support::tmp_dir("foundry-foreground-override"),
             tx,
         );
-        let mut request = request(AgentAccess::Full, Duration::from_secs(900));
+        let mut request = request(AgentAccess::Full, Duration::from_mins(15));
         request.env = vec![(CLAUDE_BASH_MAX_TIMEOUT_MS.to_string(), "5000".to_string())];
 
         gateway.invoke(&request).await.expect("invoke ok");

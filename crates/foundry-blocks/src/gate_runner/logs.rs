@@ -23,7 +23,7 @@ pub const GATE_LOG_STREAM_CAP_BYTES: usize = 8 * 1024 * 1024;
 
 /// Gate-log run directories older than this are deleted after each write.
 /// Fourteen days covers a weekly review with margin.
-pub const GATE_LOG_MAX_AGE: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+pub const GATE_LOG_MAX_AGE: Duration = Duration::from_hours(14 * 24);
 
 /// Ceiling on the whole gate-log tree. After the age prune, the oldest run
 /// directories are deleted until the tree is at or under this size. The ops
@@ -354,7 +354,7 @@ mod tests {
     use super::*;
     use foundry_sdk::files::FileProbe as _;
 
-    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+    const DAY: Duration = Duration::from_hours(24);
 
     fn run_dir(name: &str, age_days: u64, bytes: u64, now: SystemTime) -> RunDir {
         RunDir {

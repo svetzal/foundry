@@ -277,11 +277,9 @@ pub(super) fn record_task_evidence(
         else {
             continue;
         };
-        let ids = item
-            .started_root
-            .as_ref()
-            .map(|root| foundry_sdk::payload::ChainContext::extract_from(&root.payload).finding_ids)
-            .unwrap_or_default();
+        let ids = item.started_root.as_ref().map_or_default(|root| {
+            foundry_sdk::payload::ChainContext::extract_from(&root.payload).finding_ids
+        });
         store.consume_findings(name, &receipt.member, &item.id, &ids)?;
         store.record_milestone(
             name,

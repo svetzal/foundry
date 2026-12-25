@@ -184,7 +184,7 @@ fn build_verification_result(
             retry_count,
             results,
             execution_output,
-            failure: failed_execution.map(|p| p.failure.clone()).unwrap_or_default(),
+            failure: failed_execution.map_or_default(|p| p.failure.clone()),
             session_failure: failed_execution.and_then(|p| p.session_failure.clone()),
             context,
         },

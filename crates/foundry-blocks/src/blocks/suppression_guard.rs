@@ -255,7 +255,7 @@ pub(crate) fn vulnerable_overrides(
     after: &str,
     findings: &[SupplyChainFinding],
 ) -> Vec<String> {
-    let old = before.map(overrides).unwrap_or_default();
+    let old = before.map_or_default(overrides);
     let mut flagged = Vec::new();
     for (package, spec) in overrides(after) {
         if old.iter().any(|(p, s)| *p == package && *s == spec) {

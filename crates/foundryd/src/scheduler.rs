@@ -628,7 +628,7 @@ mod tests {
         tokio::spawn(scheduler.run());
 
         // Even after advancing a full day, no sentinel is enabled so nothing fires.
-        tokio::time::advance(std::time::Duration::from_secs(60 * 60 * 24)).await;
+        tokio::time::advance(std::time::Duration::from_hours(24)).await;
         tokio::task::yield_now().await;
 
         assert!(captured.lock().unwrap().is_empty());

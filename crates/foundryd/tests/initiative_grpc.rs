@@ -671,7 +671,7 @@ async fn initiative_attention_v1_provider_verifies_shared_contract() {
             "DecideInitiative" => client.decide_initiative(proto::DecideInitiativeRequest {
                 name:request["name"].as_str().unwrap().into(), decision:request["decision"].as_str().unwrap().into(),
                 members:request["members"].as_array().unwrap().iter().map(|member| member.as_str().unwrap().into()).collect(), add_cycles:0,
-            question_ids: request.get("questionIds").and_then(|value| value.as_array()).map(|ids| ids.iter().map(|id| id.as_str().unwrap().to_owned()).collect()).unwrap_or_default(),
+            question_ids: request.get("questionIds").and_then(|value| value.as_array()).map_or_default(|ids| ids.iter().map(|id| id.as_str().unwrap().to_owned()).collect()),
 }).await.map(|response| json!({"initiative":attention_contract_projection(&response.into_inner().initiative.unwrap())})),
             method => panic!("unverified contract method {method}"),
         };

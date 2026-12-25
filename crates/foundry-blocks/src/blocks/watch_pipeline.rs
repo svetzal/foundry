@@ -195,7 +195,7 @@ async fn poll_pipeline(
 ) -> anyhow::Result<TaskBlockResult> {
     use std::time::{Duration, Instant};
 
-    let timeout = Duration::from_secs(30 * 60);
+    let timeout = Duration::from_mins(30);
     let start = Instant::now();
     let mut delay = Duration::from_secs(30);
     let max_delay = Duration::from_secs(300);

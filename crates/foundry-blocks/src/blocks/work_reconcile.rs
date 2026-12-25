@@ -47,7 +47,7 @@ pub const ORPHAN_SWEEP_DAYS_ENV: &str = "FOUNDRY_ORPHAN_SWEEP_DAYS";
 /// it about 56 times before anything is deleted.
 pub const DEFAULT_ORPHAN_SWEEP_DAYS: u64 = 7;
 
-const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+const DAY: Duration = Duration::from_hours(24);
 
 /// The sweep age from `FOUNDRY_ORPHAN_SWEEP_DAYS`, or `None` when the sweep
 /// is off. Unset or unparseable means the default; `0` turns it off.

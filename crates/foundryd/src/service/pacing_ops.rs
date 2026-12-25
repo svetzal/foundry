@@ -46,7 +46,7 @@ fn item_to_proto(item: &SnapshotItem) -> PacingItem {
         lane: item.lane.tag().to_string(),
         state: item.state.tag().to_string(),
         reason: item.reason.clone(),
-        since: item.since.map(|at| at.to_rfc3339()).unwrap_or_default(),
+        since: item.since.map_or_default(|at| at.to_rfc3339()),
     }
 }
 

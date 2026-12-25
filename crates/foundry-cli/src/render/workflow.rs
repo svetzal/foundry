@@ -36,8 +36,7 @@ fn block_completed_line(event: &WatchResponse) -> String {
     let duration = v
         .get("duration_ms")
         .and_then(serde_json::Value::as_u64)
-        .map(format_duration)
-        .unwrap_or_default();
+        .map_or_default(format_duration);
     let suffix = if duration.is_empty() {
         format!("({status})")
     } else {

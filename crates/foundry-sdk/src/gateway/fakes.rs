@@ -171,7 +171,7 @@ impl ShellGateway for FakeShellGateway {
             command: command.to_string(),
             args: args.iter().map(ToString::to_string).collect(),
             working_dir: working_dir.display().to_string(),
-            env: env.map(<[_]>::to_vec).unwrap_or_default(),
+            env: env.map_or_default(<[_]>::to_vec),
             timeout,
         };
         self.invocations.lock().unwrap().push(inv.clone());

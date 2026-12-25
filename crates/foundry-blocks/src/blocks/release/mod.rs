@@ -199,7 +199,7 @@ pub(super) fn release_outcome_event(
 // ---------------------------------------------------------------------------
 
 /// Generous timeout for Claude CLI — release tasks can take several minutes.
-const CLAUDE_TIMEOUT: Duration = Duration::from_secs(900);
+const CLAUDE_TIMEOUT: Duration = Duration::from_mins(15);
 
 /// Release prompt sentence that keeps the agent's work inside its one turn.
 ///
@@ -390,7 +390,7 @@ fn interpret_agent_result(
             let tag = tag_verify::extract_version_tag(&r.stdout);
             let s = format!(
                 "Release completed{}",
-                tag.as_deref().map(|t| format!(" — {t}")).unwrap_or_default()
+                tag.as_deref().map_or_default(|t| format!(" — {t}"))
             );
             (true, tag, s)
         }

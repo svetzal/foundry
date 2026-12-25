@@ -2497,7 +2497,7 @@ mod tests {
 
     /// The limit those gates give on this host.
     fn hook_gates_limit() -> Duration {
-        Duration::from_secs(2_400)
+        Duration::from_mins(40)
             .mul_f64(crate::gate_runner::host_gate_timeout_scale())
             .min(crate::git_hook_timeout::GIT_HOOK_TIMEOUT_CEILING)
     }

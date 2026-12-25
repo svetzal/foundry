@@ -318,7 +318,7 @@ fn accept(
     if record.is_standing() || !record.view.target_id.is_empty() {
         record.answer = Some(Answer {
             option_id: request.option_id.clone(),
-            effect: chosen.map(|option| option.effect).unwrap_or_default(),
+            effect: chosen.map_or_default(|option| option.effect),
             text: request.evidence.trim().to_owned(),
             asked: record.view.question.clone(),
         });

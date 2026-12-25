@@ -887,10 +887,10 @@ impl DecisionRequest {
 /// hours in all; the 2026-10-19 Codex capacity outage lasted 1 h 42 min. An
 /// outage that outlasts them records a `runner_unavailable` recovery.
 const PROVIDER_REDISPATCH_DELAYS: [Duration; 4] = [
-    Duration::from_secs(5 * 60),
-    Duration::from_secs(15 * 60),
-    Duration::from_secs(30 * 60),
-    Duration::from_secs(60 * 60),
+    Duration::from_mins(5),
+    Duration::from_mins(15),
+    Duration::from_mins(30),
+    Duration::from_hours(1),
 ];
 
 /// What a campaign does with a cycle the provider refused as unavailable.
@@ -1217,11 +1217,10 @@ fn execution_event(
             .or_else(|| initiative_context.and_then(|context| context.agent_provider.as_deref()))
             .unwrap_or("codex")
     );
-    payload["providers"] =
-        serde_json::json!(selected_providers.unwrap_or_else(|| initiative_context.map_or_else(
-            || campaign.providers,
-            |context| campaign.providers.inherit(&context.providers)
-        )));
+    payload["providers"] = serde_json::json!(selected_providers.unwrap_or_else(|| {
+        initiative_context
+            .map_or(campaign.providers, |context| campaign.providers.inherit(&context.providers))
+    }));
     if let Some(context) = initiative_context {
         payload["initiative"] = serde_json::json!(context.initiative);
         payload["initiative_brief"] = serde_json::json!(context.brief);
@@ -1558,8 +1557,7 @@ fn enforce_done_gate_truth(
         .filter(|gate| gate.required && !gate.passed)
         .map(|gate| {
             let logs = crate::gate_runner::full_logs_note(&gate.logs)
-                .map(|note| format!("\n{note}"))
-                .unwrap_or_default();
+                .map_or_default(|note| format!("\n{note}"));
             format!("$ {}\n{}{logs}", gate.command, or_none(gate.output.clone()))
         })
         .collect::<Vec<_>>()
@@ -1586,13 +1584,12 @@ fn cycle_providers(
     request: &CampaignAdvanceRequestedPayload,
     context: Option<&InitiativeContext>,
 ) -> StageProviders {
-    let inherited = context.map(|context| context.providers).unwrap_or_default();
+    let inherited = context.map_or_default(|context| context.providers);
     let admitted = if next_base_ref(request).is_some() {
         request
             .run_result
             .as_ref()
-            .map(|result| result.context.providers)
-            .unwrap_or_default()
+            .map_or_default(|result| result.context.providers)
             .inherit(&request.providers)
     } else {
         request.providers

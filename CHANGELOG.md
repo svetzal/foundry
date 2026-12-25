@@ -24,6 +24,11 @@ project adheres to [Semantic Versioning](https://semver.org/).
 - Check intervening Tracker publications in order. Steering keeps unrelated
   work moving, asks about changes in scope and cancels withdrawn work.
 
+### Changed
+
+- Building Foundry from source requires Rust 1.101, the current stable version.
+  Development, CI and release builds use 1.101.0.
+
 ## [0.70.0] - 2026-12-24
 
 ### Added

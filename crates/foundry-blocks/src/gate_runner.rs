@@ -288,10 +288,10 @@ mod tests {
     fn the_host_scale_stretches_both_default_and_own_timeouts() {
         use std::time::Duration;
         assert_eq!(effective_gate_timeout(None, 1.0), Duration::from_secs(600));
-        assert_eq!(effective_gate_timeout(None, 2.0), Duration::from_secs(1_200));
+        assert_eq!(effective_gate_timeout(None, 2.0), Duration::from_mins(20));
         assert_eq!(
-            effective_gate_timeout(Some(Duration::from_secs(2_400)), 2.0),
-            Duration::from_secs(4_800)
+            effective_gate_timeout(Some(Duration::from_mins(40)), 2.0),
+            Duration::from_mins(80)
         );
         assert_eq!(
             effective_gate_timeout(Some(Duration::from_secs(60)), 1.5),
@@ -321,7 +321,7 @@ mod tests {
     async fn a_gate_without_its_own_timeout_gets_ten_minutes() {
         let shell = FakeShellGateway::success();
         let mut timed = gate("slow", "cargo test --workspace", true);
-        timed.timeout = Some(std::time::Duration::from_secs(1_800));
+        timed.timeout = Some(std::time::Duration::from_mins(30));
         let gates = vec![gate("test", "cargo test", true), timed];
         let dir = std::path::PathBuf::from("/work");
 
@@ -330,7 +330,7 @@ mod tests {
         let calls = shell.invocations();
         assert_eq!(calls[0].timeout, Some(DEFAULT_GATE_TIMEOUT));
         assert_eq!(DEFAULT_GATE_TIMEOUT, std::time::Duration::from_secs(600));
-        assert_eq!(calls[1].timeout, Some(std::time::Duration::from_secs(1_800)));
+        assert_eq!(calls[1].timeout, Some(std::time::Duration::from_mins(30)));
     }
 
     #[tokio::test]

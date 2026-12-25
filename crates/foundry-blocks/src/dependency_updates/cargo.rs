@@ -73,8 +73,7 @@ fn member_dirs(root: &Path, manifest: &Value) -> Vec<std::path::PathBuf> {
         workspace
             .get(key)
             .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
-            .unwrap_or_default()
+            .map_or_default(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
     };
     let excluded = list("exclude");
     let mut dirs = Vec::new();

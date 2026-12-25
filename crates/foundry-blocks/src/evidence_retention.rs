@@ -41,12 +41,12 @@ pub const EVIDENCE_RETENTION_DAYS_ENV: &str = "FOUNDRY_EVIDENCE_RETENTION_DAYS";
 pub const DEFAULT_EVIDENCE_RETENTION_DAYS: u64 = 30;
 
 /// How often the daemon prunes. The first prune runs at start-up.
-pub const EVIDENCE_PRUNE_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+pub const EVIDENCE_PRUNE_INTERVAL: Duration = Duration::from_hours(6);
 
 /// The gate-log tree inside the evidence root, which this prune leaves alone.
 pub const GATE_LOGS_DIR: &str = "gate-logs";
 
-const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+const DAY: Duration = Duration::from_hours(24);
 
 /// The retention period from `FOUNDRY_EVIDENCE_RETENTION_DAYS`, or `None`
 /// when pruning is off.

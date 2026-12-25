@@ -120,7 +120,7 @@ fn about(key: String, title: &str, items: &[&WorkItem], need: Need) -> Place {
     let newest = items.iter().max_by_key(|item| item.submitted_at);
     Place::Owed(Box::new(Obligation {
         key,
-        project: items.first().map(|item| item.project.clone()).unwrap_or_default(),
+        project: items.first().map_or_default(|item| item.project.clone()),
         title: wording::brief(title, wording::TITLE_LIMIT),
         opened_at: items.iter().map(|item| item.submitted_at).min(),
         items: ids.iter().cloned().collect(),

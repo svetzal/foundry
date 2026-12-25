@@ -310,7 +310,7 @@ fn edit_request(name: &str, edits: &ProjectEdits) -> RegistryEditRequest {
     RegistryEditRequest {
         name: name.to_string(),
         path: edits.path.clone().unwrap_or_default(),
-        stack: edits.stack.as_ref().map(ToString::to_string).unwrap_or_default(),
+        stack: edits.stack.as_ref().map_or_default(ToString::to_string),
         agent: edits.agent.clone().unwrap_or_default(),
         repo: edits.repo.clone().unwrap_or_default(),
         branch: edits.branch.clone().unwrap_or_default(),
@@ -390,7 +390,7 @@ fn parse_update_policy(value: Option<&str>) -> Result<Option<UpdatePolicy>> {
 
 /// The wire form of an optional policy: empty means "not set" / "unchanged".
 fn policy_wire(policy: Option<UpdatePolicy>) -> String {
-    policy.map(|p| p.to_string()).unwrap_or_default()
+    policy.map_or_default(|p| p.to_string())
 }
 
 /// Parse an optional `--installs-skill` value, rejecting blank values before

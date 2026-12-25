@@ -139,7 +139,7 @@ impl FoundryService {
             serde_json::json!({"initiative":initiative.name,"outcome":initiative.outcome,"projects":initiative.projects,
                 "intent_refs":initiative.intent_refs,"members":members,"status":initiative.status,"authorized_by":initiative.authorized_by,
                 "reason":reason,"decision":decision,"applicable_members":applicable_members,"budget":budget,
-                "question_ids": if decision.is_some() { initiative.owner_decisions.last().map(|record| record.question_ids.clone()).unwrap_or_default() } else { Vec::new() }}),
+                "question_ids": if decision.is_some() { initiative.owner_decisions.last().map_or_default(|record| record.question_ids.clone()) } else { Vec::new() }}),
         );
         spawn_workflow(event, &self.ctx);
     }
@@ -619,8 +619,7 @@ impl Foundry for FoundryService {
         let members = initiative
             .owner_decisions
             .last()
-            .map(|decision| decision.members.as_slice())
-            .unwrap_or_default();
+            .map_or_default(|decision| decision.members.as_slice());
         self.announce_initiative(
             foundry_sdk::event::EventType::InitiativeDecided,
             &initiative,

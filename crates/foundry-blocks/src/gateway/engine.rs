@@ -454,7 +454,7 @@ mod tests {
         ) -> Pin<Box<dyn Future<Output = Interpreted> + Send + 'a>> {
             let success = outcome.success;
             let exit_code = outcome.exit_code;
-            let stdout = outcome.lines.first().map(|l| l.raw.clone()).unwrap_or_default();
+            let stdout = outcome.lines.first().map_or_default(|l| l.raw.clone());
             Box::pin(async move {
                 Interpreted {
                     success,

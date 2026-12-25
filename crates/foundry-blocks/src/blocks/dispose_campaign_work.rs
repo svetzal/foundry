@@ -447,8 +447,7 @@ impl TaskBlock for DisposeCampaignWork {
             };
             let events = settled
                 .as_ref()
-                .map(|item| vec![work_item_event(&project_name, throttle, item)])
-                .unwrap_or_default();
+                .map_or_default(|item| vec![work_item_event(&project_name, throttle, item)]);
 
             Ok(TaskBlockResult::success(summary, events))
         })

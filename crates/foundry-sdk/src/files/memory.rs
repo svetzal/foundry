@@ -21,7 +21,7 @@ const MOUNT_POINT: &str = "/foundry-memory-files";
 
 /// The modification time of an entry whose test did not set one:
 /// 2026-01-01T00:00:00Z.
-pub(crate) const WRITTEN_AT: Duration = Duration::from_secs(1_767_225_600);
+pub(crate) const WRITTEN_AT: Duration = Duration::from_hours(490_896);
 
 /// What an in-memory tree reports for its space: a terabyte, all of it free.
 pub(super) const SPACE: super::Space = super::Space {

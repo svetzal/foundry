@@ -150,13 +150,11 @@ impl Fixture {
     }
 
     fn logged(&self) -> String {
-        foundry_sdk::files::read_dir(&self.events_dir)
-            .map(|entries| {
-                entries
-                    .map(|entry| foundry_sdk::files::read_to_string(entry.unwrap().path()).unwrap())
-                    .collect()
-            })
-            .unwrap_or_default()
+        foundry_sdk::files::read_dir(&self.events_dir).map_or_default(|entries| {
+            entries
+                .map(|entry| foundry_sdk::files::read_to_string(entry.unwrap().path()).unwrap())
+                .collect()
+        })
     }
 }
 

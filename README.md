@@ -46,7 +46,7 @@ brew install foundry
 
 ### From source
 
-Building from source requires Rust 1.85 or newer and `protoc`.
+Building from source requires Rust 1.101 or newer and `protoc`.
 
 ```bash
 git clone https://github.com/svetzal/foundry.git

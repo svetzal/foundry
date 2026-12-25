@@ -530,47 +530,45 @@ async fn apply_targeted_pin(
         }
     };
 
-    let (status, detail) = match crate::gate_runner::run_gates(rail.gates, rail.path, rail.shell)
-        .await
-    {
-        Ok(r) if r.required_passed => {
-            let target = f.fix_package.as_deref().unwrap_or(&f.package);
-            let msg = format!(
-                "chore(deps): bump {} to {fix_version} for {} (supply-chain auto-fix)",
-                target, f.cve
-            );
-            match git_commit_files(rail.shell, rail.path, &applied.files, &msg).await {
-                Ok(true) => {
-                    let hold =
-                        hold_override_note(rail, f).map(|n| format!("; {n}")).unwrap_or_default();
-                    return outcome(
-                        proj,
-                        f,
-                        "applied",
-                        Some(&format!(
-                            "{label}: {}; verified by gates and committed{hold}",
-                            applied.detail
-                        )),
-                    );
+    let (status, detail) =
+        match crate::gate_runner::run_gates(rail.gates, rail.path, rail.shell).await {
+            Ok(r) if r.required_passed => {
+                let target = f.fix_package.as_deref().unwrap_or(&f.package);
+                let msg = format!(
+                    "chore(deps): bump {} to {fix_version} for {} (supply-chain auto-fix)",
+                    target, f.cve
+                );
+                match git_commit_files(rail.shell, rail.path, &applied.files, &msg).await {
+                    Ok(true) => {
+                        let hold = hold_override_note(rail, f).map_or_default(|n| format!("; {n}"));
+                        return outcome(
+                            proj,
+                            f,
+                            "applied",
+                            Some(&format!(
+                                "{label}: {}; verified by gates and committed{hold}",
+                                applied.detail
+                            )),
+                        );
+                    }
+                    Ok(false) => {
+                        ("rolled_back", "fix verified but commit failed; reverted".to_string())
+                    }
+                    // Record: a gateway spawn failure while committing is a
+                    // distinct fault from git itself rejecting the commit — name it
+                    // explicitly rather than reusing the generic "commit failed" text.
+                    Err(e) => ("rolled_back", format!("fix verified but {e}; reverted")),
                 }
-                Ok(false) => {
-                    ("rolled_back", "fix verified but commit failed; reverted".to_string())
-                }
-                // Record: a gateway spawn failure while committing is a
-                // distinct fault from git itself rejecting the commit — name it
-                // explicitly rather than reusing the generic "commit failed" text.
-                Err(e) => ("rolled_back", format!("fix verified but {e}; reverted")),
             }
-        }
-        Ok(r) => (
-            "rolled_back",
-            format!(
-                "gate verification failed after the bump: {}; reverted",
-                failed_required_gates(&r)
+            Ok(r) => (
+                "rolled_back",
+                format!(
+                    "gate verification failed after the bump: {}; reverted",
+                    failed_required_gates(&r)
+                ),
             ),
-        ),
-        Err(e) => ("rolled_back", format!("gate run errored: {e}; reverted")),
-    };
+            Err(e) => ("rolled_back", format!("gate run errored: {e}; reverted")),
+        };
     git_restore_files(rail.shell, rail.path, &applied.files).await;
     outcome(proj, f, status, Some(&format!("{label}: {detail}")))
 }

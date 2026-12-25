@@ -431,13 +431,11 @@ async fn cancel_now_settles_the_aborted_cycles_item_cancelled_and_records_the_ev
 }
 
 fn logged(events_dir: &Path) -> String {
-    foundry_sdk::files::read_dir(events_dir)
-        .map(|entries| {
-            entries
-                .filter_map(|entry| foundry_sdk::files::read_to_string(entry.ok()?.path()).ok())
-                .collect::<String>()
-        })
-        .unwrap_or_default()
+    foundry_sdk::files::read_dir(events_dir).map_or_default(|entries| {
+        entries
+            .filter_map(|entry| foundry_sdk::files::read_to_string(entry.ok()?.path()).ok())
+            .collect::<String>()
+    })
 }
 
 /// `--discard-work` settles the item the same way: the operator's stop is the

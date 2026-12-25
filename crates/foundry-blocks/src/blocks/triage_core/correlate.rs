@@ -43,8 +43,7 @@ pub fn correlate(failures: Vec<RawFailure>) -> (Vec<InfraIncident>, Vec<RawFailu
         if projects.len() >= 3 {
             let sample_evidence = group
                 .first()
-                .map(|f| f.gate_output.chars().take(200).collect::<String>())
-                .unwrap_or_default();
+                .map_or_default(|f| f.gate_output.chars().take(200).collect::<String>());
 
             incidents.push(InfraIncident {
                 signature: sig,

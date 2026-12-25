@@ -299,8 +299,7 @@ impl SimulatedSuccess for SettleFailedDispatch {
     fn success_events(&self, trigger: &Event, outcome: &Option<WorkItem>) -> Vec<Event> {
         outcome
             .as_ref()
-            .map(|item| vec![work_item_event(EventType::WorkItemSettled, trigger, item)])
-            .unwrap_or_default()
+            .map_or_default(|item| vec![work_item_event(EventType::WorkItemSettled, trigger, item)])
     }
 }
 

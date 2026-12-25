@@ -59,7 +59,7 @@ agent_execution_block! {
 
 impl RemediatePipeline {
     /// Generous timeout for Claude CLI -- pipeline fixes can take several minutes.
-    const CLAUDE_TIMEOUT: Duration = Duration::from_secs(900); // 15 minutes
+    const CLAUDE_TIMEOUT: Duration = Duration::from_mins(15);
 }
 
 impl SimulatedSuccess for RemediatePipeline {

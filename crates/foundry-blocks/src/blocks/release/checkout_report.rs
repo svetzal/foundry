@@ -101,11 +101,9 @@ pub(super) fn describe(checkout: &Path, leftovers: &Leftovers) -> Option<String>
     }
     if let Some(count) = leftovers.unpushed.filter(|&n| n > 0) {
         let noun = if count == 1 { "commit" } else { "commits" };
-        let already = leftovers
-            .unpushed_before
-            .filter(|&n| n > 0)
-            .map(|before| format!(" ({} already before the release)", before.min(count)))
-            .unwrap_or_default();
+        let already = leftovers.unpushed_before.filter(|&n| n > 0).map_or_default(|before| {
+            format!(" ({} already before the release)", before.min(count))
+        });
         sentences.push(format!("{count} local {noun} not pushed{already}."));
     }
     (!sentences.is_empty()).then(|| sentences.join(" "))

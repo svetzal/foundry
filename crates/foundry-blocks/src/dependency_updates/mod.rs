@@ -336,8 +336,7 @@ pub async fn classify(
     };
 
     let marked = foundry_sdk::files::read_to_string(root.join(".gitattributes"))
-        .map(|t| gitattributes_vendored(&t))
-        .unwrap_or_default();
+        .map_or_default(|t| gitattributes_vendored(&t));
     let (vendored, scopes): (Vec<Scope>, Vec<Scope>) = discover(root, stack)
         .into_iter()
         .partition(|s| is_vendored(&s.manifest, &marked));
@@ -575,7 +574,7 @@ type CacheKey = (Ecosystem, String);
 
 /// How long a registry answer is reused: long enough to cover a whole night's
 /// before-and-after classification of every project.
-const CACHE_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+const CACHE_TTL: Duration = Duration::from_hours(6);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(120);
 
 impl RegistryVersionSource {

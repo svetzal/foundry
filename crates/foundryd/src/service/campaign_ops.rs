@@ -974,7 +974,7 @@ pub(super) fn find_campaign_work_in_flight(
                 .to_string(),
             work_item_id: item.id.clone(),
             state: item.state.tag().to_string(),
-            event_id: root.map(|root| root.id.clone()).unwrap_or_default(),
+            event_id: root.map_or_default(|root| root.id.clone()),
         });
     }
     let advance = EventType::CampaignAdvanceRequested.to_string();
