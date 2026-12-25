@@ -617,11 +617,24 @@ and its goal and have state `create`, `update` or `delete`. The review
 includes its published examples. Repeating the command encounters the
 existing initiative. Inspect it before advancing.
 
-Foundry reads `et publications show 7 --json` during derivation, steering
-and evidence checks. If the publication is unavailable or the selected
-intent changes, investigate the Tracker configuration before retrying.
-Draft edits and later publications do not redirect this initiative.
-Check for withdrawals before advancing. Stop superseded work explicitly.
+Foundry reads publication 7 and checks subsequent publications in order
+during derivation, steering and evidence checks. Gaps or unreadable snapshots
+block the check. Draft edits never redirect this initiative.
+
+- Changes outside the selected scope leave work on publication 7.
+- Changes to the interaction, examples, journey, goal, relevant actor or
+  charter can change the meaning of the work. Steering stops for owner
+  review. Inspect the question with `foundry initiative show`. Cancel the
+  old initiative and derive a replacement from the appropriate number if
+  the work should continue. An answer alone cannot rewrite publication 7.
+- Withdrawal cancels the initiative and its member campaigns on the next
+  steer. A later reintroduction needs a new initiative. Each publication
+  has a distinct campaign name so its predecessor's evidence survives.
+
+Steering cancels queued work for a stopped initiative. Running operations
+can settle. Foundry does not continuously poll Tracker. Use
+`foundry initiative advance inspect-publication-7-services` to check now.
+Admission and completion reject superseded evidence even between steers.
 
 Owner confirmation completes the Foundry initiative only. It leaves the
 working screenplay open. Report evidence against the numbered publication

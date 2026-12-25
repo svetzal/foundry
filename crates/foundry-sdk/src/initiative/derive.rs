@@ -1,6 +1,9 @@
 //! Read-only derivation of staged initiative candidates from Epilogue Tracker.
 
+pub mod checkpoint;
 pub mod publication;
+pub mod reconciliation;
+use checkpoint::Checkpoint;
 
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -67,23 +70,37 @@ impl<'a> PublicationRef<'a> {
     }
 }
 
-pub async fn read_source(repo: &Path, from: &str) -> Result<IntentProjection, InitiativeError> {
-    let Some(pin) = PublicationRef::parse(from)? else {
-        return read_projection(repo).await;
-    };
-    let output = Command::new("et")
-        .args(pin.args())
-        .current_dir(repo)
-        .output()
-        .await
-        .map_err(|e| InitiativeError::Persistence(format!("read Tracker publication: {e}")))?;
-    if !output.status.success() {
-        return Err(InitiativeError::Persistence(format!(
-            "cannot read Tracker publication {}",
-            pin.version
-        )));
+pub async fn read_source(repo: &Path, from: &str) -> Result<Checkpoint, InitiativeError> {
+    if !from.starts_with("et:publication:") {
+        return Ok(Checkpoint {
+            projection: read_projection(repo).await?,
+            stop: None,
+        });
     }
-    pin.decode(&output.stdout)
+    let repo = repo.to_owned();
+    let from = from.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let pin = PublicationRef::parse(&from)?
+            .ok_or_else(|| InitiativeError::Invalid("missing publication".into()))?;
+        pin.inspect(|args| {
+            let output = std::process::Command::new("et")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .map_err(|e| {
+                    InitiativeError::Persistence(format!("read Tracker publication: {e}"))
+                })?;
+            if !output.status.success() {
+                return Err(InitiativeError::Persistence(format!(
+                    "cannot read Tracker {}",
+                    args.join(" ")
+                )));
+            }
+            Ok(output.stdout)
+        })
+    })
+    .await
+    .map_err(|error| InitiativeError::Persistence(error.to_string()))?
 }
 
 /// Neutral committed projection accepted before consulting the et CLI.
@@ -132,7 +149,7 @@ pub async fn derive(
     from: &str,
     projects: Vec<String>,
 ) -> Result<Initiative, InitiativeError> {
-    let projection = read_source(repo, from).await?;
+    let projection = read_source(repo, from).await?.current()?;
     let mut initiative = derive_from_projection(&projection, from, projects)?;
     initiative.derive_source = Some(super::DeriveSource {
         repo: repo.to_string_lossy().into_owned(),
@@ -248,6 +265,8 @@ pub fn derive_from_projection(
         }
         initiative.name =
             format!("{}-publication-{}-{}", pin.journey, pin.version, pin.interaction);
+        // A later publication can activate its own campaign while the old record survives.
+        initiative.members[0].name = format!("{}-work", initiative.name);
         initiative.intent_revision = hex::encode(Sha256::digest(
             serde_json::to_vec(projection)
                 .map_err(|error| InitiativeError::Invalid(error.to_string()))?,

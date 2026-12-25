@@ -41,9 +41,14 @@ fn command(
 }
 fn projection(commands: &Commands, root: &Path, from: &str) -> anyhow::Result<String> {
     if let Some(pin) = PublicationRef::parse(from)? {
-        let args = pin.args();
-        let json = command(commands, root, "et", &args.each_ref().map(String::as_str))?;
-        return Ok(serde_json::to_string(&pin.decode(json.as_bytes())?)?);
+        let projection = pin
+            .inspect(|args| {
+                command(commands, root, "et", args).map(String::into_bytes).map_err(|error| {
+                    foundry_sdk::initiative::InitiativeError::Persistence(error.to_string())
+                })
+            })?
+            .current()?;
+        return Ok(serde_json::to_string(&projection)?);
     }
     for path in [
         ".et/projection.json",
@@ -195,6 +200,7 @@ mod publication_tests {
         let source = "et:publication:7:journey:inspect:interaction:services";
         let tracker = |_: &Path, command: &str, args: &[&str]| {
             let stdout = match (command, args) {
+                ("et", ["publications", "list", "--json"]) => r#"[{"version":7}]"#,
                 ("et", ["publications", "show", "7", "--json"]) => {
                     r#"{"version":7,"snapshot":{"goals":[],"journeys":[],"interactions":[{"id":"services","state":"create","description":"Published"}]}}"#
                 }

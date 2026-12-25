@@ -22,7 +22,7 @@ use std::time::Duration;
 use foundry_sdk::campaign::CampaignStore;
 use foundry_sdk::event::{Event, EventType};
 use foundry_sdk::gateway::AgentStage;
-use foundry_sdk::initiative::derive::{IntentProjection, read_source};
+use foundry_sdk::initiative::derive::{checkpoint::Checkpoint, read_source};
 use foundry_sdk::initiative::{
     Initiative, InitiativeError, SteeringCommit, SteeringDecision, SteeringSnapshot,
 };
@@ -84,6 +84,12 @@ impl SteerInitiative {
         let projection = intent(&initiative).await?;
         let (evidence_store, mut events) =
             self.refresh_intent(&initiative, projection.as_ref()).await?;
+        if let Some(stop) = projection.as_ref().and_then(|check| check.stop.as_ref()) {
+            return Ok(Preparation::Skip {
+                reason: stop.reason.clone(),
+                events,
+            });
+        }
         let registry = self.registry()?;
         let integration = integration::run(
             self.shell.as_ref(),
@@ -158,7 +164,7 @@ impl SteerInitiative {
             snapshot,
             repos,
             projection: projection
-                .map(|projection| serde_json::to_string(&projection))
+                .map(|check| serde_json::to_string(&check.projection))
                 .transpose()?,
             ledger,
             brief,
@@ -174,7 +180,7 @@ impl SteerInitiative {
     async fn refresh_intent(
         &self,
         initiative: &Initiative,
-        projection: Option<&IntentProjection>,
+        projection: Option<&Checkpoint>,
     ) -> anyhow::Result<(CampaignStore, Vec<Event>)> {
         let mut guard = lock_store(&self.store_path).await?;
         if guard.store.initiative_view(&initiative.name)?.derive_source != initiative.derive_source
@@ -188,7 +194,7 @@ impl SteerInitiative {
                 .map_err(|_| anyhow::anyhow!("ledger write gate poisoned"))?;
             let mut items = WorkItemStore::load(&self.work_items_path)?;
             if let Some(projection) = projection {
-                let cancelled = guard.store.refresh_derived_intent(&initiative.name, projection)?;
+                let cancelled = guard.store.reconcile_checkpoint(&initiative.name, projection)?;
                 // Intent cancellation is durable before its ledger obligations are discharged.
                 guard.save()?;
                 for item in &mut items.items {
@@ -198,17 +204,31 @@ impl SteerInitiative {
                                 receipt.work_item == item.id && cancelled.contains(&receipt.member)
                             })
                         });
-                    if (item
-                        .campaign_name()
-                        .is_some_and(|member| cancelled.iter().any(|name| name == member))
+                    let owned = projection.stop.is_some()
+                        && item.source.as_ref().is_some_and(|source| {
+                            source.matches(
+                                foundry_sdk::work_source::WorkSourceKind::Initiative,
+                                &initiative.name,
+                            )
+                        });
+                    if (owned
+                        || item
+                            .campaign_name()
+                            .is_some_and(|member| cancelled.iter().any(|name| name == member))
                         || task)
                         && (item.state.is_open() || item.state.is_waiting())
                     {
                         item.settle_cancelled(
-                            "initiative intent was discarded or revoked",
+                            projection
+                                .stop
+                                .as_ref()
+                                .map_or("initiative intent was discarded or revoked", |stop| {
+                                    stop.reason.as_str()
+                                }),
                             item.disposition.clone(),
                             foundry_sdk::time::UtcDateTime::now(),
                         );
+                        item.pending_root = None;
                         events.push(Event::new(
                             EventType::WorkItemCancelled,
                             item.project.clone(),
@@ -229,7 +249,11 @@ impl SteerInitiative {
         Ok((evidence_store, events))
     }
 
-    async fn unchanged(&self, prepared: &Prepared) -> anyhow::Result<bool> {
+    async fn unchanged(
+        &self,
+        prepared: &Prepared,
+        events: &mut Vec<Event>,
+    ) -> anyhow::Result<bool> {
         let registry = self.registry()?;
         let repos = packet::repositories(
             &registry,
@@ -237,10 +261,15 @@ impl SteerInitiative {
             self.shell.as_ref(),
         )
         .await?;
-        let projection = intent(&prepared.snapshot.initiative)
-            .await?
-            .map(|projection| serde_json::to_string(&projection))
-            .transpose()?;
+        let projection = intent(&prepared.snapshot.initiative).await?;
+        if projection.as_ref().is_some_and(|check| check.stop.is_some()) {
+            let (_, cancelled) =
+                self.refresh_intent(&prepared.snapshot.initiative, projection.as_ref()).await?;
+            events.extend(cancelled);
+            return Ok(false);
+        }
+        let projection =
+            projection.map(|check| serde_json::to_string(&check.projection)).transpose()?;
         let store = CampaignStore::load(&self.store_path)?;
         let artifact_unchanged = prepared
             .artifact
@@ -379,13 +408,16 @@ impl SteerInitiative {
                 Some(serde_json::json!({"decision":response.action,"reason":error.to_string()}));
             response.action = self.repair_action(prepared, &response, &error.to_string())?;
         }
-        if !self.unchanged(prepared).await? {
-            return prepared.fact(
+        let mut events = Vec::new();
+        if !self.unchanged(prepared, &mut events).await? {
+            let mut stale = prepared.fact(
                 trigger,
                 SteeringOutcome::Stale,
                 "repository, brief or intent changed during assessment".into(),
                 response.action,
-            );
+            )?;
+            stale.events.extend(events);
+            return Ok(stale);
         }
         let mut result = self.commit_response(trigger, prepared, response).await?;
         if let Some(rejected) = rejected {
@@ -813,7 +845,7 @@ fn repository_identities(
         .collect()
 }
 
-async fn intent(initiative: &Initiative) -> anyhow::Result<Option<IntentProjection>> {
+async fn intent(initiative: &Initiative) -> anyhow::Result<Option<Checkpoint>> {
     match &initiative.derive_source {
         Some(source) => {
             Ok(Some(read_source(std::path::Path::new(&source.repo), &source.from).await?))

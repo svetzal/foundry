@@ -729,8 +729,9 @@ Without that setting, Foundry keeps the configured stage providers.
 ### Initiative outcome evidence
 
 With `--from et:publication:7:journey:inspect:interaction:services` the named
-publication supplies the interaction and examples. A missing publication
-blocks steering. Completing it never closes live Tracker items.
+publication supplies the interaction and examples. A gap in subsequent
+publications blocks steering. Advance to check for scope changes and
+withdrawals. Cancel a superseded initiative before deriving its replacement. Completing it never closes live Tracker items.
 
 Initiative integration gates use `done_evidence` entries of kind `gate`, with
 `command`, optional `host`, `required` and repository-relative `artifacts`.

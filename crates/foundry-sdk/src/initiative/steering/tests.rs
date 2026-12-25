@@ -1277,3 +1277,84 @@ fn recovering_campaign_blocks_only_its_member_and_decisions_cannot_clear_it() {
     assert!(store.find("one").unwrap().recovery.as_ref().unwrap().is_pending());
     assert!(store.enforce_member_eligibility("shared", "one", &[]).is_err());
 }
+
+#[test]
+fn checkpoint_reconciliation_preserves_evidence_and_stops_only_the_affected_work() {
+    use crate::initiative::derive::{PublicationRef, derive_from_projection};
+    let from = "et:publication:7:journey:inspect:interaction:services";
+    let pin = PublicationRef::parse(from).unwrap().unwrap();
+    let inspect = |versions: &[u64], edit: u64, withdrawal: u64| {
+        pin.inspect(|args| {
+            if args[1]=="list" {
+                return Ok(serde_json::to_vec(&versions.iter().map(|v|serde_json::json!({"version":v})).collect::<Vec<_>>()).unwrap());
+            }
+            let version=args[2].parse::<u64>().unwrap();
+            let mut publication=serde_json::json!({"version":version,"snapshot":{
+                "goals":[{"id":"g","description":"Keep my app available"}],
+                "journeys":[{"id":"inspect","goal":"g","steps":["services"]}],
+                "interactions":[{"id":"services","description":"Read status","state":"create","goals":["g"]},
+                    {"id":"other","description":version.to_string()}]}});
+            if version==edit {publication["snapshot"]["interactions"][0]["description"]="New scope".into();}
+            if version==withdrawal {publication["snapshot"]["interactions"][0]["state"]="delete".into();}
+            Ok(serde_json::to_vec(&publication).unwrap())
+        })
+    };
+    assert!(inspect(&[9, 7], 0, 0).is_err());
+    let unchanged = inspect(&[8, 7], 0, 0).unwrap();
+    let mut store = store();
+    let mut definition =
+        derive_from_projection(&unchanged.projection, from, vec!["sample".into()]).unwrap();
+    definition.authorized_by = Some("Stacey".into());
+    definition.derive_source = Some(DeriveSource {
+        repo: "sample".into(),
+        from: from.into(),
+    });
+    let name = definition.name.clone();
+    let member = definition.members[0].name.clone();
+    store.add_initiative(definition, &["sample".into()]).unwrap();
+    store
+        .record_audits(
+            &name,
+            "audit",
+            vec![AuditEvidence {
+                intent_ref: "et:interaction:services".into(),
+                classification: AuditClassification::Partial,
+                project: "sample".into(),
+                paths: vec!["src/main.rs".into()],
+                explanation: "Storage is missing".into(),
+            }],
+        )
+        .unwrap();
+    store.activate_candidate_campaign(&name, &member, "sample").unwrap();
+    store.find_mut(&member).unwrap().cycles_completed = 1;
+    store.reconcile_checkpoint(&name, &unchanged).unwrap();
+    store.enforce_can_advance(&member, &[]).unwrap();
+    let changed = inspect(&[9, 8, 7], 8, 0).unwrap();
+    for _ in 0..2 {
+        store.reconcile_checkpoint(&name, &changed).unwrap();
+    }
+    assert_eq!(store.initiative_view(&name).unwrap().open_questions.len(), 1);
+    assert!(store.enforce_can_advance(&member, &[]).is_err());
+    assert!(changed.current().is_err());
+    let mut store = CampaignStore::from_json(&store.to_json().unwrap()).unwrap();
+    let withdrawn = inspect(&[10, 9, 8, 7], 8, 9).unwrap();
+    assert_eq!(
+        store.reconcile_checkpoint(&name, &withdrawn).unwrap(),
+        std::slice::from_ref(&member)
+    );
+    assert_eq!(store.find(&member).unwrap().status, CampaignStatus::Cancelled);
+    assert_eq!(store.find(&member).unwrap().cycles_completed, 1);
+    assert_eq!(store.list_findings(&name).unwrap().len(), 1);
+    assert!(
+        store
+            .initiative_view(&name)
+            .unwrap()
+            .status_notes
+            .last()
+            .unwrap()
+            .text
+            .contains("Publication 9")
+    );
+    store.enforce_can_advance("one", &[]).unwrap();
+    assert!(withdrawn.current().is_err());
+}

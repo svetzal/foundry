@@ -1158,7 +1158,10 @@ supplies the outcome reviews.
 
 For one published interaction use `--from et:publication:7:journey:inspect:interaction:services`.
 Use actual IDs and a number. Every assessment reads that publication.
-Check later withdrawals separately. Completion leaves the draft untouched.
+Steering checks later publications in order. Unrelated edits keep the pin.
+Changed scope raises an owner question. Withdrawal cancels affected work,
+even after reintroduction. Advance to check now. Retire superseded work
+before deriving a replacement. Completion leaves the draft untouched.
 Report evidence against the original publication separately.
 
 For goal and journey sources a committed projection is preferred. Otherwise the et CLI reads intent from

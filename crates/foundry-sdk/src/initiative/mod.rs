@@ -841,8 +841,15 @@ impl CampaignStore {
         if reason.trim().is_empty() {
             return Err(InitiativeError::Invalid("cancellation reason must be non-empty".into()));
         }
-        for member in self.applicable_members(name, &[])? {
+        let campaigns: Vec<_> = initiative
+            .members
+            .iter()
+            .filter(|member| member.kind == MemberKind::Campaign)
+            .map(|member| member.name.clone())
+            .collect();
+        for member in campaigns {
             if let Some(campaign) = self.find_mut(&member)
+                && campaign.initiative.as_deref() == Some(name)
                 && !campaign.status.is_terminal()
             {
                 let _transition = campaign

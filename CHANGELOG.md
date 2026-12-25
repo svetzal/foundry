@@ -11,6 +11,8 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 - Derive an initiative for one interaction in a numbered Tracker publication.
   Steering keeps its published examples and completion leaves draft edits alone.
+- Check intervening Tracker publications in order. Steering keeps unrelated
+  work moving, asks about changes in scope and cancels withdrawn work.
 
 ## [0.70.0] - 2026-12-24
 

@@ -415,7 +415,10 @@ It does not request steering or change questions, budgets, holds or campaigns.
 answered by that decision. An empty list means no questions were answered.
 
 A publication uses the same initiative events. The derivation source retains
-the number, journey and interaction across restarts. Completion of that
+the number, journey and interaction across restarts. A changed checkpoint
+can skip assessment with an owner question. Withdrawal records a status
+note and cancels the initiative. Cancelled ledger items emit
+`work_item_cancelled`. Completion of that
 initiative does not imply a change to the working screenplay.
 
 ### Operational recovery
