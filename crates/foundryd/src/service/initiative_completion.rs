@@ -239,7 +239,12 @@ fn close_and_finish(
 ) -> Result<(crate::proto::Initiative, bool), Status> {
     let store = CampaignStore::load(path).map_err(|error| Status::internal(error.to_string()))?;
     let initiative = store.initiative_view(name).map_err(initiative_ops::error)?;
-    if let Some(source) = &initiative.derive_source {
+    // A publication is immutable. Closing a live item by ID could close a later edit.
+    if let Some(source) = &initiative.derive_source
+        && foundry_sdk::initiative::derive::PublicationRef::parse(&source.from)
+            .map_err(initiative_ops::error)?
+            .is_none()
+    {
         let repo = Path::new(&source.repo);
         let current = tracker.read(repo)?;
         let baseline = if let Some(json) = initiative

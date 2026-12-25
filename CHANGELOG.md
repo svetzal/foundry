@@ -7,6 +7,11 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Derive an initiative for one interaction in a numbered Tracker publication.
+  Steering keeps its published examples and completion leaves draft edits alone.
+
 ## [0.70.0] - 2026-12-24
 
 ### Added

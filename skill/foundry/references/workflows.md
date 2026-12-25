@@ -728,6 +728,10 @@ Without that setting, Foundry keeps the configured stage providers.
 
 ### Initiative outcome evidence
 
+With `--from et:publication:7:journey:inspect:interaction:services` the named
+publication supplies the interaction and examples. A missing publication
+blocks steering. Completing it never closes live Tracker items.
+
 Initiative integration gates use `done_evidence` entries of kind `gate`, with
 `command`, optional `host`, `required` and repository-relative `artifacts`.
 The default host is the daemon's host. Named remote hosts use SSH and their
@@ -747,7 +751,7 @@ The initiative stays open until the owner confirms with
 `initiative complete <name> --reason <text>`.
 Changed trunks, intent or owner policy require a fresh assessment.
 
-For derived initiatives, confirmed completion invokes `et close` from the
+For working-model initiatives, confirmed completion invokes `et close` from the
 supplying repository for verified interactions, then the goal when its
 children and success criteria are satisfied. Closure receipts survive partial
 failure and restart. Failed closure leaves the initiative open.

@@ -1,6 +1,6 @@
 use foundry_sdk::files::FileProbe as _;
 use foundry_sdk::gateway::CommandResult;
-use foundry_sdk::initiative::derive::IntentProjection;
+use foundry_sdk::initiative::derive::{IntentProjection, PublicationRef};
 use foundry_sdk::initiative::{Initiative, SteeringExternalContext, SteeringRepositoryIdentity};
 use foundry_sdk::registry::Registry;
 use std::path::Path;
@@ -39,7 +39,12 @@ fn command(
     }
     Ok(result.stdout)
 }
-fn projection(commands: &Commands, root: &Path) -> anyhow::Result<String> {
+fn projection(commands: &Commands, root: &Path, from: &str) -> anyhow::Result<String> {
+    if let Some(pin) = PublicationRef::parse(from)? {
+        let args = pin.args();
+        let json = command(commands, root, "et", &args.each_ref().map(String::as_str))?;
+        return Ok(serde_json::to_string(&pin.decode(json.as_bytes())?)?);
+    }
     for path in [
         ".et/projection.json",
         ".alloy/projections/et.json",
@@ -121,7 +126,7 @@ pub(super) fn capture_with(
         intent: initiative
             .derive_source
             .as_ref()
-            .map(|source| projection(commands, Path::new(&source.repo)))
+            .map(|source| projection(commands, Path::new(&source.repo), &source.from))
             .transpose()?,
         brief: initiative.brief.clone(),
         brief_content: initiative
@@ -171,7 +176,7 @@ pub(super) fn validate_with(
     let intent = expected
         .derive_source
         .as_ref()
-        .map(|source| projection(commands, Path::new(&source.repo)))
+        .map(|source| projection(commands, Path::new(&source.repo), &source.from))
         .transpose()?;
     let brief = expected
         .brief
@@ -179,4 +184,38 @@ pub(super) fn validate_with(
         .map(|brief| foundry_sdk::files::read_to_string(&brief.path))
         .transpose()?;
     Ok(intent == expected.intent && brief == expected.brief_content)
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+
+    #[test]
+    fn evidence_uses_the_numbered_snapshot_even_when_a_draft_is_available() {
+        let source = "et:publication:7:journey:inspect:interaction:services";
+        let tracker = |_: &Path, command: &str, args: &[&str]| {
+            let stdout = match (command, args) {
+                ("et", ["publications", "show", "7", "--json"]) => {
+                    r#"{"version":7,"snapshot":{"goals":[],"journeys":[],"interactions":[{"id":"services","state":"create","description":"Published"}]}}"#
+                }
+                ("et", ["publications", ..]) => anyhow::bail!("unavailable"),
+                _ => {
+                    r#"{"goals":[],"journeys":[],"interactions":[{"id":"services","state":"update","description":"Draft"}]}"#
+                }
+            };
+            Ok(CommandResult {
+                stdout: stdout.into(),
+                stderr: String::new(),
+                exit_code: 0,
+                success: true,
+            })
+        };
+        let root = Path::new("sample");
+        let read = |from| -> IntentProjection {
+            serde_json::from_str(&projection(&tracker, root, from).unwrap()).unwrap()
+        };
+        assert_eq!(read(source).interactions[0].description, "Published");
+        assert_eq!(read("et:journey:inspect").interactions[0].description, "Draft");
+        assert!(projection(&tracker, root, &source.replace('7', "8")).is_err());
+    }
 }

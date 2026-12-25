@@ -1,5 +1,8 @@
 //! Read-only derivation of staged initiative candidates from Epilogue Tracker.
 
+pub mod publication;
+
+use sha2::{Digest, Sha256};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -9,6 +12,79 @@ use super::{
     DoneEvidence, Initiative, InitiativeBudget, InitiativeError, InitiativeMember,
     InitiativeStatus, MemberKind,
 };
+
+/// A numbered publication selects one interaction within one journey.
+#[derive(Debug)]
+pub struct PublicationRef<'a> {
+    pub version: u64,
+    pub journey: &'a str,
+    pub interaction: &'a str,
+}
+
+impl<'a> PublicationRef<'a> {
+    pub fn parse(from: &'a str) -> Result<Option<Self>, InitiativeError> {
+        if !from.starts_with("et:publication:") {
+            return Ok(None);
+        }
+        let parts: Vec<_> = from.split(':').collect();
+        if let [
+            "et",
+            "publication",
+            number,
+            "journey",
+            journey,
+            "interaction",
+            interaction,
+        ] = parts.as_slice()
+            && let Ok(version) = number.parse::<u64>()
+            && version > 0
+            && version.to_string() == *number
+            && !journey.trim().is_empty()
+            && !interaction.trim().is_empty()
+        {
+            return Ok(Some(Self {
+                version,
+                journey,
+                interaction,
+            }));
+        }
+        Err(InitiativeError::Invalid(
+            "expected et:publication:<number>:journey:<id>:interaction:<id>".into(),
+        ))
+    }
+
+    pub fn args(&self) -> [String; 4] {
+        [
+            "publications".into(),
+            "show".into(),
+            self.version.to_string(),
+            "--json".into(),
+        ]
+    }
+
+    pub fn decode(&self, bytes: &[u8]) -> Result<IntentProjection, InitiativeError> {
+        publication::projection(bytes, self.version, self.interaction)
+    }
+}
+
+pub async fn read_source(repo: &Path, from: &str) -> Result<IntentProjection, InitiativeError> {
+    let Some(pin) = PublicationRef::parse(from)? else {
+        return read_projection(repo).await;
+    };
+    let output = Command::new("et")
+        .args(pin.args())
+        .current_dir(repo)
+        .output()
+        .await
+        .map_err(|e| InitiativeError::Persistence(format!("read Tracker publication: {e}")))?;
+    if !output.status.success() {
+        return Err(InitiativeError::Persistence(format!(
+            "cannot read Tracker publication {}",
+            pin.version
+        )));
+    }
+    pin.decode(&output.stdout)
+}
 
 /// Neutral committed projection accepted before consulting the et CLI.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -49,15 +125,14 @@ pub struct Journey {
     pub steps: Vec<String>,
 }
 
-/// Read committed `.et/projection.json` or `.alloy/projections/et.json`.
-/// Without one, invoke only et's list commands at the repository root.
+/// Read the requested publication or resolve working intent from Git or Tracker.
 /// No credentials are read by Foundry and no et state is changed.
 pub async fn derive(
     repo: &Path,
     from: &str,
     projects: Vec<String>,
 ) -> Result<Initiative, InitiativeError> {
-    let projection = read_projection(repo).await?;
+    let projection = read_source(repo, from).await?;
     let mut initiative = derive_from_projection(&projection, from, projects)?;
     initiative.derive_source = Some(super::DeriveSource {
         repo: repo.to_string_lossy().into_owned(),
@@ -163,6 +238,23 @@ pub fn derive_from_projection(
     from: &str,
     projects: Vec<String>,
 ) -> Result<Initiative, InitiativeError> {
+    if let Some(pin) = PublicationRef::parse(from)? {
+        let mut initiative =
+            derive_from_projection(projection, &format!("et:journey:{}", pin.journey), projects)?;
+        if initiative.members.len() != 1 || initiative.members[0].name != pin.interaction {
+            return Err(InitiativeError::Invalid(
+                "expected only the selected published journey interaction".into(),
+            ));
+        }
+        initiative.name =
+            format!("{}-publication-{}-{}", pin.journey, pin.version, pin.interaction);
+        initiative.intent_revision = hex::encode(Sha256::digest(
+            serde_json::to_vec(projection)
+                .map_err(|error| InitiativeError::Invalid(error.to_string()))?,
+        ));
+        initiative.validate()?;
+        return Ok(initiative);
+    }
     let parts = parse_reference(from)?;
     let selected_journey = if parts[1] == "journey" {
         Some(projection.journeys.iter().find(|j| j.id == parts[2]).ok_or_else(|| {

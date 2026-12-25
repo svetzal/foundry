@@ -22,7 +22,7 @@ use std::time::Duration;
 use foundry_sdk::campaign::CampaignStore;
 use foundry_sdk::event::{Event, EventType};
 use foundry_sdk::gateway::AgentStage;
-use foundry_sdk::initiative::derive::{IntentProjection, read_projection};
+use foundry_sdk::initiative::derive::{IntentProjection, read_source};
 use foundry_sdk::initiative::{
     Initiative, InitiativeError, SteeringCommit, SteeringDecision, SteeringSnapshot,
 };
@@ -815,7 +815,9 @@ fn repository_identities(
 
 async fn intent(initiative: &Initiative) -> anyhow::Result<Option<IntentProjection>> {
     match &initiative.derive_source {
-        Some(source) => Ok(Some(read_projection(std::path::Path::new(&source.repo)).await?)),
+        Some(source) => {
+            Ok(Some(read_source(std::path::Path::new(&source.repo), &source.from).await?))
+        }
         None => Ok(None),
     }
 }

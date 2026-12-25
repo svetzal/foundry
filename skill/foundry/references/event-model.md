@@ -414,6 +414,10 @@ It does not request steering or change questions, budgets, holds or campaigns.
 `initiative_decided` records binding policy and the explicit `question_ids`
 answered by that decision. An empty list means no questions were answered.
 
+A publication uses the same initiative events. The derivation source retains
+the number, journey and interaction across restarts. Completion of that
+initiative does not imply a change to the working screenplay.
+
 ### Operational recovery
 
 `campaign_recovery_recorded` and `initiative_recovery_recorded` retain typed

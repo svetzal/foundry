@@ -1156,7 +1156,12 @@ member campaigns. Add `--integration-gates <file>` to attach a JSON array of
 gate definitions. The file accepts only `kind: gate` entries; Tracker still
 supplies the outcome reviews.
 
-A committed projection is preferred. Otherwise the et CLI reads intent from
+For one published interaction use `--from et:publication:7:journey:inspect:interaction:services`.
+Use actual IDs and a number. Every assessment reads that publication.
+Check later withdrawals separately. Completion leaves the draft untouched.
+Report evidence against the original publication separately.
+
+For goal and journey sources a committed projection is preferred. Otherwise the et CLI reads intent from
 that repository root. Foundry never reads its credentials. Derivation changes no
 Tracker state. Candidates come from `create`, `update`, `delete` interactions in
 priority order; journey steps provide `after` order. First advance audits
@@ -1294,7 +1299,7 @@ The initiative stays open until the owner confirms with
 `initiative complete <name> --reason <text>`.
 Changed trunks, intent or owner policy require a fresh assessment.
 
-For derived initiatives, confirmed completion invokes `et close` from the
+For working-model initiatives, confirmed completion invokes `et close` from the
 supplying repository for verified interactions, then the goal when its
 children and success criteria are satisfied. Closure receipts survive partial
 failure and restart. Failed closure leaves the initiative open.

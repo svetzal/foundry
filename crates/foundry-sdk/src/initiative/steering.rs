@@ -1682,6 +1682,13 @@ impl CampaignStore {
             &source.from,
             initiative.projects.clone(),
         )?;
+        if !derived.intent_revision.is_empty()
+            && derived.intent_revision != initiative.intent_revision
+        {
+            return Err(InitiativeError::Precondition(
+                "published intent changed since derivation".into(),
+            ));
+        }
         let mut candidate = self.clone();
         let cancelled = candidate.reconcile_derived_members(name, projection, &derived)?;
         let initiative = candidate

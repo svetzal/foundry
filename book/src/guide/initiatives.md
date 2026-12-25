@@ -602,6 +602,33 @@ pairing. Foundry does not alternate providers unless the definition requests it.
 
 ## Derive from Epilogue Tracker
 
+### Follow a publication
+
+Run this command in the repository configured for the Tracker product.
+Use the publication number, journey ID and interaction ID the owner selected.
+
+```bash
+foundry initiative derive --from et:publication:7:journey:inspect:interaction:services --projects sample
+```
+
+This stages one candidate in `inspect-publication-7-services`. The other
+steps give context. The selected interaction must belong to the journey
+and its goal and have state `create`, `update` or `delete`. The review
+includes its published examples. Repeating the command encounters the
+existing initiative. Inspect it before advancing.
+
+Foundry reads `et publications show 7 --json` during derivation, steering
+and evidence checks. If the publication is unavailable or the selected
+intent changes, investigate the Tracker configuration before retrying.
+Draft edits and later publications do not redirect this initiative.
+Check for withdrawals before advancing. Stop superseded work explicitly.
+
+Owner confirmation completes the Foundry initiative only. It leaves the
+working screenplay open. Report evidence against the numbered publication
+separately.
+
+### Follow the working screenplay
+
 Run derivation in the repository that supplies the Tracker intent:
 
 ```bash
@@ -766,7 +793,7 @@ Foundry checks that the evidence still matches the current trunks, intent and po
 If it changed, request another assessment with `initiative advance`.
 An explicit offline command cannot bypass outcome checks or change Tracker.
 
-For a derived initiative, confirmation closes verified Tracker interactions
+For a working-model initiative, confirmation closes verified Tracker interactions
 through `et close`.
 It closes the goal after its children are in reality and its success criteria
 are affirmed.
