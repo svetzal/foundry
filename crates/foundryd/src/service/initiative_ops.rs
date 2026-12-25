@@ -169,6 +169,7 @@ fn set_outcome_receipts(response: &mut proto::Initiative, initiative: &Initiativ
                 reason: confirmation.reason.clone(),
                 confirmed_at: confirmation.confirmed_at.to_rfc3339(),
                 last_error: confirmation.last_error.clone(),
+                journey_execution_id: confirmation.journey_execution_id.clone(),
             }
         });
     response.completion_receipts = initiative

@@ -425,6 +425,11 @@ note and cancels the initiative. Cancelled ledger items emit
 `work_item_cancelled`. Completion of that
 initiative does not imply a change to the working screenplay.
 
+The optional `completion_confirmation.journey_execution_id` records the
+owner's selection. Delivery retains that ID across restarts. Foundry checks
+that Tracker returned available evidence for the journey and revision
+before it marks the report delivered.
+
 ### Operational recovery
 
 `campaign_recovery_recorded` and `initiative_recovery_recorded` retain typed

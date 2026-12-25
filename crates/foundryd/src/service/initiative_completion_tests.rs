@@ -205,6 +205,7 @@ impl Fixture {
             &self.registry,
             "proof",
             "Owner verified outcome",
+            None,
             &self.tracker,
         )
     }
@@ -461,4 +462,16 @@ fn ad_hoc_completion_requires_review_and_gates_but_never_invokes_tracker() {
     store.save(&fixture.path).unwrap();
     assert_eq!(fixture.complete().unwrap().0.status, "completed");
     assert!(fixture.tracker.calls.borrow().is_empty());
+}
+
+#[test]
+fn only_missing_viewports_can_be_skipped_when_reading_journey_runs() {
+    let args = &["runs", "show", "inspect"];
+    let absent = br#"{"success":false,"error":"Journey run not found"}"#;
+    assert!(super::decode_tracker(args, false, absent).unwrap().is_null());
+    assert!(super::decode_tracker(&["publications", "show"], false, absent).is_err());
+    assert!(
+        super::decode_tracker(args, false, br#"{"success":false,"error":"Forbidden"}"#).is_err()
+    );
+    assert!(super::decode_tracker(args, true, b"invalid").is_err());
 }

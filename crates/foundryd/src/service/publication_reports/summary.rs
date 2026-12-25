@@ -81,19 +81,25 @@ pub(super) fn describe(
 fn confirmed_revision(initiative: &Initiative) -> Option<String> {
     let proposal = initiative.completion_proposal.as_ref()?;
     let confirmation = initiative.completion_confirmation.as_ref()?;
+    if initiative.status != InitiativeStatus::Completed || proposal.id != confirmation.proposal_id {
+        return None;
+    }
+    reviewed_revision(initiative).map(str::to_owned)
+}
+
+pub(crate) fn reviewed_revision(initiative: &Initiative) -> Option<&str> {
+    let proposal = initiative.completion_proposal.as_ref()?;
     let [repo] = proposal.snapshot.repositories.as_slice() else {
         return None;
     };
     let revision = repo.trunk.trim();
-    (initiative.status == InitiativeStatus::Completed
-        && proposal.id == confirmation.proposal_id
-        && initiative.projects.as_slice() == std::slice::from_ref(&repo.project)
+    (initiative.projects.as_slice() == std::slice::from_ref(&repo.project)
         && repo.head.trim() == revision
         && repo.status.trim().is_empty()
         && repo.diff.trim().is_empty()
         && matches!(revision.len(), 40 | 64)
         && revision.bytes().all(|byte| byte.is_ascii_hexdigit()))
-    .then(|| revision.to_owned())
+    .then_some(revision)
 }
 
 #[cfg(test)]

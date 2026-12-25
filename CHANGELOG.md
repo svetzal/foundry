@@ -9,6 +9,10 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Owners can attach a Tracker journey execution when confirming a published
+  interaction. Foundry checks the screenshots and reviewed revision before
+  it records confirmation and verifies the link in Tracker's receipt.
+
 - Foundry reports progress and reviewed outcomes to the original Tracker
   publication. Interrupted deliveries resume with the same run ID.
 - Derive an initiative for one interaction in a numbered Tracker publication.

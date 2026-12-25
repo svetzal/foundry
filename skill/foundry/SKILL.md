@@ -1166,6 +1166,11 @@ Check the original publication for automatic progress and outcome reports.
 A cancelled initiative reports failed. For unconfirmed delivery check the
 Tracker access of the source repository. The daemon retries every minute.
 
+To link screenshots, add `--journey-execution-id <uuid>` to `initiative complete`.
+Use the execution you reviewed on the single project's clean trunk.
+Verify its viewport links on the original publication. Confirmation fixes
+the execution ID for all retries.
+
 For goal and journey sources a committed projection is preferred. Otherwise the et CLI reads intent from
 that repository root. Foundry never reads its credentials. Derivation changes no
 Tracker state. Candidates come from `create`, `update`, `delete` interactions in

@@ -143,6 +143,7 @@ pub fn detail(initiative: &Initiative) -> String {
 
 pub fn completion(initiative: &Initiative) -> String {
     let mut out = format!("Initiative '{}' is {}.\n", initiative.name, initiative.status);
+    render_journey(&mut out, initiative);
     for receipt in &initiative.completion_receipts {
         let _ = writeln!(
             out,
@@ -153,7 +154,18 @@ pub fn completion(initiative: &Initiative) -> String {
     out
 }
 
+fn render_journey(out: &mut String, initiative: &Initiative) {
+    if let Some(id) = initiative
+        .completion_confirmation
+        .as_ref()
+        .and_then(|c| c.journey_execution_id.as_deref())
+    {
+        let _ = writeln!(out, "Journey execution: {id}");
+    }
+}
+
 fn render_outcome(out: &mut String, initiative: &Initiative) {
+    render_journey(out, initiative);
     for result in &initiative.integration_results {
         let _ = writeln!(
             out,
@@ -385,6 +397,7 @@ mod tests {
             }),
             completion_confirmation: Some(crate::proto::InitiativeCompletionConfirmation {
                 reason: "Owner inspected the contract".into(),
+                journey_execution_id: Some("reviewed-run".into()),
                 last_error: Some("Tracker unavailable".into()),
                 ..Default::default()
             }),
@@ -399,6 +412,8 @@ mod tests {
         assert!(out.contains("Integration gate 2: failed on build-host"));
         assert!(out.contains("Capture: capture/contract.md"));
         assert!(out.contains("affirmed: The owner can use the contract"));
+        assert!(out.contains("Journey execution: reviewed-run"));
+        assert!(completion(&initiative).contains("Journey execution: reviewed-run"));
         assert!(out.contains("Completion held: Tracker unavailable"));
         assert!(out.contains("Retry: foundry initiative complete shared"));
         assert!(out.contains("Tracker reality verified: et:interaction:contract"));

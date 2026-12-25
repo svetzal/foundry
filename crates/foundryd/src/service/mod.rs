@@ -42,6 +42,7 @@ mod executive;
 mod executive_actions;
 mod initiative_completion;
 mod initiative_ops;
+mod journey_evidence;
 mod pacing_ops;
 mod publication_reports;
 mod readiness_ops;
@@ -694,38 +695,24 @@ impl Foundry for FoundryService {
         &self,
         request: Request<crate::proto::EndInitiativeRequest>,
     ) -> Result<Response<crate::proto::InitiativeResponse>, Status> {
+        self.finish_review(request.into_inner(), None).await
+    }
+
+    async fn complete_with_journey(
+        &self,
+        request: Request<crate::proto::CompleteWithJourneyRequest>,
+    ) -> Result<Response<crate::proto::InitiativeResponse>, Status> {
         let request = request.into_inner();
-        let reason = request.reason.clone();
-        let work_items_path = self.work_items_path.clone();
-        let (initiative, changed, waiting) = self
-            .campaign_operation(move |path, ctx| {
-                let registry = ctx.registry.read().map_err(|_| Status::internal("registry lock poisoned"))?.clone();
-                let (initiative, changed) = initiative_completion::complete(path, &work_items_path, &registry, &request.name, &request.reason)?;
-                let members = initiative.members.iter().filter(|member| member.kind == "campaign")
-                    .map(|member| member.name.clone()).collect::<Vec<_>>();
-                let waiting = match work_item_ops::cancel_waiting_initiative(&work_items_path, &request.name, &members, &request.reason) {
-                    Ok(waiting) => waiting,
-                    Err(error) => {
-                        tracing::warn!(%error, initiative = %request.name, "could not cancel the initiative's waiting work");
-                        Vec::new()
-                    }
-                };
-                Ok((initiative, changed, waiting))
-            })
-            .await?;
-        work_item_ops::announce_cancelled(&self.ctx, &waiting).await;
-        if changed {
-            self.announce_initiative(
-                foundry_sdk::event::EventType::InitiativeCompleted,
-                &initiative,
-                Some(&reason),
-                None,
-                &[],
-            );
-        }
-        Ok(Response::new(crate::proto::InitiativeResponse {
-            initiative: Some(initiative),
-        }))
+        let id = uuid::Uuid::parse_str(&request.execution_id)
+            .map_err(|_| Status::invalid_argument("expected a journey execution UUID"))?;
+        self.finish_review(
+            crate::proto::EndInitiativeRequest {
+                name: request.name,
+                reason: request.reason,
+            },
+            Some(id.to_string()),
+        )
+        .await
     }
 
     async fn cancel_initiative(
@@ -1174,6 +1161,46 @@ impl Foundry for FoundryService {
 
     async fn span(&self, request: Request<SpanRequest>) -> Result<Response<SpanResponse>, Status> {
         Ok(tracing_ops::span_rpc(&self.ctx.trace_store, request))
+    }
+}
+
+impl FoundryService {
+    async fn finish_review(
+        &self,
+        request: crate::proto::EndInitiativeRequest,
+        execution: Option<String>,
+    ) -> Result<Response<crate::proto::InitiativeResponse>, Status> {
+        let reason = request.reason.clone();
+        let work_items_path = self.work_items_path.clone();
+        let (initiative, changed, waiting) = self
+            .campaign_operation(move |path, ctx| {
+                let registry = ctx.registry.read().map_err(|_| Status::internal("registry lock poisoned"))?.clone();
+                let (initiative, changed) = initiative_completion::complete(path, &work_items_path, &registry, &request.name, &request.reason, execution.as_deref())?;
+                let members = initiative.members.iter().filter(|member| member.kind == "campaign")
+                    .map(|member| member.name.clone()).collect::<Vec<_>>();
+                let waiting = match work_item_ops::cancel_waiting_initiative(&work_items_path, &request.name, &members, &request.reason) {
+                    Ok(waiting) => waiting,
+                    Err(error) => {
+                        tracing::warn!(%error, initiative = %request.name, "could not cancel the initiative's waiting work");
+                        Vec::new()
+                    }
+                };
+                Ok((initiative, changed, waiting))
+            })
+            .await?;
+        work_item_ops::announce_cancelled(&self.ctx, &waiting).await;
+        if changed {
+            self.announce_initiative(
+                foundry_sdk::event::EventType::InitiativeCompleted,
+                &initiative,
+                Some(&reason),
+                None,
+                &[],
+            );
+        }
+        Ok(Response::new(crate::proto::InitiativeResponse {
+            initiative: Some(initiative),
+        }))
     }
 }
 

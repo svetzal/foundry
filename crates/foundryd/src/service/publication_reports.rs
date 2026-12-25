@@ -1,6 +1,7 @@
 //! Publish only confirmed, numbered initiative progress. A single worker owns
 //! delivery. No campaign-store lock spans a Tracker operation.
 mod summary;
+pub(super) use summary::reviewed_revision;
 
 use anyhow::{Result, ensure};
 use foundry_sdk::{
@@ -56,6 +57,8 @@ struct Report {
     summary: String,
     #[serde(default)]
     revision: Option<String>,
+    #[serde(default)]
+    execution_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -100,14 +103,17 @@ async fn deliver(
         serde_json::to_vec(&(&initiative.name, &initiative.derive_source, initiative.created_at))?;
     let digest = Sha256::digest(identity);
     let run_id = format!("foundry-{}", uuid::Uuid::from_slice(&digest[..16])?);
-    let receipt = path.with_file_name(format!("{run_id}.json"));
+    let receipt_path = path.with_file_name(format!("{run_id}.json"));
     let desired = Report {
         run_id,
         status: status.into(),
         summary: format!("{}: {summary}", pin.interaction),
+        execution_id: revision.as_ref().and_then(|_| {
+            initiative.completion_confirmation.as_ref()?.journey_execution_id.clone()
+        }),
         revision,
     };
-    flush(&receipt, desired, |report| async move {
+    flush(&receipt_path, desired, |report| async move {
         let bytes = et(repo, &pin.args()).await?;
         let projection = pin.decode(&bytes)?;
         let source = initiative
@@ -136,11 +142,28 @@ async fn deliver(
         if let Some(revision) = &report.revision {
             args.extend(["--revision".into(), revision.clone()]);
         }
+        if let Some(execution) = &report.execution_id {
+            args.extend(["--execution-id".into(), execution.clone()]);
+        }
         let response = et(repo, &args).await?;
-        serde_json::from_slice::<Report>(&response)
-            .map_err(|_| anyhow::anyhow!("invalid Tracker receipt"))
+        receipt(&response, pin.journey, &report)
     })
     .await
+}
+
+fn receipt(bytes: &[u8], journey: &str, expected: &Report) -> Result<Report> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)?;
+    if expected.execution_id.is_some() {
+        ensure!(
+            value["evidence"].as_array().is_some_and(|items| items.iter().any(
+                |item| item["journey_id"] == journey
+                    && item["available"] == true
+                    && item["revision"].as_str() == expected.revision.as_deref()
+            )),
+            "Tracker did not attach the reviewed journey"
+        );
+    }
+    serde_json::from_value(value).map_err(|_| anyhow::anyhow!("invalid Tracker receipt"))
 }
 
 async fn et(repo: &Path, args: &[String]) -> Result<Vec<u8>> {
@@ -195,6 +218,30 @@ mod tests {
             status: status.into(),
             summary: format!("Test {status}"),
             revision: None,
+            execution_id: None,
+        }
+    }
+
+    #[test]
+    fn journey_receipt_requires_available_evidence_on_the_reviewed_revision() {
+        let mut expected = report("completed");
+        expected.execution_id = Some("selected".into());
+        expected.revision = Some("reviewed".into());
+        let mut value = serde_json::to_value(&expected).unwrap();
+        let read =
+            |v: &serde_json::Value| receipt(&serde_json::to_vec(v).unwrap(), "browse", &expected);
+        assert!(read(&value).is_err());
+        value["evidence"] =
+            serde_json::json!([{"journey_id":"browse","revision":"reviewed","available":true}]);
+        assert_eq!(read(&value).unwrap(), expected);
+        for (key, wrong) in [
+            ("available", serde_json::json!(false)),
+            ("revision", serde_json::json!("other")),
+            ("journey_id", serde_json::json!("checkout")),
+        ] {
+            let mut mismatched = value.clone();
+            mismatched["evidence"][0][key] = wrong;
+            assert!(read(&mismatched).is_err());
         }
     }
 

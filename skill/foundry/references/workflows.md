@@ -735,6 +735,12 @@ withdrawals. Cancel a superseded initiative before deriving its replacement. Com
 The daemon sends progress, audit and outcome summaries to that number.
 Pending reports survive restart. A failed delivery does not reopen work.
 
+Publish the tested viewports with `et runs publish` at the reviewed revision.
+Pass their shared UUID to `initiative complete --journey-execution-id <uuid>`.
+Check that each recorded step passed at its published position and that
+the selected interaction has a screenshot in each run. Tracker retains
+the latest run per viewport. Inspect the links before running another test.
+
 Initiative integration gates use `done_evidence` entries of kind `gate`, with
 `command`, optional `host`, `required` and repository-relative `artifacts`.
 The default host is the daemon's host. Named remote hosts use SSH and their

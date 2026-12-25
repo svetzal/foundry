@@ -653,6 +653,27 @@ gate results and affirmed reviews. It includes the revision for a confirmed
 outcome with one clean repository at its reviewed trunk. Foundry omits
 private notes, command output and file paths.
 
+To attach screenshots, exercise the published journey on the reviewed
+revision. Publish each tested viewport with `et runs publish`. Use the same
+execution UUID and full revision for those runs. Inspect the results before
+you confirm the proposal.
+
+```sh
+foundry initiative complete "$initiative" --reason "Reviewed the service list" \
+  --journey-execution-id "$execution_id"
+```
+
+Foundry requires one clean repository at its reviewed trunk. For each saved
+viewport of that execution, the actor and recorded steps must match the
+publication. Every recorded step must pass. The selected interaction must
+have a screenshot. A mismatch leaves the proposal open for correction.
+
+Open the original publication and follow its viewport link. Tracker keeps
+the latest run per viewport. A later test can replace a screenshot.
+Foundry keeps the execution ID in `initiative show` and retries delivery
+with that ID. You cannot replace it after confirmation. Omit the option
+to complete without attaching a journey.
+
 The daemon checks the campaign store at startup, on initiative and finding
 events and once a minute. It reports the current state, so rapid changes can
 appear together. It saves a pending request beside the campaign store and

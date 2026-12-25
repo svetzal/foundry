@@ -24,12 +24,23 @@ fn et_json(repo: &Path, args: &[&str]) -> Result<serde_json::Value, Status> {
         .current_dir(repo)
         .output()
         .map_err(|_| Status::unavailable("could not invoke Tracker in its source repository"))?;
-    if !output.status.success() {
+    decode_tracker(args, output.status.success(), &output.stdout)
+}
+
+fn decode_tracker(args: &[&str], success: bool, bytes: &[u8]) -> Result<serde_json::Value, Status> {
+    if !success {
+        // A journey may have been exercised at only one viewport.
+        if args.starts_with(&["runs", "show"])
+            && serde_json::from_slice::<serde_json::Value>(bytes)
+                .is_ok_and(|v| v["success"] == false && v["error"] == "Journey run not found")
+        {
+            return Ok(serde_json::Value::Null);
+        }
         // Tracker output may contain configuration diagnostics. Keep it out of
         // Foundry's persisted receipts and RPC errors.
         return Err(Status::unavailable("Tracker command failed; retry completion after recovery"));
     }
-    serde_json::from_slice(&output.stdout)
+    serde_json::from_slice(bytes)
         .map_err(|_| Status::failed_precondition("Tracker returned invalid JSON"))
 }
 
@@ -90,8 +101,9 @@ pub(super) fn complete(
     registry: &Registry,
     name: &str,
     reason: &str,
+    execution: Option<&str>,
 ) -> Result<(crate::proto::Initiative, bool), Status> {
-    complete_with(path, ledger, registry, name, reason, &TrackerCli)
+    complete_with(path, ledger, registry, name, reason, execution, &TrackerCli)
 }
 
 /// Confirmation is durable before any external mutation. Restart may resume
@@ -120,8 +132,15 @@ fn recover_with(
         if matches!(initiative.status, InitiativeStatus::Completed | InitiativeStatus::Cancelled) {
             continue;
         }
-        match complete_with(path, ledger, registry, &initiative.name, &confirmation.reason, tracker)
-        {
+        match complete_with(
+            path,
+            ledger,
+            registry,
+            &initiative.name,
+            &confirmation.reason,
+            confirmation.journey_execution_id.as_deref(),
+            tracker,
+        ) {
             Ok((view, changed)) => {
                 if !changed {
                     continue;
@@ -166,10 +185,25 @@ fn complete_with(
     registry: &Registry,
     name: &str,
     reason: &str,
+    execution: Option<&str>,
     tracker: &dyn Tracker,
 ) -> Result<(crate::proto::Initiative, bool), Status> {
     let initial = CampaignStore::load(path).map_err(|error| Status::internal(error.to_string()))?;
     let initiative = initial.initiative_view(name).map_err(initiative_ops::error)?;
+    let saved = initiative
+        .completion_confirmation
+        .as_ref()
+        .and_then(|c| c.journey_execution_id.as_deref());
+    if execution.is_some()
+        && (initiative.completion_confirmation.is_some()
+            || initiative.status == InitiativeStatus::Completed)
+        && saved != execution
+    {
+        return Err(Status::failed_precondition(
+            "cannot change journey evidence after confirmation",
+        ));
+    }
+    let execution = execution.or(saved);
     if initiative.status == InitiativeStatus::Completed {
         return Ok((initiative_ops::to_proto(&initial, &initiative), false));
     }
@@ -206,13 +240,30 @@ fn complete_with(
         .outcome_snapshot(name, context.repositories.clone())
         .map_err(initiative_ops::error)?;
     require_trunk_checkouts(&snapshot)?;
+    if let Some(id) = execution {
+        check_journey(&initiative, id)?;
+    }
     let mut guard =
         CampaignStore::lock_exclusive(path).map_err(|error| Status::internal(error.to_string()))?;
     require_no_live_work(&guard.store, ledger, name)?;
+    if guard
+        .store
+        .find_initiative(name)
+        .and_then(|i| i.completion_confirmation.as_ref())
+        != initiative.completion_confirmation.as_ref()
+    {
+        return Err(Status::failed_precondition("confirmation changed during review"));
+    }
     guard
         .store
         .confirm_completion(name, reason, &snapshot, UtcDateTime::now())
         .map_err(initiative_ops::error)?;
+    let confirmation = guard
+        .store
+        .find_initiative_mut(name)
+        .and_then(|i| i.completion_confirmation.as_mut())
+        .ok_or_else(|| Status::internal("missing confirmation"))?;
+    confirmation.journey_execution_id = execution.map(str::to_owned);
     guard.save().map_err(|error| Status::internal(error.to_string()))?;
     drop(guard);
     let result = close_and_finish(path, ledger, registry, name, reason, &snapshot, tracker);
@@ -226,6 +277,37 @@ fn complete_with(
         guard.save().map_err(|error| Status::internal(error.to_string()))?;
     }
     result
+}
+
+fn check_journey(initiative: &Initiative, execution: &str) -> Result<(), Status> {
+    let revision = super::publication_reports::reviewed_revision(initiative).ok_or_else(|| {
+        Status::failed_precondition("journey evidence requires a single clean reviewed repository")
+    })?;
+    let source = initiative
+        .derive_source
+        .as_ref()
+        .ok_or_else(|| Status::failed_precondition("journey evidence requires a publication"))?;
+    let pin = foundry_sdk::initiative::derive::PublicationRef::parse(&source.from)
+        .map_err(initiative_ops::error)?
+        .ok_or_else(|| {
+            Status::failed_precondition("journey evidence requires a numbered publication")
+        })?;
+    let repo = Path::new(&source.repo);
+    let publication = et_json(repo, &pin.args().each_ref().map(String::as_str))?;
+    let mut runs = Vec::new();
+    for size in ["desktop", "tablet", "mobile"] {
+        let run = et_json(repo, &["runs", "show", pin.journey, "--viewport", size, "--json"])?;
+        if run["execution_id"] == execution {
+            runs.push(run);
+        }
+    }
+    super::journey_evidence::verify(
+        &publication,
+        &serde_json::Value::Array(runs),
+        &source.from,
+        execution,
+        revision,
+    )
 }
 
 fn close_and_finish(

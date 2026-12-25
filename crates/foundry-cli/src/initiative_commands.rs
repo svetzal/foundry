@@ -122,6 +122,9 @@ pub enum Commands {
     /// Confirm reviewed outcome evidence and close linked Tracker intent \[mutates\]
     Complete {
         name: String,
+        /// Attach a published Tracker journey execution at the reviewed revision.
+        #[arg(long)]
+        journey_execution_id: Option<String>,
         #[arg(long)]
         reason: String,
         #[arg(long)]
@@ -376,20 +379,7 @@ async fn run_online(command: Commands, addr: &str) -> Result<String> {
         Commands::Show {
             name,
             json: as_json,
-        } => {
-            let initiative = client
-                .get_initiative(proto::GetInitiativeRequest { name })
-                .await
-                .map_err(status_to_anyhow)?
-                .into_inner()
-                .initiative
-                .context("daemon returned no initiative")?;
-            if as_json {
-                json(&initiative)
-            } else {
-                Ok(render::initiative::detail(&initiative))
-            }
-        }
+        } => show_online(&mut client, name, as_json).await,
         Commands::Decide {
             name,
             decision,
@@ -420,10 +410,11 @@ async fn run_online(command: Commands, addr: &str) -> Result<String> {
         | Commands::Ask { .. }
         | Commands::Milestone { .. }) => owner_command_online(command, &mut client).await,
         Commands::Complete {
+            journey_execution_id,
             name,
             reason,
             json: as_json,
-        } => complete_online(&mut client, name, reason, as_json).await,
+        } => complete_online(&mut client, name, reason, journey_execution_id, as_json).await,
         Commands::Cancel { name, reason } => {
             client
                 .cancel_initiative(proto::EndInitiativeRequest {
@@ -442,19 +433,48 @@ async fn run_online(command: Commands, addr: &str) -> Result<String> {
     }
 }
 
-async fn complete_online(
+async fn show_online(
     client: &mut proto::foundry_client::FoundryClient<tonic::transport::Channel>,
     name: String,
-    reason: String,
     as_json: bool,
 ) -> Result<String> {
     let initiative = client
-        .complete_initiative(proto::EndInitiativeRequest { name, reason })
+        .get_initiative(proto::GetInitiativeRequest { name })
         .await
         .map_err(status_to_anyhow)?
         .into_inner()
         .initiative
         .context("daemon returned no initiative")?;
+    if as_json {
+        json(&initiative)
+    } else {
+        Ok(render::initiative::detail(&initiative))
+    }
+}
+
+async fn complete_online(
+    client: &mut proto::foundry_client::FoundryClient<tonic::transport::Channel>,
+    name: String,
+    reason: String,
+    journey_execution_id: Option<String>,
+    as_json: bool,
+) -> Result<String> {
+    let initiative = match journey_execution_id {
+        Some(execution_id) => {
+            client
+                .complete_with_journey(proto::CompleteWithJourneyRequest {
+                    name,
+                    reason,
+                    execution_id,
+                })
+                .await
+        }
+        None => client.complete_initiative(proto::EndInitiativeRequest { name, reason }).await,
+    }
+    .map_err(status_to_anyhow)?
+    .into_inner()
+    .initiative
+    .context("daemon returned no initiative")?;
     if as_json {
         json(&initiative)
     } else {
@@ -1028,6 +1048,7 @@ mod steering_transport_tests {
                 integration_gates: None,
             },
             Commands::Complete {
+                journey_execution_id: None,
                 name: "shared".into(),
                 reason: "Owner confirmation".into(),
                 json: true,

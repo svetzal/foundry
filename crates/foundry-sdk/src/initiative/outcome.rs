@@ -80,6 +80,8 @@ pub struct CompletionConfirmation {
     pub last_error: Option<String>,
     #[serde(default)]
     pub intent_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journey_execution_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -486,6 +488,7 @@ impl CampaignStore {
             confirmed_at: at,
             last_error: None,
             intent_json: None,
+            journey_execution_id: None,
         });
         Ok(())
     }
