@@ -1155,7 +1155,8 @@ mod tests {
         started_rx.recv().unwrap();
         assert!(acquired_rx.recv_timeout(Duration::from_millis(100)).is_err());
         drop(first);
-        acquired_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        // No deadline: a loaded host may take any time to schedule the waiter.
+        acquired_rx.recv().unwrap();
         handle.join().unwrap();
     }
 }

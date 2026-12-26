@@ -135,9 +135,7 @@ impl TaskBlock for ValidateProject {
 
             // 1b. Refuse to start work on a full disk: it fails late and
             // leaves half-written state behind.
-            if let Some(reason) =
-                insufficient_disk(path, foundry_sdk::disk::DiskThreshold::from_env())
-            {
+            if let Some(reason) = insufficient_disk(path, crate::run_home::disk_threshold()) {
                 tracing::warn!(%project, %reason, "refusing to start: insufficient disk");
                 return Ok(error_result(&project, throttle, &reason));
             }

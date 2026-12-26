@@ -172,7 +172,7 @@ pub(crate) async fn prepare_task_workspace(
     base_ref: Option<&str>,
 ) -> Result<TaskWorkspace> {
     let (path, _) = task_workspace_paths(worktrees, &entry.name, workspace_id);
-    ensure_disk_room(entry, &path, foundry_sdk::disk::DiskThreshold::from_env())?;
+    ensure_disk_room(entry, &path, crate::run_home::disk_threshold())?;
     prepare_task_workspace_unchecked(shell, worktrees, entry, workspace_id, base_ref).await
 }
 

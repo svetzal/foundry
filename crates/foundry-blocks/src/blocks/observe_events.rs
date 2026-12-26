@@ -45,7 +45,7 @@ impl ObserveEvents {
             intake_dir: intake_dir.into(),
             watermark_path: watermark_path.into(),
             disk_paths: vec![foundry_sdk::paths::foundry_home()],
-            disk: foundry_sdk::disk::DiskThreshold::from_env(),
+            disk: crate::run_home::disk_threshold(),
             initiative_paths: None,
         }
     }

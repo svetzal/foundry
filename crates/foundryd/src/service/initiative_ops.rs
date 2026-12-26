@@ -718,7 +718,9 @@ mod tests {
         ));
         guard.save().unwrap();
         drop(guard);
-        let result = result_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap().unwrap();
+        // No deadline: the released lock decides when the reader finishes, and a
+        // loaded host may take any time to schedule it.
+        let result = result_rx.recv().unwrap().unwrap();
         assert_eq!(result.content, "Replacement");
         assert_eq!(result.brief.unwrap().hash, brief.hash);
         reader.join().unwrap();

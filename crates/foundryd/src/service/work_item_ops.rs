@@ -1493,6 +1493,7 @@ mod tests {
             vec![],
         );
         let finding_id = finding.id.clone();
+        let finding_recorded_at = finding.recorded_at;
         guard.store.add_finding(finding).unwrap();
         let mut older = foundry_sdk::initiative::Finding::new(
             "shared",
@@ -1505,7 +1506,8 @@ mod tests {
             &"Original formation evidence. ".repeat(40),
             vec![],
         );
-        older.recorded_at -= foundry_sdk::time::SignedDuration::from_secs(1);
+        // Relative to the other finding, not to now: time passes between the two.
+        older.recorded_at = finding_recorded_at - foundry_sdk::time::SignedDuration::from_secs(1);
         let older_id = older.id.clone();
         guard.store.add_finding(older).unwrap();
         assert_eq!(

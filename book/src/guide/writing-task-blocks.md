@@ -242,6 +242,9 @@ real Git gives its blocks real directories: `ExecutePlan::with_worktrees`,
 `FinalizeTask::with_preserved`, `SettleWorkItem::with_worktrees` and
 `DisposeCampaignWork::with_home`.
 
+The free-disk check is off in test builds too, so a full host cannot fail a
+test. A test of the check passes its own `DiskThreshold`.
+
 ### Scripted commands
 
 `FakeShellGateway::answering` answers each command by what it asks for, so a

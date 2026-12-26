@@ -129,7 +129,7 @@ fn find_low_disk(names: &[String], registry: &Arc<RwLock<Registry>>) -> Vec<Stri
             tracing::warn!(error = %e, "registry unreadable; low-disk check covers ~/.foundry only");
         }
     }
-    foundry_sdk::disk::low_filesystems(&paths, foundry_sdk::disk::DiskThreshold::from_env())
+    foundry_sdk::disk::low_filesystems(&paths, crate::run_home::disk_threshold())
         .iter()
         .map(foundry_sdk::disk::DiskSpace::describe)
         .collect()

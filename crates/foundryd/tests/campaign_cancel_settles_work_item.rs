@@ -263,16 +263,15 @@ fn start_server(service: FoundryService) -> String {
     in_process::serve(service)
 }
 
-async fn wait_for<F: Fn() -> bool>(label: &str, condition: F) -> bool {
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while std::time::Instant::now() < deadline {
-        if condition() {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    eprintln!("timed out waiting for {label}");
-    false
+/// Return once the service has nothing left to do.
+///
+/// Every test here runs under paused time, which moves only when no task and no
+/// blocking operation can make progress. So this returns after all the work a
+/// request caused, however long that takes, and "nothing happened" can be
+/// asserted without guessing at a real delay. It stays well inside the minute
+/// [`SleepUntilAborted`] keeps its cycle in flight for.
+async fn until_quiet() {
+    tokio::time::sleep(Duration::from_secs(1)).await;
 }
 
 /// Every `work_item_cancelled` event broadcast so far.
@@ -357,7 +356,7 @@ fn item_state(path: &Path, id: &str) -> WorkItemState {
 /// — in the Watch stream and in the durable JSONL log. The response names the
 /// item, so the CLI can report it. A cycle whose work `--now` keeps is proved
 /// against real Git in `foundry-blocks` (`dispose_campaign_work::boundary_tests`).
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn cancel_now_settles_the_aborted_cycles_item_cancelled_and_records_the_event() {
     let mut harness = make_harness(None);
     seed_campaign(&harness.campaigns_path, CampaignStatus::Active);
@@ -376,12 +375,11 @@ async fn cancel_now_settles_the_aborted_cycles_item_cancelled_and_records_the_ev
         .into_inner();
     assert_eq!(response.aborted_work_item_id, item_id, "the response names the aborted cycle");
 
-    assert!(
-        wait_for("the cycle's item to settle", || item_state(&ledger, &item_id)
-            == WorkItemState::Cancelled)
-        .await,
-        "the item stayed {:?}; only a restart would have closed it",
-        item_state(&ledger, &item_id)
+    until_quiet().await;
+    assert_eq!(
+        item_state(&ledger, &item_id),
+        WorkItemState::Cancelled,
+        "only a restart would have closed it"
     );
 
     // The durable record, read back the way an operator reads it.
@@ -421,10 +419,7 @@ async fn cancel_now_settles_the_aborted_cycles_item_cancelled_and_records_the_ev
     );
 
     assert!(
-        wait_for("the event to reach the JSONL log", || {
-            logged(&events_dir).contains(&item_id)
-        })
-        .await,
+        logged(&events_dir).contains(&item_id),
         "work_item_cancelled never reached the durable log"
     );
     assert!(logged(&events_dir).contains("work_item_cancelled"));
@@ -440,7 +435,7 @@ fn logged(events_dir: &Path) -> String {
 
 /// `--discard-work` settles the item the same way: the operator's stop is the
 /// fact being recorded, and what disposal did with the work is the disposition.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn cancel_now_with_discard_work_settles_the_item_too() {
     let mut harness = make_harness(None);
     seed_campaign(&harness.campaigns_path, CampaignStatus::Active);
@@ -455,11 +450,8 @@ async fn cancel_now_with_discard_work_settles_the_item_too() {
         .await
         .expect("cancel --now must succeed");
 
-    assert!(
-        wait_for("the cycle's item to settle", || item_state(&ledger, &item_id)
-            == WorkItemState::Cancelled)
-        .await
-    );
+    until_quiet().await;
+    assert_eq!(item_state(&ledger, &item_id), WorkItemState::Cancelled);
     let item = WorkItemStore::load(&ledger).unwrap().find(&item_id).unwrap().clone();
     assert_eq!(item.reason, REASON);
     assert!(item.settled_at.is_some());
@@ -470,7 +462,7 @@ async fn cancel_now_with_discard_work_settles_the_item_too() {
 
 /// A graceful cancel leaves the cycle running to its own finish, so
 /// `FinalizeTask` and `TaskRunCompleted` settle the item as before.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn a_graceful_cancel_changes_no_item_and_records_no_cancellation() {
     let mut harness = make_harness(None);
     seed_campaign(&harness.campaigns_path, CampaignStatus::Active);
@@ -483,7 +475,7 @@ async fn a_graceful_cancel_changes_no_item_and_records_no_cancellation() {
     client.emit(campaign_root(TRACE)).await.expect("emit the campaign root");
     client.cancel_campaign(cancel(false, false)).await.expect("cancel must succeed");
 
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    until_quiet().await;
     assert_eq!(
         foundry_sdk::files::read(&ledger).unwrap(),
         before,
@@ -529,7 +521,7 @@ fn seed_queued_cycle(path: &Path) -> String {
 /// A queued cycle must not start after its campaign is gone: either form of
 /// cancellation settles it `cancelled` with the operator's reason and records
 /// `work_item_cancelled` on the cycle's own trace.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn a_cancellation_also_cancels_the_campaigns_queued_cycles() {
     for terminate_now in [false, true] {
         let mut harness = make_harness(None);
@@ -546,12 +538,11 @@ async fn a_cancellation_also_cancels_the_campaigns_queued_cycles() {
             .await
             .expect("cancel must succeed");
 
-        assert!(
-            wait_for("the queued cycle to settle", || item_state(&ledger, &queued_id)
-                == WorkItemState::Cancelled)
-            .await,
-            "terminate_now={terminate_now}: the queued cycle stayed {:?}",
-            item_state(&ledger, &queued_id)
+        until_quiet().await;
+        assert_eq!(
+            item_state(&ledger, &queued_id),
+            WorkItemState::Cancelled,
+            "terminate_now={terminate_now}: the queued cycle must not stay waiting"
         );
         let record = WorkItemStore::load(&ledger).unwrap().find(&queued_id).unwrap().clone();
         assert_eq!(record.reason, REASON, "the operator's reason, verbatim");
@@ -577,7 +568,7 @@ async fn a_cancellation_also_cancels_the_campaigns_queued_cycles() {
 /// A `--now` cancel whose aborted trace matches no running item settles
 /// nothing. There is no fallback to the project's newest running item: settling
 /// a concurrent run as cancelled would be worse than leaving this one.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn a_cancellation_whose_trace_matches_no_running_item_changes_nothing() {
     let mut harness = make_harness(None);
     seed_campaign(&harness.campaigns_path, CampaignStatus::Active);
@@ -593,7 +584,7 @@ async fn a_cancellation_whose_trace_matches_no_running_item_changes_nothing() {
         .await
         .expect("cancel --now must succeed");
 
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    until_quiet().await;
     assert_eq!(
         foundry_sdk::files::read(&ledger).unwrap(),
         before,
@@ -609,7 +600,7 @@ async fn a_cancellation_whose_trace_matches_no_running_item_changes_nothing() {
 
 /// Cancelling an already-cancelled campaign is a no-op that emits no
 /// `CampaignCancelled` at all, so nothing settles a second time.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn an_already_cancelled_campaign_changes_no_item() {
     let mut harness = make_harness(None);
     seed_campaign(&harness.campaigns_path, CampaignStatus::Cancelled);
@@ -627,7 +618,7 @@ async fn an_already_cancelled_campaign_changes_no_item() {
     assert_eq!(response.campaign.expect("detail").status, "cancelled");
     assert!(response.event_id.is_empty(), "a no-op emits no terminal event");
 
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    until_quiet().await;
     assert_eq!(
         foundry_sdk::files::read(&ledger).unwrap(),
         before,
@@ -644,7 +635,7 @@ async fn an_already_cancelled_campaign_changes_no_item() {
 /// The ledger is bookkeeping beside the cancellation, never a precondition for
 /// it: an unwritable ledger path still cancels the campaign and still emits
 /// `CampaignCancelled`.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn an_unwritable_ledger_never_fails_the_cancellation() {
     let unwritable = foundry_sdk::test_support::MemoryDir::new();
     // A directory where the ledger file should be: neither readable as JSON nor
@@ -667,6 +658,7 @@ async fn an_unwritable_ledger_never_fails_the_cancellation() {
     assert_eq!(response.campaign.expect("detail").status, "cancelled");
     assert!(!response.event_id.is_empty(), "CampaignCancelled is still emitted");
 
+    until_quiet().await;
     let store = CampaignStore::load(&harness.campaigns_path).expect("load store");
     assert_eq!(store.find(CAMPAIGN).expect("campaign").status, CampaignStatus::Cancelled);
     assert!(
@@ -678,7 +670,7 @@ async fn an_unwritable_ledger_never_fails_the_cancellation() {
 /// A queued cycle the cancellation withdraws never runs, so its completion
 /// never releases the initiative admission reservation it held. The
 /// cancellation releases it in the same campaign store save.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn a_withdrawn_cycle_releases_its_initiative_reservation() {
     let harness = make_harness(None);
     seed_campaign(&harness.campaigns_path, CampaignStatus::Active);
