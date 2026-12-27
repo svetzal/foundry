@@ -20,7 +20,7 @@ compatibility:
   Requires foundryd daemon running locally (Rust binary, gRPC on
   127.0.0.1:50051)
 metadata:
-  version: "0.71.0"
+  version: "0.71.1"
   author: Stacey Vetzal
 ---
 
@@ -1163,7 +1163,9 @@ Changed scope raises an owner question. Withdrawal cancels affected work,
 even after reintroduction. Advance to check now. Retire superseded work
 before deriving a replacement. Completion leaves the draft untouched.
 Check the original publication for automatic progress and outcome reports.
-A cancelled initiative reports failed. For unconfirmed delivery check the
+A blocked report can mean a pending recovery or a failed or rejected
+assessment. Check the initiative, its campaigns and the work ledger for
+the reason before retrying. A cancelled initiative reports failed. For unconfirmed delivery check the
 Tracker access of the source repository. The daemon retries every minute.
 
 To link screenshots, add `--journey-execution-id <uuid>` to `initiative complete`.

@@ -643,8 +643,12 @@ working screenplay open.
 
 Open the original publication in Tracker. Foundry reports the interaction
 ID and current progress there. Staged and active work appear as running.
-An owner question or a pending outcome review appears as blocked. A
-cancelled attempt appears as failed. A completed initiative appears as
+Tracker shows blocked when an owner question, outcome review or recovery
+is pending. Check both the initiative and its campaigns for recovery
+records. A failed or rejected assessment also appears as blocked until
+Foundry queues a new attempt for the initiative or a member campaign.
+An outstanding recovery still takes precedence over a retry. Tracker
+omits private error messages. A cancelled initiative appears as failed. A completed initiative appears as
 completed. That status describes the initiative. Check deployment and
 journey evidence separately before drawing conclusions about production.
 

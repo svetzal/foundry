@@ -7,8 +7,13 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.71.1] - 2026-12-27
+
 ### Fixed
 
+- Tracker shows blocked when an initiative or member campaign needs
+  recovery, or when the latest assessment failed or was rejected.
+  Reports keep internal errors private and reflect subsequent retries.
 - The test suite no longer fails when the host's disk is nearly full.
 
 ## [0.71.0] - 2026-12-25

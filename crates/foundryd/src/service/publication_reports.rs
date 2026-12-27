@@ -12,6 +12,7 @@ use foundry_sdk::{
         Initiative,
         derive::{PublicationRef, derive_from_projection},
     },
+    work_item::WorkItemStore,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -25,6 +26,7 @@ use tokio::{
 impl super::FoundryService {
     pub fn start_publication_reports(&self) {
         let path = self.campaigns_path.clone();
+        let ledger_path = self.work_items_path.clone();
         let mut events = self.ctx.event_tx.subscribe();
         tokio::spawn(async move {
             let mut retry = interval(Duration::from_secs(60));
@@ -38,11 +40,11 @@ impl super::FoundryService {
                         Ok(event) if matches!(event.event_type,EventType::InitiativeAdded |
                             EventType::InitiativeDecided | EventType::InitiativeCompleted |
                             EventType::InitiativeCancelled | EventType::InitiativeSteered |
-                            EventType::FindingRecorded | EventType::InitiativeOwnerActionRecorded) => (),
+                            EventType::WorkItemSettled | EventType::FindingRecorded | EventType::InitiativeOwnerActionRecorded) => (),
                         Ok(_) => continue,
                     },
                 }
-                if let Err(error) = publish(&path).await {
+                if let Err(error) = publish(&path, &ledger_path).await {
                     tracing::warn!(%error,"could not load publication work");
                 }
             }
@@ -76,13 +78,17 @@ impl Delivery {
     }
 }
 
-async fn publish(path: &Path) -> Result<()> {
+async fn publish(path: &Path, ledger_path: &Path) -> Result<()> {
     let store = CampaignStore::load(path)?;
+    if !store.initiatives.iter().any(|i| i.derive_source.is_some()) {
+        return Ok(());
+    }
+    let ledger = WorkItemStore::load(ledger_path)?;
     for initiative in &store.initiatives {
         if let Some(source) = &initiative.derive_source
             && let Ok(Some(pin)) = PublicationRef::parse(&source.from)
             && let Err(error) =
-                deliver(path, &store, initiative, &pin, Path::new(&source.repo)).await
+                deliver(path, &store, &ledger, initiative, &pin, Path::new(&source.repo)).await
         {
             tracing::warn!(initiative=%initiative.name,%error,"Tracker report unconfirmed; will retry");
         }
@@ -93,12 +99,13 @@ async fn publish(path: &Path) -> Result<()> {
 async fn deliver(
     path: &Path,
     store: &CampaignStore,
+    ledger: &WorkItemStore,
     initiative: &Initiative,
     pin: &PublicationRef<'_>,
     repo: &Path,
 ) -> Result<()> {
     let findings = store.list_findings(&initiative.name)?;
-    let (status, summary, revision) = summary::describe(initiative, &findings);
+    let (status, summary, revision) = summary::describe(initiative, &findings, store, ledger);
     let identity =
         serde_json::to_vec(&(&initiative.name, &initiative.derive_source, initiative.created_at))?;
     let digest = Sha256::digest(identity);
