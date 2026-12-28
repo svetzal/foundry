@@ -15,14 +15,15 @@ use foundry_sdk::campaign::{
 use foundry_sdk::registry::Registry;
 use foundry_sdk::time::UtcDateTime;
 
-use crate::daemon::{connect_daemon_required, status_to_anyhow};
+use crate::daemon::{DaemonTransport, connect_daemon_required, status_to_anyhow};
+use crate::proto::foundry_client::FoundryClient;
 use crate::proto::{
     AddCampaignRequest, AdvanceCampaignRequest, CancelCampaignRequest, CompleteCampaignRequest,
     DecideCampaignRequest, EditCampaignRequest, GetCampaignRequest, GetWorkItemRequest,
     ListCampaignsRequest, PauseCampaignRequest, ResumeCampaignRequest, WatchRequest,
 };
 use crate::render;
-use crate::workflow_commands::WorkflowRunner;
+use crate::workflow_commands::show_trace;
 
 pub async fn add(
     store_path: &Path,
@@ -60,10 +61,16 @@ pub async fn add_and_render(
 
     let mut client =
         connect_daemon_required(addr, &campaign_offline_hint("add <definition.json>")).await?;
+    add_with(&mut client, content).await
+}
+
+/// Add the campaign `definition_json` defines, through the daemon behind `client`.
+pub async fn add_with<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    definition_json: String,
+) -> Result<String> {
     let response = client
-        .add_campaign(AddCampaignRequest {
-            definition_json: content,
-        })
+        .add_campaign(AddCampaignRequest { definition_json })
         .await
         .map_err(status_to_anyhow)?
         .into_inner();
@@ -108,10 +115,20 @@ pub async fn edit_and_render(
         &campaign_offline_hint(&format!("edit {name} --done-evidence <file> --reason <text>")),
     )
     .await?;
+    edit_with(&mut client, name, content, reason).await
+}
+
+/// Replace a campaign's done evidence through the daemon behind `client`.
+pub async fn edit_with<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    name: &str,
+    done_evidence_json: String,
+    reason: &str,
+) -> Result<String> {
     let response = client
         .edit_campaign(EditCampaignRequest {
             name: name.to_string(),
-            done_evidence_json: content,
+            done_evidence_json,
             reason: reason.to_string(),
         })
         .await
@@ -144,31 +161,44 @@ pub async fn edit(
 }
 
 pub async fn list(store_path: &Path, addr: &str, offline: bool) -> Result<()> {
-    if offline {
-        let store = CampaignStore::load(store_path)?;
-        if store.campaigns.is_empty() {
-            println!("No campaigns configured.");
-        } else {
-            print!("{}", render::campaign::campaign_table(&store.campaigns));
-        }
-        return Ok(());
-    }
+    let text = if offline {
+        list_offline(store_path)?
+    } else {
+        let mut client = connect_daemon_required(addr, &campaign_offline_hint("list")).await?;
+        list_with(&mut client).await?
+    };
+    print!("{text}");
+    Ok(())
+}
 
-    let mut client = connect_daemon_required(addr, &campaign_offline_hint("list")).await?;
-    let response = client
+/// The campaigns of the daemon behind `client`.
+pub async fn list_with<T: DaemonTransport>(client: &mut FoundryClient<T>) -> Result<String> {
+    let campaigns = client
         .list_campaigns(ListCampaignsRequest {
             project: String::new(),
         })
         .await
         .map_err(status_to_anyhow)?
-        .into_inner();
-    if response.campaigns.is_empty() {
-        println!("No campaigns configured.");
+        .into_inner()
+        .campaigns;
+    Ok(if campaigns.is_empty() {
+        NO_CAMPAIGNS.to_string()
     } else {
-        print!("{}", render::campaign::campaign_table_proto(&response.campaigns));
-    }
-    Ok(())
+        render::campaign::campaign_table_proto(&campaigns)
+    })
 }
+
+/// The campaigns in the store at `store_path`.
+pub fn list_offline(store_path: &Path) -> Result<String> {
+    let campaigns = CampaignStore::load(store_path)?.campaigns;
+    Ok(if campaigns.is_empty() {
+        NO_CAMPAIGNS.to_string()
+    } else {
+        render::campaign::campaign_table(&campaigns)
+    })
+}
+
+const NO_CAMPAIGNS: &str = "No campaigns configured.\n";
 
 /// Show one campaign, then its cycles as the work-item ledger records them.
 ///
@@ -188,48 +218,78 @@ pub async fn show(
     name: &str,
     json: bool,
 ) -> Result<()> {
-    let cycles = crate::queue_commands::SourceFilter::campaign(name);
-    let (detail, items) = if offline {
-        let mut store = CampaignStore::load(paths.campaigns)?;
-        foundry_sdk::campaign::escalation::resolve_open_escalations(
-            &mut store.campaigns,
-            paths.events_dir,
-        )
-        .context("could not read campaign escalations from the event log")?;
-        let campaign =
-            store.find(name).ok_or_else(|| anyhow::anyhow!("campaign '{name}' not found"))?;
-        let items = crate::queue_commands::load_offline_selected(paths.work_items, Some(&cycles))?;
-        (detail_to_proto(campaign), items)
+    let text = if offline {
+        show_offline(paths, name, json)?
     } else {
         let mut client =
             connect_daemon_required(addr, &campaign_offline_hint(&format!("show {name}"))).await?;
-        let detail = client
-            .get_campaign(GetCampaignRequest {
-                name: name.to_string(),
-            })
-            .await
-            .map_err(status_to_anyhow)?
-            .into_inner()
-            .campaign
-            .ok_or_else(|| anyhow::anyhow!("daemon returned no campaign in GetCampaignResponse"))?;
-        let items = client
-            .list_work_items(crate::queue_commands::list_request(Some(&cycles)))
-            .await
-            .map_err(status_to_anyhow)?
-            .into_inner()
-            .items;
-        (detail, items)
+        show_with(&mut client, name, json).await?
     };
-    if json {
-        print!("{}", render::campaign::campaign_show_json(&detail, &items));
-    } else {
-        print!(
-            "{}\n{}",
-            render::campaign::campaign_detail_proto(&detail),
-            render::campaign::campaign_cycles(&items)
-        );
-    }
+    print!("{text}");
     Ok(())
+}
+
+/// One campaign and its cycles, as the daemon behind `client` holds them.
+pub async fn show_with<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    name: &str,
+    json: bool,
+) -> Result<String> {
+    let cycles = crate::queue_commands::SourceFilter::campaign(name);
+    let detail = get_campaign(client, name).await?;
+    let items = client
+        .list_work_items(crate::queue_commands::list_request(Some(&cycles)))
+        .await
+        .map_err(status_to_anyhow)?
+        .into_inner()
+        .items;
+    Ok(show_text(&detail, &items, json))
+}
+
+/// One campaign and its cycles, read from the client-side files in `paths`.
+pub fn show_offline(paths: ShowPaths<'_>, name: &str, json: bool) -> Result<String> {
+    let cycles = crate::queue_commands::SourceFilter::campaign(name);
+    let mut store = CampaignStore::load(paths.campaigns)?;
+    foundry_sdk::campaign::escalation::resolve_open_escalations(
+        &mut store.campaigns,
+        paths.events_dir,
+    )
+    .context("could not read campaign escalations from the event log")?;
+    let campaign =
+        store.find(name).ok_or_else(|| anyhow::anyhow!("campaign '{name}' not found"))?;
+    let items = crate::queue_commands::load_offline_selected(paths.work_items, Some(&cycles))?;
+    Ok(show_text(&detail_to_proto(campaign), &items, json))
+}
+
+fn show_text(
+    detail: &crate::proto::CampaignDetail,
+    items: &[crate::proto::WorkItem],
+    json: bool,
+) -> String {
+    if json {
+        render::campaign::campaign_show_json(detail, items)
+    } else {
+        format!(
+            "{}\n{}",
+            render::campaign::campaign_detail_proto(detail),
+            render::campaign::campaign_cycles(items)
+        )
+    }
+}
+
+async fn get_campaign<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    name: &str,
+) -> Result<crate::proto::CampaignDetail> {
+    client
+        .get_campaign(GetCampaignRequest {
+            name: name.to_string(),
+        })
+        .await
+        .map_err(status_to_anyhow)?
+        .into_inner()
+        .campaign
+        .ok_or_else(|| anyhow::anyhow!("daemon returned no campaign in GetCampaignResponse"))
 }
 
 /// The client-side files `campaign show --offline` reads.
@@ -361,6 +421,14 @@ pub async fn pause_and_render(
 
     let mut client =
         connect_daemon_required(addr, &campaign_offline_hint(&format!("pause {name}"))).await?;
+    pause_with(&mut client, name).await
+}
+
+/// Pause a campaign through the daemon behind `client`.
+pub async fn pause_with<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    name: &str,
+) -> Result<String> {
     let detail = client
         .pause_campaign(PauseCampaignRequest {
             name: name.to_string(),
@@ -393,6 +461,16 @@ pub async fn decide_and_render(
 
     let mut client =
         connect_daemon_required(addr, &campaign_offline_hint(&format!("decide {name}"))).await?;
+    decide_with(&mut client, name, decision, add_cycles).await
+}
+
+/// Record an owner decision through the daemon behind `client`.
+pub async fn decide_with<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    name: &str,
+    decision: &str,
+    add_cycles: u64,
+) -> Result<String> {
     let detail = client
         .decide_campaign(DecideCampaignRequest {
             name: name.to_string(),
@@ -437,6 +515,15 @@ pub async fn complete_and_render(
 
     let mut client =
         connect_daemon_required(addr, &campaign_offline_hint(&format!("complete {name}"))).await?;
+    complete_with(&mut client, name, reason).await
+}
+
+/// Complete a campaign through the daemon behind `client`.
+pub async fn complete_with<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    name: &str,
+    reason: &str,
+) -> Result<String> {
     let detail = client
         .complete_campaign(CompleteCampaignRequest {
             name: name.to_string(),
@@ -528,22 +615,26 @@ pub async fn cancel_and_render(
 
     let mut client =
         connect_daemon_required(addr, &campaign_offline_hint(&format!("cancel {name}"))).await?;
+    let origin = crate::origin::local_operator_origin(None);
+    cancel_with(&mut client, name, reason, terminate_now, discard_work, origin).await
+}
+
+/// Cancel a campaign through the daemon behind `client`. With `terminate_now`,
+/// wait for the aborted cycle to settle and say what became of it.
+pub async fn cancel_with<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    name: &str,
+    reason: &str,
+    terminate_now: bool,
+    discard_work: bool,
+    operator_origin: String,
+) -> Result<String> {
     // The aborted cycle's disposal settles its item after the RPC returns, so
     // `--now` watches for that settlement. The watch opens before the cancel
     // so the settlement cannot slip past between the two.
     let mut settlements = if terminate_now {
-        let project = client
-            .get_campaign(GetCampaignRequest {
-                name: name.to_string(),
-            })
-            .await
-            .map_err(status_to_anyhow)?
-            .into_inner()
-            .campaign
-            .ok_or_else(|| anyhow::anyhow!("daemon returned no campaign in GetCampaignResponse"))?
-            .project;
-        let mut watch_client = crate::daemon::connect(addr).await?;
-        Some(watch_client.watch(WatchRequest { project }).await?.into_inner())
+        let project = get_campaign(client, name).await?.project;
+        Some(client.watch(WatchRequest { project }).await?.into_inner())
     } else {
         None
     };
@@ -553,7 +644,7 @@ pub async fn cancel_and_render(
             reason: reason.to_string(),
             terminate_now,
             discard_work,
-            operator_origin: crate::origin::local_operator_origin(None),
+            operator_origin,
         })
         .await
         .map_err(status_to_anyhow)?
@@ -653,6 +744,15 @@ pub async fn resume_and_render(
 
     let mut client =
         connect_daemon_required(addr, &campaign_offline_hint(&format!("resume {name}"))).await?;
+    resume_with(&mut client, name, add_cycles).await
+}
+
+/// Resume a campaign through the daemon behind `client`.
+pub async fn resume_with<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    name: &str,
+    add_cycles: u64,
+) -> Result<String> {
     let detail = client
         .resume_campaign(ResumeCampaignRequest {
             name: name.to_string(),
@@ -678,15 +778,6 @@ pub async fn resume(
     Ok(())
 }
 
-/// The `AdvanceCampaign` request for one manual advance, carrying the operator
-/// context this client can state.
-fn advance_request(name: &str, origin: Option<&str>) -> AdvanceCampaignRequest {
-    AdvanceCampaignRequest {
-        name: name.to_string(),
-        operator_origin: crate::origin::local_operator_origin(origin),
-    }
-}
-
 pub async fn advance(
     addr: &str,
     store_path: &Path,
@@ -695,75 +786,79 @@ pub async fn advance(
     origin: Option<&str>,
 ) -> Result<()> {
     if offline {
-        let store = CampaignStore::load(store_path)?;
-        let campaign =
-            store.find(name).ok_or_else(|| anyhow::anyhow!("campaign '{name}' not found"))?;
-        // The SDK owns *which statuses may advance*; the CLI owns *what to
-        // tell the operator next*. An `Ok` here means the daemon would accept
-        // the advance, so offline still can't do it — there is no formation
-        // loop without a running daemon.
-        if campaign.check_advanceable().is_ok() {
-            bail!(
-                "`foundry campaign advance` requires a running daemon; rerun without `--offline` once foundryd is available"
-            );
-        }
-        match campaign.status {
-            // The owner options carry the transition rules, including the
-            // `--add-cycles` a spent budget needs, so the hint cannot drift.
-            CampaignStatus::Paused | CampaignStatus::Escalated => bail!(
-                "campaign '{name}' is {}; an owner must act before it can advance:\n{}",
-                campaign.status,
-                campaign
-                    .owner_options()
-                    .iter()
-                    .map(|option| format!("  {}  ({})", option.command, option.effect))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            ),
-            CampaignStatus::Completed => bail!("campaign '{name}' is already completed"),
-            CampaignStatus::Cancelled => bail!(
-                "campaign '{name}' was cancelled; cancellation is terminal, so there is nothing to advance"
-            ),
-            CampaignStatus::Active | CampaignStatus::Staged => {
-                unreachable!("check_advanceable() already returned Ok for these statuses above")
-            }
-        }
+        return Err(advance_offline_refusal(store_path, name)?);
     }
 
     let mut client =
         connect_daemon_required(addr, &campaign_offline_hint(&format!("advance {name}"))).await?;
-    let project = client
-        .get_campaign(GetCampaignRequest {
-            name: name.to_string(),
-        })
-        .await
-        .map_err(status_to_anyhow)?
-        .into_inner()
-        .campaign
-        .ok_or_else(|| anyhow::anyhow!("daemon returned no campaign in GetCampaignResponse"))?
-        .project;
+    let origin = crate::origin::local_operator_origin(origin);
+    advance_with(&mut client, name, origin, &mut |text| print!("{text}")).await
+}
 
-    let mut watch_client = crate::daemon::connect(addr).await?;
-    let mut stream = watch_client
-        .watch(WatchRequest {
-            project: project.clone(),
-        })
-        .await?
-        .into_inner();
+/// Why `campaign advance --offline` cannot advance `name`, and what the owner
+/// can do about it.
+fn advance_offline_refusal(store_path: &Path, name: &str) -> Result<anyhow::Error> {
+    let store = CampaignStore::load(store_path)?;
+    let campaign =
+        store.find(name).ok_or_else(|| anyhow::anyhow!("campaign '{name}' not found"))?;
+    // The SDK owns *which statuses may advance*; the CLI owns *what to
+    // tell the operator next*. An `Ok` here means the daemon would accept
+    // the advance, so offline still can't do it — there is no formation
+    // loop without a running daemon.
+    if campaign.check_advanceable().is_ok() {
+        return Ok(anyhow::anyhow!(
+            "`foundry campaign advance` requires a running daemon; rerun without `--offline` once foundryd is available"
+        ));
+    }
+    Ok(match campaign.status {
+        // The owner options carry the transition rules, including the
+        // `--add-cycles` a spent budget needs, so the hint cannot drift.
+        CampaignStatus::Paused | CampaignStatus::Escalated => anyhow::anyhow!(
+            "campaign '{name}' is {}; an owner must act before it can advance:\n{}",
+            campaign.status,
+            campaign
+                .owner_options()
+                .iter()
+                .map(|option| format!("  {}  ({})", option.command, option.effect))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ),
+        CampaignStatus::Completed => anyhow::anyhow!("campaign '{name}' is already completed"),
+        CampaignStatus::Cancelled => anyhow::anyhow!(
+            "campaign '{name}' was cancelled; cancellation is terminal, so there is nothing to advance"
+        ),
+        CampaignStatus::Active | CampaignStatus::Staged => {
+            unreachable!("check_advanceable() already returned Ok for these statuses above")
+        }
+    })
+}
+
+/// Advance a campaign through the daemon behind `client`, giving `out` each
+/// event of the advance as it arrives and then its trace.
+pub async fn advance_with<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    name: &str,
+    operator_origin: String,
+    out: &mut dyn FnMut(&str),
+) -> Result<()> {
+    let project = get_campaign(client, name).await?.project;
+    let mut stream = client.watch(WatchRequest { project }).await?.into_inner();
 
     let response = client
-        .advance_campaign(advance_request(name, origin))
+        .advance_campaign(AdvanceCampaignRequest {
+            name: name.to_string(),
+            operator_origin,
+        })
         .await
         .map_err(status_to_anyhow)?
         .into_inner();
     if let Some(in_flight) = &response.in_flight {
         // A no-op: the work in flight belongs to someone else's advance, so
         // there is no completion of ours to wait for.
-        print!("{}", render::campaign::advance_in_flight(name, in_flight));
+        out(&render::campaign::advance_in_flight(name, in_flight));
         return Ok(());
     }
-    println!("Event: {}", response.event_id);
-    println!();
+    out(&format!("Event: {}\n\n", response.event_id));
 
     // The stream carries every workflow on the project, including other
     // campaigns' formations; follow only this advance's trace.
@@ -778,13 +873,13 @@ pub async fn advance(
         if step == AdvanceWatchStep::Stopped {
             bail!("campaign advance stopped: {}", event.payload_json);
         }
-        print!("{}", render::workflow::watch_event_line(&event));
+        out(&render::workflow::watch_event_line(&event));
         if step == AdvanceWatchStep::Done {
             break;
         }
     }
 
-    WorkflowRunner::new(addr, &project).show_trace(&response.event_id).await
+    show_trace(client, &response.event_id, out).await
 }
 
 /// What one watched event means for `campaign advance`.
@@ -875,16 +970,27 @@ fn validate_context_path(campaign: &Campaign, repo: &Path, context_path: &str) -
     let canonical = candidate.resolved().with_context(|| {
         format!("campaign '{}' context path is unreadable: {}", campaign.name, context_path)
     })?;
-    if !canonical.starts_with(repo) {
-        bail!(
-            "campaign '{}' context path escapes project checkout: {}",
-            campaign.name,
-            context_path
-        );
-    }
+    ensure_inside_checkout(campaign, repo, context_path, &canonical)?;
     if !canonical.is_present_file() {
         bail!("campaign '{}' context path must be a file: {}", campaign.name, context_path);
     }
+    Ok(())
+}
+
+/// Refuse a context path whose links lead out of the checkout: `canonical` is
+/// where `context_path` really is, and `repo` where the checkout really is.
+fn ensure_inside_checkout(
+    campaign: &Campaign,
+    repo: &Path,
+    context_path: &str,
+    canonical: &Path,
+) -> Result<()> {
+    anyhow::ensure!(
+        canonical.starts_with(repo),
+        "campaign '{}' context path escapes project checkout: {}",
+        campaign.name,
+        context_path
+    );
     Ok(())
 }
 
@@ -986,28 +1092,47 @@ fn campaign_offline_hint(command_suffix: &str) -> String {
 
 /// Read campaign accounting from the daemon, or explicit offline logs.
 pub async fn report(store: &Path, addr: &str, offline: bool, name: &str, json: bool) -> Result<()> {
-    let report: foundry_sdk::campaign::report::CampaignReport = if offline {
-        let store = CampaignStore::load(store)?;
-        let campaign = store.find(name).context("campaign not found")?;
-        foundry_sdk::campaign::report::read_report(campaign, &foundry_sdk::paths::events_dir())?
+    let text = if offline {
+        report_offline(store, &foundry_sdk::paths::events_dir(), name, json)?
     } else {
-        let mut client =
-            connect_daemon_required(addr, &campaign_offline_hint(&format!("report {name}")))
-                .await?;
-        let response = client
-            .get_campaign_report(GetCampaignRequest { name: name.into() })
-            .await
-            .map_err(status_to_anyhow)?
-            .into_inner();
-        serde_json::from_str(&response.report_json)?
+        let hint = campaign_offline_hint(&format!("report {name}"));
+        let mut client = connect_daemon_required(addr, &hint).await?;
+        report_with(&mut client, name, json).await?
     };
-    let output = if json {
-        format!("{}\n", serde_json::to_string_pretty(&report)?)
-    } else {
-        render::campaign::report(&report)
-    };
-    print!("{output}");
+    print!("{text}");
     Ok(())
+}
+
+/// Campaign accounting as the daemon behind `client` reports it.
+pub async fn report_with<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    name: &str,
+    json: bool,
+) -> Result<String> {
+    let response = client
+        .get_campaign_report(GetCampaignRequest { name: name.into() })
+        .await
+        .map_err(status_to_anyhow)?
+        .into_inner();
+    report_text(&serde_json::from_str(&response.report_json)?, json)
+}
+
+/// Campaign accounting from the store and the event log under `events_dir`.
+pub fn report_offline(store: &Path, events_dir: &Path, name: &str, json: bool) -> Result<String> {
+    let store = CampaignStore::load(store)?;
+    let campaign = store.find(name).context("campaign not found")?;
+    report_text(&foundry_sdk::campaign::report::read_report(campaign, events_dir)?, json)
+}
+
+fn report_text(
+    report: &foundry_sdk::campaign::report::CampaignReport,
+    json: bool,
+) -> Result<String> {
+    Ok(if json {
+        format!("{}\n", serde_json::to_string_pretty(report)?)
+    } else {
+        render::campaign::report(report)
+    })
 }
 
 #[cfg(test)]
@@ -1632,41 +1757,55 @@ mod tests {
         assert!(!store.present());
     }
 
+    const STORE_WITH_ONE_CAMPAIGN: &str = concat!(
+        "{\n",
+        "  \"version\": 1,\n",
+        "  \"campaigns\": [\n",
+        "    {\n",
+        "      \"name\": \"existing\",\n",
+        "      \"project\": \"p\",\n",
+        "      \"mission\": \"keep\",\n",
+        "      \"done_evidence\": [\n",
+        "        {\n",
+        "          \"kind\": \"review\",\n",
+        "          \"statement\": \"kept\"\n",
+        "        }\n",
+        "      ]\n",
+        "    }\n",
+        "  ]\n",
+        "}\n"
+    );
+
+    /// Add a campaign with `context_path` over a store in `dir` that already
+    /// holds one; the refusal must leave that store's bytes alone.
+    async fn refused_context_path(dir: &Path, context_path: &str) -> String {
+        let store = dir.join("campaigns.json");
+        foundry_sdk::files::write(&store, STORE_WITH_ONE_CAMPAIGN).unwrap();
+        let registry_path = write_registry(dir, "p", &dir.join("repo"));
+        let definition = serde_json::json!({
+            "name": "c", "project": "p", "mission": "ship",
+            "context_paths": [context_path],
+            "done_evidence": [{"kind": "review", "statement": "shipped"}],
+        });
+        let file = write_campaign_file(dir, &definition.to_string());
+
+        let err = add(&store, &registry_path, "http://127.0.0.1:0", true, &file)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            foundry_sdk::files::read(&store).unwrap(),
+            STORE_WITH_ONE_CAMPAIGN.as_bytes(),
+            "{context_path}"
+        );
+        err.to_string()
+    }
+
     #[tokio::test]
     async fn add_rejects_invalid_context_paths_without_mutating_existing_store() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = dir.path().join("campaigns.json");
-        let repo = dir.path().join("repo");
-        foundry_sdk::files::create_dir(&repo).unwrap();
-        let registry_path = write_registry(dir.path(), "p", &repo);
-        let outside_file = dir.path().join("outside.md");
-        foundry_sdk::files::write(&outside_file, "outside").unwrap();
-        let linked_escape = repo.join("linked-outside.md");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside_file, &linked_escape).unwrap();
-        #[cfg(windows)]
-        std::os::windows::fs::symlink_file(&outside_file, &linked_escape).unwrap();
-        let original = concat!(
-            "{\n",
-            "  \"version\": 1,\n",
-            "  \"campaigns\": [\n",
-            "    {\n",
-            "      \"name\": \"existing\",\n",
-            "      \"project\": \"p\",\n",
-            "      \"mission\": \"keep\",\n",
-            "      \"done_evidence\": [\n",
-            "        {\n",
-            "          \"kind\": \"review\",\n",
-            "          \"statement\": \"kept\"\n",
-            "        }\n",
-            "      ]\n",
-            "    }\n",
-            "  ]\n",
-            "}\n"
-        );
-        foundry_sdk::files::write(&store, original).unwrap();
-
-        let cases = [
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        foundry_sdk::files::create_dir(dir.path().join("repo")).unwrap();
+        for (context_path, expected_error) in [
             ("missing.md", "campaign 'c' context path missing: missing.md"),
             (
                 "/tmp/absolute.md",
@@ -1676,27 +1815,50 @@ mod tests {
                 "../parent.md",
                 "campaign 'c' context path must not traverse parent directories: ../parent.md",
             ),
-            (
-                "linked-outside.md",
-                "campaign 'c' context path escapes project checkout: linked-outside.md",
-            ),
-        ];
-
-        for (context_path, expected_error) in cases {
-            let file = write_campaign_file(
-                dir.path(),
-                &format!(
-                    "{{\n  \"name\":\"c\",\n  \"project\":\"p\",\n  \"mission\":\"ship\",\n  \"context_paths\":[\"{context_path}\"],\n  \"done_evidence\":[{{\"kind\":\"review\",\"statement\":\"shipped\"}}]\n}}"
-                ),
-            );
-
-            let err = add(&store, &registry_path, "http://127.0.0.1:0", true, &file)
-                .await
-                .unwrap_err();
-
-            assert_eq!(err.to_string(), expected_error);
-            assert_eq!(foundry_sdk::files::read(&store).unwrap(), original.as_bytes());
+        ] {
+            assert_eq!(refused_context_path(dir.path(), context_path).await, expected_error);
         }
+    }
+
+    #[test]
+    fn a_context_path_that_is_really_outside_the_checkout_is_refused() {
+        let campaign = escalated_campaign_for_offline_decide();
+        let decide = |canonical: &str| {
+            ensure_inside_checkout(
+                &campaign,
+                Path::new("/work/repo"),
+                "linked.md",
+                Path::new(canonical),
+            )
+            .map_err(|error| error.to_string())
+        };
+        assert_eq!(decide("/work/repo/docs/linked.md"), Ok(()));
+        for outside in ["/work/outside.md", "/work/repo-other/linked.md"] {
+            assert_eq!(
+                decide(outside),
+                Err("campaign 'c' context path escapes project checkout: linked.md".to_string()),
+                "{outside}"
+            );
+        }
+    }
+
+    /// Only a real file system can show that a link is resolved before the
+    /// decision above is made.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "integration: a real file system with symbolic links"]
+    async fn add_rejects_a_context_path_linked_out_of_the_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let outside = dir.path().join("outside.md");
+        std::fs::write(&outside, "outside").unwrap();
+        std::os::unix::fs::symlink(&outside, repo.join("linked-outside.md")).unwrap();
+
+        assert_eq!(
+            refused_context_path(dir.path(), "linked-outside.md").await,
+            "campaign 'c' context path escapes project checkout: linked-outside.md"
+        );
     }
 
     #[tokio::test]
@@ -1891,8 +2053,6 @@ mod tests {
         );
     }
 
-    // -- operator origin on `foundry campaign advance` --
-
     /// `--offline` edit applies the same transition as the daemon, renders
     /// the amendment, and says the gates were not probed instead of
     /// pretending they passed.
@@ -1958,23 +2118,6 @@ mod tests {
         assert_eq!(foundry_sdk::files::read(&store).unwrap(), before);
     }
 
-    #[test]
-    fn advance_request_carries_the_hostname_and_the_origin_text_verbatim() {
-        let request = super::advance_request("tidy-cli", Some("kicked off by hand"));
-
-        assert_eq!(request.name, "tidy-cli");
-        assert!(
-            request.operator_origin.starts_with("host "),
-            "expected a hostname, got {:?}",
-            request.operator_origin
-        );
-        assert!(
-            request.operator_origin.ends_with(": kicked off by hand"),
-            "expected the origin text verbatim, got {:?}",
-            request.operator_origin
-        );
-    }
-
     fn watched(event_type: &str, trace: &str) -> crate::proto::WatchResponse {
         crate::proto::WatchResponse {
             event_id: "evt_x".to_string(),
@@ -2032,13 +2175,5 @@ mod tests {
             advance_watch_step(Some("mine"), &watched("agent_session_started", "mine")),
             Some(AdvanceWatchStep::Progress)
         );
-    }
-
-    #[test]
-    fn advance_request_without_origin_text_still_states_the_host() {
-        let request = super::advance_request("tidy-cli", None);
-
-        assert!(request.operator_origin.starts_with("host "));
-        assert!(!request.operator_origin.contains(':'));
     }
 }

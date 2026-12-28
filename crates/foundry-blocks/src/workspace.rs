@@ -444,6 +444,10 @@ pub(crate) async fn discard_workspace(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use crate::gateway::fakes::{FakeShellGateway, exited, printed};
+
     use super::*;
 
     #[test]
@@ -532,7 +536,7 @@ mod tests {
     async fn a_git_failure_with_flooded_stderr_keeps_its_final_lines() {
         let stderr = flooded_push_stderr();
         assert!(stderr.len() > 400_000, "fixture must match the incident's scale");
-        let shell = crate::gateway::fakes::FakeShellGateway::failure(stderr);
+        let shell = FakeShellGateway::failure(stderr);
 
         let error = checked(&*shell, Path::new("/repo"), &["push", "origin", "next"])
             .await
@@ -548,9 +552,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_git_failure_with_short_stderr_is_reported_whole() {
-        let shell = crate::gateway::fakes::FakeShellGateway::failure(
-            "error: failed to push some refs to 'origin'\n",
-        );
+        let shell = FakeShellGateway::failure("error: failed to push some refs to 'origin'\n");
 
         let error = checked(&*shell, Path::new("/repo"), &["push", "origin", "main"])
             .await
@@ -561,5 +563,170 @@ mod tests {
             error,
             "git push origin main failed (1): error: failed to push some refs to 'origin'"
         );
+    }
+
+    // --- what lands from .foundry -------------------------------------------
+
+    const ADD_ALL: &str = "add -A -- .";
+    const RESET_FOUNDRY: &str = "reset -q HEAD -- .foundry";
+    const LIST_DELETED: &str = "diff --name-only -z --diff-filter=D -- .foundry";
+    const COMMIT: &str = "commit -m feat(p): automated task";
+
+    /// Git in a worktree with changes. `deleted` is its `-z` list of tracked
+    /// `.foundry` files that are gone; `staged` is whether anything is left
+    /// in the index once `.foundry` is back at `HEAD`.
+    fn dirty_worktree(deleted: &'static str, staged: bool) -> Arc<FakeShellGateway> {
+        FakeShellGateway::answering(move |call| {
+            Ok(match call.args().as_slice() {
+                ["status", "--porcelain"] => printed(" M src/lib.rs\n?? .foundry/\n"),
+                ["add", "-A", "--", "."]
+                | ["reset", "-q", "HEAD", "--", ".foundry"]
+                | ["--literal-pathspecs", "rm", "--cached", "--quiet", "--", ..] => printed(""),
+                [
+                    "diff",
+                    "--name-only",
+                    "-z",
+                    "--diff-filter=D",
+                    "--",
+                    ".foundry",
+                ] => printed(deleted),
+                ["diff", "--cached", "--quiet"] => exited(i32::from(staged), ""),
+                ["commit", "-m", _] => printed("[main abc1234] committed\n"),
+                other => panic!("unexpected git {other:?}"),
+            })
+        })
+    }
+
+    fn sent(shell: &FakeShellGateway) -> Vec<String> {
+        shell.invocations().iter().map(|call| call.args.join(" ")).collect()
+    }
+
+    /// New and edited `.foundry` files never land, even when the agent staged
+    /// them: everything is staged, then `.foundry` in the index goes back to
+    /// `HEAD`. No command excludes `.foundry` by pathspec: once a repository
+    /// ignored it, `git add` with one exited 1 ("paths are ignored") and every
+    /// task failed at commit (Bedrock, 2026-10-11).
+    #[tokio::test]
+    async fn new_and_edited_dot_foundry_files_are_put_back_to_head_after_staging() {
+        let shell = dirty_worktree("", true);
+
+        stage_all_but_foundry_dir(&*shell, Path::new("/worktree")).await.unwrap();
+
+        assert_eq!(sent(&shell), [ADD_ALL, RESET_FOUNDRY, LIST_DELETED], "nothing is unstaged");
+    }
+
+    /// Deleting tracked `.foundry` content is how a task cleans legacy files
+    /// out of a project, so exactly those paths are staged again, whatever
+    /// characters their names hold.
+    #[tokio::test]
+    async fn deleted_tracked_dot_foundry_files_are_staged_as_deletions() {
+        let shell = dirty_worktree(".foundry/old.json\0.foundry/logs/a *\n[1].log\0", true);
+
+        stage_all_but_foundry_dir(&*shell, Path::new("/worktree")).await.unwrap();
+
+        let calls = shell.invocations();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(
+            calls[3].args,
+            [
+                "--literal-pathspecs",
+                "rm",
+                "--cached",
+                "--quiet",
+                "--",
+                ".foundry/old.json",
+                ".foundry/logs/a *\n[1].log",
+            ]
+        );
+    }
+
+    /// Staging that did not finish could leave `.foundry` content in the
+    /// index, so nothing is committed after it.
+    #[tokio::test]
+    async fn a_failed_staging_step_commits_nothing() {
+        for failing in [ADD_ALL, RESET_FOUNDRY, LIST_DELETED] {
+            let shell = FakeShellGateway::answering(move |call| {
+                Ok(match call.args.join(" ") {
+                    command if command == failing => exited(128, "fatal: index.lock exists\n"),
+                    command if command == "status --porcelain" => printed("?? new.txt\n"),
+                    _ => printed(""),
+                })
+            });
+
+            let error = commit_worktree(&*shell, Path::new("/worktree"), "p").await.unwrap_err();
+
+            assert!(error.to_string().contains(&format!("git {failing} failed (128)")), "{error}");
+            assert_eq!(sent(&shell).last().map(String::as_str), Some(failing));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_worktree_is_committed_only_when_something_outside_dot_foundry_is_staged() {
+        let changed = dirty_worktree("", true);
+        assert!(commit_worktree(&*changed, Path::new("/worktree"), "p").await.unwrap());
+        assert_eq!(sent(&changed).last().map(String::as_str), Some(COMMIT));
+
+        let only_foundry = dirty_worktree("", false);
+        assert!(!commit_worktree(&*only_foundry, Path::new("/worktree"), "p").await.unwrap());
+        assert!(!sent(&only_foundry).iter().any(|command| command.starts_with("commit")));
+
+        let clean = FakeShellGateway::success();
+        assert!(!commit_worktree(&*clean, Path::new("/worktree"), "p").await.unwrap());
+        assert_eq!(sent(&clean), ["status --porcelain"]);
+    }
+
+    /// Untracked and ignored files are listed alike (no `--exclude-standard`).
+    /// A nested repository (`path/`) is left out, as `git clean -f` leaves it.
+    #[tokio::test]
+    async fn unlanded_dot_foundry_files_are_the_untracked_and_the_edited_ones() {
+        let shell = FakeShellGateway::answering(|call| {
+            Ok(match call.args().as_slice() {
+                ["ls-files", "--others", "-z", "--", ".foundry"] => {
+                    printed(".foundry/logs/1 a.log\0.foundry/checkout/\0.foundry/result.json\0")
+                }
+                [
+                    "diff",
+                    "--name-only",
+                    "-z",
+                    "--no-renames",
+                    "--diff-filter=MT",
+                    "HEAD",
+                    "--",
+                    ".foundry",
+                ] => printed(".foundry/proof.json\0"),
+                other => panic!("unexpected git {other:?}"),
+            })
+        });
+
+        let unlanded = unlanded_foundry_files(&*shell, Path::new("/worktree")).await.unwrap();
+
+        assert_eq!(unlanded.untracked, [".foundry/logs/1 a.log", ".foundry/result.json"]);
+        assert_eq!(unlanded.modified, [".foundry/proof.json"]);
+    }
+
+    /// Edited tracked files go back to `HEAD` before everything else under
+    /// `.foundry` is removed, ignored files too, so Git will remove the worktree.
+    #[tokio::test]
+    async fn cleaning_dot_foundry_restores_edits_and_removes_the_rest() {
+        const CLEAN: &str = "clean -fdx -- .foundry";
+        let edited = UnlandedFoundryFiles {
+            untracked: vec![".foundry/new.log".to_string()],
+            modified: vec![".foundry/a.json".to_string(), ".foundry/b.json".to_string()],
+        };
+        let shell = FakeShellGateway::success();
+        clean_foundry_dir(&*shell, Path::new("/worktree"), &edited).await.unwrap();
+        assert_eq!(
+            sent(&shell),
+            [
+                "--literal-pathspecs checkout HEAD -- .foundry/a.json .foundry/b.json",
+                CLEAN
+            ]
+        );
+
+        let shell = FakeShellGateway::success();
+        clean_foundry_dir(&*shell, Path::new("/worktree"), &UnlandedFoundryFiles::default())
+            .await
+            .unwrap();
+        assert_eq!(sent(&shell), [CLEAN]);
     }
 }

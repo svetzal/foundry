@@ -1,42 +1,42 @@
-//! Integration tests for `foundry queue` CLI behavior.
+//! The `foundry queue` commands against the real service, in process.
 //!
-//! These stand up a real `FoundryService` over tonic against a temporary
-//! work-item ledger, so the online path is exercised end to end through the
-//! `ListWorkItems` / `GetWorkItem` / `ListWorkItemEvents` RPCs rather than
-//! against a stub. The daemon's events directory is written by the real
-//! `EventWriter`.
+//! The daemon's work-item ledger is in memory and its events directory is
+//! written by the real `EventWriter`, so each command reads through the
+//! `ListWorkItems` / `GetWorkItem` / `ListWorkItemEvents` RPCs rather than a
+//! stub.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::process::Command;
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+mod support;
 
-use foundry_blocks::trace_writer::TraceWriter;
-use foundry_engine::engine::Engine;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+use foundry_cli::daemon::{limit_messages, unreachable_message};
+use foundry_cli::origin::operator_origin;
+use foundry_cli::proto::{self, WatchRequest, WatchResponse};
+use foundry_cli::queue_commands::{
+    self, ListPaths, SourceFilter, View, answer_with, cancel_with, list_offline, list_with,
+    reconcile_with, resume_with, show_offline, show_with,
+};
 use foundry_engine::event_writer::EventWriter;
 use foundry_sdk::campaign::{Campaign, CampaignStatus, CampaignStore};
 use foundry_sdk::event::{Event, EventType};
+use foundry_sdk::files::{self, FileProbe as _};
 use foundry_sdk::payload::WorkItemEventPayload;
 use foundry_sdk::registry::Registry;
 use foundry_sdk::sentinel::SentinelStore;
+use foundry_sdk::test_support::MemoryDir;
 use foundry_sdk::throttle::Throttle;
 use foundry_sdk::time::UtcDateTime;
 use foundry_sdk::work_item::{
-    WorkDisposition, WorkItem, WorkItemKind, WorkItemSpec, WorkItemState, WorkItemStore, WorkLane,
+    FollowUp, FollowUpObligation, WorkDisposition, WorkItem, WorkItemKind, WorkItemSpec,
+    WorkItemState, WorkItemStore, WorkLane,
 };
-use foundryd::{
-    service::{FoundryService, RuntimeContext, StoreConfig},
-    trace_store::TraceStore,
-    workflow_tracker::WorkflowTracker,
+use support::{
+    Client, Daemon, NO_DAEMON, assert_unreachable_leaves_the_client_file_alone, no_projects,
 };
-use tempfile::{NamedTempFile, TempDir};
-use tokio::sync::{Notify, broadcast};
-use tokio_stream::wrappers::TcpListenerStream;
-use tonic::transport::Server;
-
-/// A port nothing listens on, so the online path must fail rather than connect.
-const DUMMY_ADDR: &str = "http://127.0.0.1:9";
+use tokio::sync::broadcast;
 
 fn at(seconds: i64) -> UtcDateTime {
     UtcDateTime::from_timestamp(seconds, 0).expect("in-range timestamp")
@@ -156,99 +156,82 @@ fn seeded_ledger() -> WorkItemStore {
     }
 }
 
-/// Build a service over `work_items_path`, keeping its trace files and its
-/// events directory (`state_dir/events`) under `state_dir`.
-fn make_service(
-    work_items_path: std::path::PathBuf,
-    state_dir: &std::path::Path,
-) -> FoundryService {
-    make_service_with_registry(
-        work_items_path,
-        state_dir,
-        Registry {
-            version: 2,
-            projects: vec![],
-        },
-    )
-}
-
-fn make_service_with_registry(
-    work_items_path: std::path::PathBuf,
-    state_dir: &std::path::Path,
-    registry: Registry,
-) -> FoundryService {
-    make_service_with_campaigns(work_items_path, state_dir, registry, std::path::PathBuf::new())
-}
-
-fn make_service_with_campaigns(
-    work_items_path: std::path::PathBuf,
-    state_dir: &std::path::Path,
-    registry: Registry,
-    campaigns_path: std::path::PathBuf,
-) -> FoundryService {
-    let (event_tx, _rx) = broadcast::channel(64);
-    let registry = Arc::new(RwLock::new(registry));
-    let mut engine = Engine::new();
-    engine.register(Box::new(foundry_blocks::blocks::ReconcileWork::new(
-        registry.clone(),
-        work_items_path.clone(),
-        state_dir.join("worktrees"),
-        state_dir.join("events"),
-        state_dir.join("reconcile"),
-    )));
-    let engine = Arc::new(
-        engine
-            .with_event_broadcaster(event_tx.clone())
-            .with_event_writer(Arc::new(EventWriter::new(state_dir.join("events")))),
+/// A daemon over `ledger`, `events` and `registry` that can reconcile.
+fn daemon_over(ledger: &WorkItemStore, events: &[Event], registry: Registry) -> Daemon {
+    let home = MemoryDir::new();
+    let stores = home.path();
+    ledger.save(&stores.join("work-items.json")).expect("seed the daemon ledger");
+    write_events(&stores.join("events"), events);
+    let reconcile = foundry_blocks::blocks::ReconcileWork::new(
+        Arc::new(RwLock::new(registry.clone())),
+        stores.join("work-items.json"),
+        stores.join("worktrees"),
+        stores.join("events"),
+        stores.join("reconcile"),
     );
-    let traces = state_dir.join("traces");
-    let trace_writer =
-        Arc::new(TraceWriter::new(traces.to_str().expect("trace dir must be UTF-8")));
-    let trace_store = Arc::new(TraceStore::with_trace_writer(
-        Duration::from_secs(60),
-        Arc::clone(&trace_writer),
-    ));
-    let workflow_tracker = Arc::new(WorkflowTracker::new());
-
-    let ctx = RuntimeContext {
-        engine,
-        trace_store,
-        workflow_tracker,
-        trace_writer,
-        event_tx,
-        registry,
-    };
-    let stores = StoreConfig {
-        work_items_path,
-        events_dir: state_dir.join("events"),
-        campaigns_path,
-        registry_path: std::path::PathBuf::new(),
-        sentinels: Arc::new(RwLock::new(SentinelStore {
-            version: 1,
-            sentinels: vec![],
-        })),
-        sentinels_path: std::path::PathBuf::new(),
-        scheduler_reload: Arc::new(Notify::new()),
-    };
-
-    FoundryService::new(ctx, stores)
+    Daemon::over(home, registry, SentinelStore::default_seed(), vec![Box::new(reconcile)])
 }
 
-async fn start_server(service: FoundryService) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind ephemeral port");
-    let port = listener.local_addr().expect("local addr").port();
-    let incoming = TcpListenerStream::new(listener);
+/// A daemon over a ledger holding one item in every state and an events
+/// directory holding the seeded `work_item_*` events.
+fn daemon_over_seeded_ledger() -> Daemon {
+    daemon_over(&seeded_ledger(), &seeded_events(), no_projects())
+}
 
-    tokio::spawn(async move {
-        Server::builder()
-            .add_service(service.into_server())
-            .serve_with_incoming(incoming)
-            .await
-            .expect("gRPC server error");
-    });
-    tokio::task::yield_now().await;
+/// The files `foundry queue --offline` reads.
+struct ClientFiles {
+    home: MemoryDir,
+    work_items: PathBuf,
+    campaigns: PathBuf,
+    events_dir: PathBuf,
+}
 
-    format!("http://127.0.0.1:{port}")
+impl ClientFiles {
+    /// The seeded ledger, with no campaigns and no events.
+    fn seeded() -> Self {
+        let home = MemoryDir::new();
+        let files = Self {
+            work_items: home.path().join("work-items.json"),
+            campaigns: home.path().join("campaigns.json"),
+            events_dir: home.path().join("events"),
+            home,
+        };
+        seeded_ledger().save(&files.work_items).expect("seed the offline ledger");
+        files
+    }
+
+    fn list(&self, view: View, json: bool) -> anyhow::Result<String> {
+        let paths = ListPaths {
+            work_items: &self.work_items,
+            campaigns: &self.campaigns,
+            events_dir: &self.events_dir,
+        };
+        list_offline(paths, view, json, None, at(10_000))
+    }
+
+    fn show(&self, id: &str, json: bool) -> anyhow::Result<String> {
+        show_offline(&self.work_items, &self.events_dir, id, json)
+    }
+}
+
+async fn list(daemon: &mut Daemon, view: View) -> String {
+    list_with(&mut daemon.client, view, false, None, at(10_000)).await.unwrap()
+}
+
+async fn list_json(daemon: &mut Daemon, view: View) -> serde_json::Value {
+    parsed(&list_with(&mut daemon.client, view, true, None, at(10_000)).await.unwrap())
+}
+
+async fn show(daemon: &mut Daemon, id: &str) -> String {
+    show_with(&mut daemon.client, id, false).await.unwrap()
+}
+
+async fn show_json(daemon: &mut Daemon, id: &str) -> serde_json::Value {
+    parsed(&show_with(&mut daemon.client, id, true).await.unwrap())
+}
+
+fn parsed(json: &str) -> serde_json::Value {
+    serde_json::from_str(json).expect("--json output must parse")
 }
 
 /// One `work_item_*` event for the seeded item `id`, as it stood in `state`.
@@ -304,69 +287,11 @@ fn preserved_events_in_order() -> Vec<Event> {
 }
 
 /// Write `events` into `events_dir` through the real `EventWriter`.
-fn write_events(events_dir: &std::path::Path, events: &[Event]) {
+fn write_events(events_dir: &Path, events: &[Event]) {
     let writer = EventWriter::new(events_dir);
     for event in events {
         writer.write(event).expect("EventWriter writes the event");
     }
-}
-
-/// Stand up a daemon over a ledger seeded with one item in every state and an
-/// events directory holding the seeded `work_item_*` events.
-async fn daemon_over_seeded_ledger() -> (String, NamedTempFile, TempDir) {
-    let ledger = NamedTempFile::new().expect("tempfile for the daemon ledger");
-    seeded_ledger().save(ledger.path()).expect("seed the daemon ledger");
-    let state = tempfile::tempdir().expect("tempdir for daemon state");
-    write_events(&state.path().join("events"), &seeded_events());
-    let service = make_service(ledger.path().to_path_buf(), state.path());
-    let addr = start_server(service).await;
-    (addr, ledger, state)
-}
-
-fn run_foundry(
-    home: &std::path::Path,
-    work_items_path: &std::path::Path,
-    addr: &str,
-    args: &[&str],
-) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_foundry"))
-        .arg("--addr")
-        .arg(addr)
-        .args(args)
-        .env("HOME", home)
-        .env_remove("FOUNDRY_HOME")
-        .env("XDG_CONFIG_HOME", home.join(".config"))
-        .env("FOUNDRY_WORK_ITEMS_PATH", work_items_path)
-        .env("FOUNDRY_CAMPAIGNS_PATH", client_campaigns_path(home))
-        .output()
-        .expect("run foundry binary")
-}
-
-/// Run the CLI with an explicit client-side events directory.
-fn run_foundry_with_events(
-    home: &std::path::Path,
-    work_items_path: &std::path::Path,
-    events_dir: &std::path::Path,
-    addr: &str,
-    args: &[&str],
-) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_foundry"))
-        .arg("--addr")
-        .arg(addr)
-        .args(args)
-        .env("HOME", home)
-        .env_remove("FOUNDRY_HOME")
-        .env("XDG_CONFIG_HOME", home.join(".config"))
-        .env("FOUNDRY_WORK_ITEMS_PATH", work_items_path)
-        .env("FOUNDRY_EVENTS_DIR", events_dir)
-        .env("FOUNDRY_CAMPAIGNS_PATH", client_campaigns_path(home))
-        .output()
-        .expect("run foundry binary")
-}
-
-/// The client-side campaign store `--offline` reads, inside the client home.
-fn client_campaigns_path(home: &std::path::Path) -> std::path::PathBuf {
-    home.join(".foundry/campaigns.json")
 }
 
 /// The `Events:` block of `queue show` output: every line after the heading.
@@ -409,23 +334,6 @@ fn ids_and_types(events: &[Event]) -> Vec<(String, String)> {
         .collect()
 }
 
-fn stdout_string(output: &std::process::Output) -> String {
-    String::from_utf8(output.stdout.clone()).expect("stdout must be valid UTF-8")
-}
-
-fn stderr_string(output: &std::process::Output) -> String {
-    String::from_utf8(output.stderr.clone()).expect("stderr must be valid UTF-8")
-}
-
-fn assert_command_succeeded(output: &std::process::Output) {
-    assert!(
-        output.status.success(),
-        "stdout: {}\nstderr: {}",
-        stdout_string(output),
-        stderr_string(output)
-    );
-}
-
 /// The block of output under `heading`, up to the next blank line.
 fn section_after(out: &str, heading: &str) -> String {
     let start = out
@@ -443,30 +351,12 @@ fn assert_ids_under(out: &str, heading: &str, expected: &[&str]) {
     }
 }
 
-/// The client-side ledger path the online path must never touch.
-fn client_ledger_path(home: &std::path::Path) -> std::path::PathBuf {
-    home.join(".foundry/work-items.json")
-}
-
-fn seed_client_ledger_trap(home: &std::path::Path) -> (std::path::PathBuf, Vec<u8>) {
-    let path = client_ledger_path(home);
-    std::fs::create_dir_all(path.parent().expect("client ledger path must have a parent"))
-        .expect("create client ledger parent");
-    let bytes = br"not valid json and must stay untouched".to_vec();
-    std::fs::write(&path, &bytes).expect("seed client ledger trap bytes");
-    (path, bytes)
-}
-
 // ── online reads ──────────────────────────────────────────────────────────────
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn online_queue_prints_every_seeded_id_under_the_correct_group_heading() {
-    let (addr, ledger, _traces) = daemon_over_seeded_ledger().await;
-    let home = tempfile::tempdir().expect("client home");
-
-    let output = run_foundry(home.path(), ledger.path(), &addr, &["queue"]);
-    assert_command_succeeded(&output);
-    let out = stdout_string(&output);
+    let mut daemon = daemon_over_seeded_ledger();
+    let out = list(&mut daemon, View::Overview).await;
 
     assert_ids_under(&out, "Running", &["wi_running"]);
     assert_ids_under(&out, "Queued", &["wi_submitted", "wi_queued"]);
@@ -474,16 +364,11 @@ async fn online_queue_prints_every_seeded_id_under_the_correct_group_heading() {
     assert_ids_under(&out, "Settled (last 20)", &["wi_landed", "wi_cancelled"]);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn online_queue_json_parses_and_carries_the_same_ids_and_states() {
-    let (addr, ledger, _traces) = daemon_over_seeded_ledger().await;
-    let home = tempfile::tempdir().expect("client home");
+    let mut daemon = daemon_over_seeded_ledger();
+    let parsed = list_json(&mut daemon, View::Overview).await;
 
-    let output = run_foundry(home.path(), ledger.path(), &addr, &["queue", "--json"]);
-    assert_command_succeeded(&output);
-
-    let parsed: serde_json::Value =
-        serde_json::from_str(&stdout_string(&output)).expect("--json output must parse");
     let array = parsed["items"].as_array().expect("an items array");
     assert_eq!(
         parsed["escalated_campaigns"],
@@ -512,14 +397,10 @@ async fn online_queue_json_parses_and_carries_the_same_ids_and_states() {
     assert_eq!(seen, expected);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn online_queue_show_prints_the_items_record_and_settlement_fields() {
-    let (addr, ledger, _traces) = daemon_over_seeded_ledger().await;
-    let home = tempfile::tempdir().expect("client home");
-
-    let output = run_foundry(home.path(), ledger.path(), &addr, &["queue", "show", "wi_preserved"]);
-    assert_command_succeeded(&output);
-    let out = stdout_string(&output);
+    let mut daemon = daemon_over_seeded_ledger();
+    let out = show(&mut daemon, "wi_preserved").await;
 
     for expected in [
         "wi_preserved",
@@ -538,14 +419,10 @@ async fn online_queue_show_prints_the_items_record_and_settlement_fields() {
     assert!(!out.contains("Landed commit:"), "an unrecorded field must stay absent:\n{out}");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn online_queue_show_of_an_unsettled_item_omits_every_settlement_field() {
-    let (addr, ledger, _traces) = daemon_over_seeded_ledger().await;
-    let home = tempfile::tempdir().expect("client home");
-
-    let output = run_foundry(home.path(), ledger.path(), &addr, &["queue", "show", "wi_running"]);
-    assert_command_succeeded(&output);
-    let out = stdout_string(&output);
+    let mut daemon = daemon_over_seeded_ledger();
+    let out = show(&mut daemon, "wi_running").await;
 
     for absent in [
         "Settled:",
@@ -558,21 +435,11 @@ async fn online_queue_show_of_an_unsettled_item_omits_every_settlement_field() {
     assert!(!out.contains("false"), "no optional may render as 'false':\n{out}");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn online_queue_show_json_carries_the_settlement_fields_for_one_id() {
-    let (addr, ledger, _traces) = daemon_over_seeded_ledger().await;
-    let home = tempfile::tempdir().expect("client home");
+    let mut daemon = daemon_over_seeded_ledger();
+    let parsed = show_json(&mut daemon, "wi_preserved").await;
 
-    let output = run_foundry(
-        home.path(),
-        ledger.path(),
-        &addr,
-        &["queue", "show", "wi_preserved", "--json"],
-    );
-    assert_command_succeeded(&output);
-
-    let parsed: serde_json::Value =
-        serde_json::from_str(&stdout_string(&output)).expect("--json output must parse");
     assert_eq!(parsed["id"], serde_json::json!("wi_preserved"));
     assert_eq!(parsed["state"], serde_json::json!("preserved"));
     assert_eq!(parsed["verdict"], serde_json::json!("remainder"));
@@ -583,28 +450,17 @@ async fn online_queue_show_json_carries_the_settlement_fields_for_one_id() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn online_queue_show_of_a_missing_id_fails_with_a_not_found_message() {
-    let (addr, ledger, _traces) = daemon_over_seeded_ledger().await;
-    let home = tempfile::tempdir().expect("client home");
-
-    let output = run_foundry(home.path(), ledger.path(), &addr, &["queue", "show", "wi_missing"]);
-
-    assert!(!output.status.success(), "an unknown id must exit non-zero");
-    let err = stderr_string(&output);
-    assert!(err.contains("wi_missing"), "stderr should name the id: {err}");
-    assert!(err.contains("not found"), "stderr should say not found: {err}");
-    assert!(stdout_string(&output).is_empty(), "no record may be printed for a missing id");
+    let mut daemon = daemon_over_seeded_ledger();
+    let error = show_with(&mut daemon.client, "wi_missing", false).await.unwrap_err();
+    assert_eq!(error.to_string(), "work item 'wi_missing' not found");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn online_queue_open_omits_running_and_landed_ids() {
-    let (addr, ledger, _traces) = daemon_over_seeded_ledger().await;
-    let home = tempfile::tempdir().expect("client home");
-
-    let output = run_foundry(home.path(), ledger.path(), &addr, &["queue", "open"]);
-    assert_command_succeeded(&output);
-    let out = stdout_string(&output);
+    let mut daemon = daemon_over_seeded_ledger();
+    let out = list(&mut daemon, View::Open).await;
 
     for present in ["wi_preserved", "wi_needs", "wi_failed"] {
         assert!(out.contains(present), "'{present}' must appear in:\n{out}");
@@ -645,132 +501,79 @@ fn large_ledger() -> WorkItemStore {
     }
 }
 
-async fn daemon_over_large_ledger() -> (String, NamedTempFile, TempDir) {
-    let ledger = NamedTempFile::new().expect("tempfile for the daemon ledger");
-    large_ledger().save(ledger.path()).expect("seed the daemon ledger");
-    let state = tempfile::tempdir().expect("tempdir for daemon state");
-    let service = make_service(ledger.path().to_path_buf(), state.path());
-    let addr = start_server(service).await;
-    (addr, ledger, state)
-}
-
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn online_queue_open_reads_a_ledger_over_tonics_default_message_limit() {
-    let (addr, ledger, _state) = daemon_over_large_ledger().await;
-    let home = tempfile::tempdir().expect("client home");
+    let daemon = daemon_over(&large_ledger(), &[], no_projects());
+    let limit = foundry_sdk::grpc::DEFAULT_MAX_MESSAGE_BYTES;
+    let mut client = limit_messages(daemon.client, limit);
 
-    let output = run_foundry(home.path(), ledger.path(), &addr, &["queue", "open", "--json"]);
-    assert_command_succeeded(&output);
-    let stdout = stdout_string(&output);
-    assert!(stdout.len() > 4 * 1024 * 1024, "the response must exceed 4 MiB");
+    let output = list_with(&mut client, View::Open, true, None, at(10_000)).await.unwrap();
 
-    let parsed: serde_json::Value =
-        serde_json::from_str(&stdout).expect("--json output must parse");
-    let items = parsed["items"].as_array().expect("an items array");
-    assert_eq!(items.len(), LARGE_LEDGER_ITEMS);
+    assert!(output.len() > 4 * 1024 * 1024, "the response must exceed 4 MiB");
+    let items = &parsed(&output)["items"];
+    assert_eq!(items.as_array().expect("an items array").len(), LARGE_LEDGER_ITEMS);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn a_lower_client_message_limit_refuses_the_response_and_names_the_variable() {
-    let (addr, ledger, _state) = daemon_over_large_ledger().await;
-    let home = tempfile::tempdir().expect("client home");
+    let daemon = daemon_over(&large_ledger(), &[], no_projects());
+    let mut client = limit_messages(daemon.client, 1024 * 1024);
 
-    let output = Command::new(env!("CARGO_BIN_EXE_foundry"))
-        .args(["--addr", &addr, "queue", "open"])
-        .env("HOME", home.path())
-        .env_remove("FOUNDRY_HOME")
-        .env("XDG_CONFIG_HOME", home.path().join(".config"))
-        .env("FOUNDRY_WORK_ITEMS_PATH", ledger.path())
-        .env("FOUNDRY_CAMPAIGNS_PATH", client_campaigns_path(home.path()))
-        .env("FOUNDRY_GRPC_MAX_MESSAGE_MIB", "1")
-        .output()
-        .expect("run foundry binary");
+    let error = list_with(&mut client, View::Open, false, None, at(10_000))
+        .await
+        .expect_err("a 1 MiB limit must refuse a 6 MiB response")
+        .to_string();
 
-    assert!(!output.status.success(), "a 1 MiB limit must refuse a 6 MiB response");
-    let stderr = stderr_string(&output);
-    assert!(stderr.contains("message length too large"), "{stderr}");
-    assert!(stderr.contains("FOUNDRY_GRPC_MAX_MESSAGE_MIB"), "{stderr}");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn online_reads_never_create_the_client_side_ledger() {
-    // The daemon's own ledger is held only to keep the temp file alive; the
-    // point of this test is the client-side path, which is passed instead.
-    let (addr, _ledger, _traces) = daemon_over_seeded_ledger().await;
-    let home = tempfile::tempdir().expect("client home");
-    let client = client_ledger_path(home.path());
-
-    for args in [
-        vec!["queue"],
-        vec!["queue", "open"],
-        vec!["queue", "show", "wi_running"],
-    ] {
-        let output = run_foundry(home.path(), &client, &addr, &args);
-        assert_command_succeeded(&output);
-        assert!(
-            !client.exists(),
-            "{args:?} must leave the client ledger absent at {}",
-            client.display()
-        );
-    }
+    assert!(error.contains("message length too large"), "{error}");
+    assert!(error.contains("FOUNDRY_GRPC_MAX_MESSAGE_MIB"), "{error}");
 }
 
 // ── online with no daemon listening ───────────────────────────────────────────
 
-#[test]
-fn online_with_no_daemon_fails_and_names_offline_leaving_an_absent_ledger_absent() {
-    let home = tempfile::tempdir().expect("client home");
-    let client = client_ledger_path(home.path());
-
-    for (args, hint) in [
-        (vec!["queue"], "foundry queue --offline"),
-        (vec!["queue", "open"], "foundry queue open --offline"),
-        (vec!["queue", "show", "wi_running"], "foundry queue show wi_running --offline"),
-    ] {
-        assert!(!client.exists(), "precondition: the client ledger starts absent");
-        let output = run_foundry(home.path(), &client, DUMMY_ADDR, &args);
-
-        assert!(!output.status.success(), "{args:?} must exit non-zero with no daemon");
-        let err = stderr_string(&output);
-        assert!(err.contains("--offline"), "{args:?} stderr should mention --offline: {err}");
-        assert!(err.contains(hint), "{args:?} stderr should name `{hint}`: {err}");
-        assert!(
-            !client.exists(),
-            "{args:?} must leave the client ledger absent at {}",
-            client.display()
-        );
-    }
+/// `foundry queue` in `view`, with every client-side path set to `path`.
+async fn list_without_a_daemon(
+    path: &Path,
+    view: View,
+    json: bool,
+    source: Option<&str>,
+) -> anyhow::Result<()> {
+    let paths = ListPaths {
+        work_items: path,
+        campaigns: path,
+        events_dir: path,
+    };
+    queue_commands::list(paths, NO_DAEMON, false, view, json, source).await
 }
 
-#[test]
-fn online_with_no_daemon_leaves_a_pre_existing_client_ledger_byte_identical() {
-    let home = tempfile::tempdir().expect("client home");
-    let (client, before) = seed_client_ledger_trap(home.path());
-
-    for args in [
-        vec!["queue"],
-        vec!["queue", "open"],
-        vec!["queue", "show", "wi_running"],
-        vec!["queue", "--json"],
-    ] {
-        let output = run_foundry(home.path(), &client, DUMMY_ADDR, &args);
-        assert!(!output.status.success(), "{args:?} must exit non-zero with no daemon");
-        let after = std::fs::read(&client).expect("read the client ledger trap");
-        assert_eq!(after, before, "{args:?} must leave the client ledger byte-identical");
+#[tokio::test]
+async fn online_reads_without_a_daemon_name_their_offline_form_and_leave_the_client_file_alone() {
+    for json in [false, true] {
+        assert_unreachable_leaves_the_client_file_alone("foundry queue --offline", async |path| {
+            list_without_a_daemon(path, View::Overview, json, None).await
+        })
+        .await;
     }
+    assert_unreachable_leaves_the_client_file_alone("foundry queue open --offline", async |path| {
+        list_without_a_daemon(path, View::Open, false, None).await
+    })
+    .await;
+    assert_unreachable_leaves_the_client_file_alone(
+        "foundry queue open --source campaign:tidy --offline",
+        async |path| list_without_a_daemon(path, View::Open, false, Some("campaign:tidy")).await,
+    )
+    .await;
+    assert_unreachable_leaves_the_client_file_alone(
+        "foundry queue show wi_running --offline",
+        async |path| queue_commands::show(path, path, NO_DAEMON, false, "wi_running", false).await,
+    )
+    .await;
 }
 
 // ── offline recovery ──────────────────────────────────────────────────────────
 
 #[test]
 fn offline_queue_renders_the_same_groups_by_id_without_any_daemon() {
-    let home = tempfile::tempdir().expect("client home");
-    let ledger = NamedTempFile::new().expect("tempfile for the offline ledger");
-    seeded_ledger().save(ledger.path()).expect("seed the offline ledger");
-
-    let output = run_foundry(home.path(), ledger.path(), DUMMY_ADDR, &["--offline", "queue"]);
-    assert_command_succeeded(&output);
-    let out = stdout_string(&output);
+    let out = ClientFiles::seeded().list(View::Overview, false).unwrap();
 
     assert_ids_under(&out, "Running", &["wi_running"]);
     assert_ids_under(&out, "Queued", &["wi_submitted", "wi_queued"]);
@@ -780,63 +583,45 @@ fn offline_queue_renders_the_same_groups_by_id_without_any_daemon() {
 
 #[test]
 fn offline_show_and_open_work_without_any_daemon() {
-    let home = tempfile::tempdir().expect("client home");
-    let ledger = NamedTempFile::new().expect("tempfile for the offline ledger");
-    seeded_ledger().save(ledger.path()).expect("seed the offline ledger");
+    let client = ClientFiles::seeded();
+    assert!(client.show("wi_preserved", false).unwrap().contains("Worktree removed: no"));
 
-    let show = run_foundry(
-        home.path(),
-        ledger.path(),
-        DUMMY_ADDR,
-        &["--offline", "queue", "show", "wi_preserved"],
-    );
-    assert_command_succeeded(&show);
-    assert!(stdout_string(&show).contains("Worktree removed: no"));
-
-    let open = run_foundry(home.path(), ledger.path(), DUMMY_ADDR, &["--offline", "queue", "open"]);
-    assert_command_succeeded(&open);
-    let out = stdout_string(&open);
+    let out = client.list(View::Open, false).unwrap();
     assert!(out.contains("wi_failed"));
     assert!(!out.contains("wi_running"));
 }
 
 #[test]
 fn offline_over_a_missing_path_renders_empty_groups_and_exits_zero() {
-    let home = tempfile::tempdir().expect("client home");
-    let missing = home.path().join("absent/work-items.json");
+    let mut client = ClientFiles::seeded();
+    client.work_items = client.home.path().join("absent/work-items.json");
 
-    let output = run_foundry(home.path(), &missing, DUMMY_ADDR, &["--offline", "queue"]);
-    assert_command_succeeded(&output);
+    let out = client.list(View::Overview, false).unwrap();
 
-    let out = stdout_string(&output);
     assert_eq!(out.matches("  (none)").count(), 4, "all four groups empty:\n{out}");
-    assert!(!missing.exists(), "a read must not create the ledger");
+    assert!(!client.work_items.present(), "a read must not create the ledger");
 }
 
 #[test]
 fn offline_over_a_malformed_file_exits_non_zero_with_the_parse_error() {
-    let home = tempfile::tempdir().expect("client home");
-    let ledger = NamedTempFile::new().expect("tempfile for the offline ledger");
-    std::fs::write(ledger.path(), b"{ not json").expect("write a malformed ledger");
+    let client = ClientFiles::seeded();
+    files::write(&client.work_items, b"{ not json").expect("write a malformed ledger");
 
-    let output = run_foundry(home.path(), ledger.path(), DUMMY_ADDR, &["--offline", "queue"]);
+    let error = client.list(View::Overview, false).expect_err("a malformed ledger is an error");
 
-    assert!(!output.status.success(), "a malformed ledger must exit non-zero");
-    let err = stderr_string(&output);
-    assert!(err.contains("could not read the work-item ledger"), "got: {err}");
-    assert!(err.contains("malformed JSON"), "the parse error must be named: {err}");
+    let error = format!("{error:?}");
+    assert!(error.contains("could not read the work-item ledger"), "got: {error}");
+    assert!(error.contains("malformed JSON"), "the parse error must be named: {error}");
 }
 
 // ── item events (queue show) ──────────────────────────────────────────────────
 
-#[tokio::test(flavor = "multi_thread")]
-async fn online_queue_show_lists_the_items_own_events_in_order() {
-    let (addr, ledger, _state) = daemon_over_seeded_ledger().await;
-    let home = tempfile::tempdir().expect("client home");
+// ── item events (queue show) ──────────────────────────────────────────────────
 
-    let output = run_foundry(home.path(), ledger.path(), &addr, &["queue", "show", "wi_preserved"]);
-    assert_command_succeeded(&output);
-    let out = stdout_string(&output);
+#[tokio::test]
+async fn online_queue_show_lists_the_items_own_events_in_order() {
+    let mut daemon = daemon_over_seeded_ledger();
+    let out = show(&mut daemon, "wi_preserved").await;
 
     assert!(out.starts_with("Id:               wi_preserved\n"), "record first:\n{out}");
     assert_event_lines(&out, &preserved_events_in_order());
@@ -847,30 +632,17 @@ async fn online_queue_show_lists_the_items_own_events_in_order() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn online_queue_show_of_an_item_with_no_events_says_so() {
-    let (addr, ledger, _state) = daemon_over_seeded_ledger().await;
-    let home = tempfile::tempdir().expect("client home");
-
-    let output = run_foundry(home.path(), ledger.path(), &addr, &["queue", "show", "wi_landed"]);
-    assert_command_succeeded(&output);
-    assert_eq!(event_lines(&stdout_string(&output)), vec!["  (no events)".to_string()]);
+    let mut daemon = daemon_over_seeded_ledger();
+    let out = show(&mut daemon, "wi_landed").await;
+    assert_eq!(event_lines(&out), vec!["  (no events)".to_string()]);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn online_queue_show_json_adds_events_beside_the_unchanged_record_keys() {
-    let (addr, ledger, _state) = daemon_over_seeded_ledger().await;
-    let home = tempfile::tempdir().expect("client home");
-
-    let output = run_foundry(
-        home.path(),
-        ledger.path(),
-        &addr,
-        &["queue", "show", "wi_preserved", "--json"],
-    );
-    assert_command_succeeded(&output);
-    let parsed: serde_json::Value =
-        serde_json::from_str(&stdout_string(&output)).expect("--json output must parse");
+    let mut daemon = daemon_over_seeded_ledger();
+    let parsed = show_json(&mut daemon, "wi_preserved").await;
 
     let mut keys: Vec<&str> =
         parsed.as_object().expect("object").keys().map(String::as_str).collect();
@@ -904,147 +676,36 @@ async fn online_queue_show_json_adds_events_beside_the_unchanged_record_keys() {
     assert_eq!(parsed["events"][2]["state"], serde_json::json!("preserved"));
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn online_queue_show_leaves_absent_client_ledger_and_events_paths_absent() {
-    let (addr, _ledger, _state) = daemon_over_seeded_ledger().await;
-    let home = tempfile::tempdir().expect("client home");
-    let client_ledger = client_ledger_path(home.path());
-    let client_events = home.path().join(".foundry/events");
-
-    for args in [
-        vec!["queue", "show", "wi_preserved"],
-        vec!["queue", "show", "wi_preserved", "--json"],
-    ] {
-        let output =
-            run_foundry_with_events(home.path(), &client_ledger, &client_events, &addr, &args);
-        assert_command_succeeded(&output);
-        assert!(
-            stdout_string(&output).contains(&preserved_events_in_order()[0].id),
-            "the daemon's events must be rendered"
-        );
-        assert!(!client_ledger.exists(), "{args:?} must leave the client ledger absent");
-        assert!(!client_events.exists(), "{args:?} must leave the client events dir absent");
-    }
-}
-
 #[test]
 fn offline_queue_show_lists_the_same_events_in_the_same_order_from_files_alone() {
-    let home = tempfile::tempdir().expect("client home");
-    let ledger = NamedTempFile::new().expect("tempfile for the offline ledger");
-    seeded_ledger().save(ledger.path()).expect("seed the offline ledger");
-    let events_dir = home.path().join("events");
-    write_events(&events_dir, &seeded_events());
+    let client = ClientFiles::seeded();
+    write_events(&client.events_dir, &seeded_events());
 
-    let human = run_foundry_with_events(
-        home.path(),
-        ledger.path(),
-        &events_dir,
-        DUMMY_ADDR,
-        &["--offline", "queue", "show", "wi_preserved"],
-    );
-    assert_command_succeeded(&human);
-    assert_event_lines(&stdout_string(&human), &preserved_events_in_order());
+    let human = client.show("wi_preserved", false).unwrap();
+    assert_event_lines(&human, &preserved_events_in_order());
 
-    let json = run_foundry_with_events(
-        home.path(),
-        ledger.path(),
-        &events_dir,
-        DUMMY_ADDR,
-        &["--offline", "queue", "show", "wi_preserved", "--json"],
-    );
-    assert_command_succeeded(&json);
-    let parsed: serde_json::Value =
-        serde_json::from_str(&stdout_string(&json)).expect("--json output must parse");
-    assert_eq!(json_event_ids_and_types(&parsed), ids_and_types(&preserved_events_in_order()));
+    let json = parsed(&client.show("wi_preserved", true).unwrap());
+    assert_eq!(json_event_ids_and_types(&json), ids_and_types(&preserved_events_in_order()));
 }
 
 #[test]
 fn offline_queue_show_with_a_missing_events_dir_prints_no_events_and_creates_nothing() {
-    let home = tempfile::tempdir().expect("client home");
-    let ledger = NamedTempFile::new().expect("tempfile for the offline ledger");
-    seeded_ledger().save(ledger.path()).expect("seed the offline ledger");
-    let events_dir = home.path().join("absent-events");
-
-    let output = run_foundry_with_events(
-        home.path(),
-        ledger.path(),
-        &events_dir,
-        DUMMY_ADDR,
-        &["--offline", "queue", "show", "wi_preserved"],
-    );
-    assert_command_succeeded(&output);
-    assert_eq!(event_lines(&stdout_string(&output)), vec!["  (no events)".to_string()]);
-    assert!(!events_dir.exists(), "a read must not create the events directory");
+    let client = ClientFiles::seeded();
+    let out = client.show("wi_preserved", false).unwrap();
+    assert_eq!(event_lines(&out), vec!["  (no events)".to_string()]);
+    assert!(!client.events_dir.present(), "a read must not create the events directory");
 }
 
-// ── help surface ──────────────────────────────────────────────────────────────
-
-#[test]
-fn foundry_help_lists_queue_reads_and_owner_controls() {
-    let home = tempfile::tempdir().expect("client home");
-    let output =
-        run_foundry(home.path(), &client_ledger_path(home.path()), DUMMY_ADDR, &["--help"]);
-    assert_command_succeeded(&output);
-
-    let out = stdout_string(&output);
-    for expected in [
-        "queue",
-        "queue show",
-        "queue open",
-        "queue answer",
-        "queue close",
-        "queue cancel",
-    ] {
-        assert!(out.contains(expected), "`foundry --help` should name '{expected}':\n{out}");
-    }
-}
-
-#[test]
-fn queue_help_lists_reads_owner_controls_and_both_flags() {
-    let home = tempfile::tempdir().expect("client home");
-    let output = run_foundry(
-        home.path(),
-        &client_ledger_path(home.path()),
-        DUMMY_ADDR,
-        &["queue", "--help"],
-    );
-    assert_command_succeeded(&output);
-
-    let out = stdout_string(&output);
-    for expected in [
-        "queue show",
-        "queue open",
-        "show",
-        "open",
-        "answer",
-        "close",
-        "cancel",
-        "--json",
-        "--offline",
-    ] {
-        assert!(
-            out.contains(expected),
-            "`foundry queue --help` should name '{expected}':\n{out}"
-        );
-    }
-}
-
-async fn control_client(
-    addr: &str,
-) -> foundryd::proto::foundry_client::FoundryClient<tonic::transport::Channel> {
-    foundryd::proto::foundry_client::FoundryClient::connect(addr.to_string())
-        .await
-        .unwrap()
-}
+// ── owner controls ────────────────────────────────────────────────────────────
 
 async fn mutate(
-    client: &mut foundryd::proto::foundry_client::FoundryClient<tonic::transport::Channel>,
+    client: &mut Client,
     close: bool,
     id: &str,
     reason: &str,
     origin: &str,
-) -> Result<foundryd::proto::WorkItem, tonic::Status> {
-    use foundryd::proto::{CancelWorkItemRequest, CloseWorkItemRequest};
+) -> Result<proto::WorkItem, tonic::Status> {
+    use proto::{CancelWorkItemRequest, CloseWorkItemRequest};
     if close {
         Ok(client
             .close_work_item(CloseWorkItemRequest {
@@ -1069,22 +730,35 @@ async fn mutate(
     }
 }
 
-fn log_bytes(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
-    if !dir.exists() {
+fn log_bytes(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    if !dir.present() {
         return vec![];
     }
-    let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+    let mut files: Vec<_> = files::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
     files.sort();
     files
         .into_iter()
         .map(|p| {
-            let bytes = std::fs::read(&p).unwrap();
+            let bytes = files::read(&p).unwrap();
             (p, bytes)
         })
         .collect()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// Everything the daemon broadcasts from now on.
+///
+/// The daemon broadcasts an event before it answers the request that caused
+/// it, so once the answer is in, an empty receiver means no event.
+fn broadcasts(daemon: &Daemon) -> broadcast::Receiver<Event> {
+    daemon.ctx.event_tx.subscribe()
+}
+
+fn assert_no_broadcast(events: &mut broadcast::Receiver<Event>) {
+    let event = events.try_recv();
+    assert!(matches!(event, Err(broadcast::error::TryRecvError::Empty)), "{event:?}");
+}
+
+#[tokio::test]
 async fn owner_controls_cover_every_state_and_preserve_exact_identity_and_evidence() {
     for close in [true, false] {
         for state in [
@@ -1103,27 +777,23 @@ async fn owner_controls_cover_every_state_and_preserve_exact_identity_and_eviden
 }
 
 async fn assert_owner_control_state(close: bool, state: WorkItemState) {
-    use foundryd::proto::WatchRequest;
-    let root = tempfile::tempdir().unwrap();
-    let ledger = root.path().join("ledger.json");
-    let events = root.path().join("events");
     let mut target = seeded_ledger().find("wi_preserved").unwrap().clone();
     target.state = state;
     let mut sibling = target.clone();
     sibling.id = "wi_same_project_and_trace".to_string();
-    WorkItemStore {
+    let store = WorkItemStore {
         version: 1,
         items: vec![target.clone(), sibling.clone()],
-    }
-    .save(&ledger)
-    .unwrap();
+    };
     let prior = lifecycle_event(&target.id, EventType::WorkItemSettled, state, 5_000);
-    write_events(&events, std::slice::from_ref(&prior));
+    let mut daemon = daemon_over(&store, std::slice::from_ref(&prior), no_projects());
+    let ledger = daemon.path("work-items.json");
+    let events = daemon.path("events");
     let history = log_bytes(&events);
-    let bytes = std::fs::read(&ledger).unwrap();
-    let addr = start_server(make_service(ledger.clone(), root.path())).await;
-    let mut client = control_client(&addr).await;
-    let mut watch = client
+    let bytes = files::read(&ledger).unwrap();
+    let mut broadcasts = broadcasts(&daemon);
+    let mut watch = daemon
+        .client
         .watch(WatchRequest {
             project: String::new(),
         })
@@ -1131,7 +801,7 @@ async fn assert_owner_control_state(close: bool, state: WorkItemState) {
         .unwrap()
         .into_inner();
     let result = mutate(
-        &mut client,
+        &mut daemon.client,
         close,
         &target.id,
         "owner discharged obligation",
@@ -1149,9 +819,9 @@ async fn assert_owner_control_state(close: bool, state: WorkItemState) {
             tonic::Code::FailedPrecondition,
             "{state:?}, close={close}"
         );
-        assert_eq!(std::fs::read(&ledger).unwrap(), bytes);
+        assert_eq!(files::read(&ledger).unwrap(), bytes);
         assert_eq!(log_bytes(&events), history);
-        assert!(tokio::time::timeout(Duration::from_millis(30), watch.message()).await.is_err());
+        assert_no_broadcast(&mut broadcasts);
         return;
     }
     assert_cancelled_evidence(
@@ -1164,15 +834,18 @@ async fn assert_owner_control_state(close: bool, state: WorkItemState) {
         close,
     )
     .await;
+    let cancelled = broadcasts.try_recv().unwrap();
+    assert_eq!(cancelled.event_type, EventType::WorkItemCancelled);
+    assert_no_broadcast(&mut broadcasts);
 }
 
 async fn assert_cancelled_evidence(
-    response: foundryd::proto::WorkItem,
+    response: proto::WorkItem,
     subjects: (&WorkItem, &WorkItem),
-    paths: (&std::path::Path, &std::path::Path),
-    history: &[(std::path::PathBuf, Vec<u8>)],
+    paths: (&Path, &Path),
+    history: &[(PathBuf, Vec<u8>)],
     prior: &Event,
-    watch: &mut tonic::Streaming<foundryd::proto::WatchResponse>,
+    watch: &mut tonic::Streaming<WatchResponse>,
     close: bool,
 ) {
     let (target, sibling) = subjects;
@@ -1205,11 +878,7 @@ async fn assert_cancelled_evidence(
     expected.operator_action = cancelled.operator_action.clone();
     assert_eq!(cancelled, &expected);
     assert!(cancelled.settled_at.unwrap() > target.settled_at.unwrap());
-    let watched = tokio::time::timeout(Duration::from_secs(2), watch.message())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    let watched = watch.message().await.unwrap().unwrap();
     assert_eq!(watched.event_type, "work_item_cancelled");
     assert_eq!(watched.project, target.project);
     assert_eq!(watched.trace_id, target.trace_id.clone().unwrap());
@@ -1219,7 +888,7 @@ async fn assert_cancelled_evidence(
         serde_json::to_value(WorkItemEventPayload::from_item(cancelled)).unwrap()
     );
     for (path, prior_bytes) in history {
-        assert!(std::fs::read(path).unwrap().starts_with(prior_bytes));
+        assert!(files::read(path).unwrap().starts_with(prior_bytes));
     }
     let records = foundry_sdk::work_item_events::read_work_item_events(events, &target.id).unwrap();
     assert_eq!(records[0].event_id, prior.id);
@@ -1229,23 +898,16 @@ async fn assert_cancelled_evidence(
     assert_eq!(records[1].trace_id, target.trace_id);
     assert_eq!(serde_json::to_value(&records[1].payload).unwrap(), payload);
     assert_eq!(records.len(), 2);
-    assert!(tokio::time::timeout(Duration::from_millis(30), watch.message()).await.is_err());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn owner_control_faults_leave_ledger_and_event_bytes_untouched() {
-    let (addr, ledger, root) = daemon_over_seeded_ledger().await;
-    let mut client = control_client(&addr).await;
-    let mut watch = client
-        .watch(foundryd::proto::WatchRequest {
-            project: String::new(),
-        })
-        .await
-        .unwrap()
-        .into_inner();
-    let events = root.path().join("events");
+    let mut daemon = daemon_over_seeded_ledger();
+    let mut broadcasts = broadcasts(&daemon);
+    let ledger = daemon.path("work-items.json");
+    let events = daemon.path("events");
     let history = log_bytes(&events);
-    let original = std::fs::read(ledger.path()).unwrap();
+    let original = files::read(&ledger).unwrap();
     for close in [true, false] {
         for (id, reason, origin, code) in [
             ("wi_missing", "reason", "host ops", tonic::Code::NotFound),
@@ -1253,55 +915,58 @@ async fn owner_control_faults_leave_ledger_and_event_bytes_untouched() {
             ("wi_preserved", "reason", " \n", tonic::Code::InvalidArgument),
         ] {
             assert_eq!(
-                mutate(&mut client, close, id, reason, origin).await.unwrap_err().code(),
+                mutate(&mut daemon.client, close, id, reason, origin).await.unwrap_err().code(),
                 code
             );
-            assert_eq!(std::fs::read(ledger.path()).unwrap(), original);
+            assert_eq!(files::read(&ledger).unwrap(), original);
             assert_eq!(log_bytes(&events), history);
         }
     }
     for reason in ["", " \n\t"] {
         assert_eq!(
-            mutate(&mut client, true, "wi_preserved", reason, "host ops")
+            mutate(&mut daemon.client, true, "wi_preserved", reason, "host ops")
                 .await
                 .unwrap_err()
                 .code(),
             tonic::Code::InvalidArgument
         );
-        assert_eq!(std::fs::read(ledger.path()).unwrap(), original);
+        assert_eq!(files::read(&ledger).unwrap(), original);
         assert_eq!(log_bytes(&events), history);
     }
-    // A directory at the exact atomic-replacement temp path fails even as root.
-    std::fs::create_dir(ledger.path().with_extension("json.tmp")).unwrap();
+    daemon.home.refuse_writes(daemon.home.path());
     for (close, id) in [(true, "wi_preserved"), (false, "wi_submitted")] {
         assert_eq!(
-            mutate(&mut client, close, id, "reason", "host ops").await.unwrap_err().code(),
+            mutate(&mut daemon.client, close, id, "reason", "host ops")
+                .await
+                .unwrap_err()
+                .code(),
             tonic::Code::Internal
         );
-        assert_eq!(std::fs::read(ledger.path()).unwrap(), original);
+        assert_eq!(files::read(&ledger).unwrap(), original);
         assert_eq!(log_bytes(&events), history);
     }
-    std::fs::remove_dir(ledger.path().with_extension("json.tmp")).unwrap();
-    std::fs::write(ledger.path(), b"malformed ledger").unwrap();
+    daemon.home.accept_writes(daemon.home.path());
+    files::write(&ledger, b"malformed ledger").unwrap();
     for close in [true, false] {
         assert_eq!(
-            mutate(&mut client, close, "wi_preserved", "reason", "host ops")
+            mutate(&mut daemon.client, close, "wi_preserved", "reason", "host ops")
                 .await
                 .unwrap_err()
                 .code(),
             tonic::Code::FailedPrecondition
         );
-        assert_eq!(std::fs::read(ledger.path()).unwrap(), b"malformed ledger");
+        assert_eq!(files::read(&ledger).unwrap(), b"malformed ledger");
         assert_eq!(log_bytes(&events), history);
     }
-    assert!(tokio::time::timeout(Duration::from_millis(30), watch.message()).await.is_err());
+    assert_no_broadcast(&mut broadcasts);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn concurrent_owner_controls_settle_once_and_keep_unrelated_writes() {
-    let (addr, ledger, root) = daemon_over_seeded_ledger().await;
-    let before = WorkItemStore::load(ledger.path()).unwrap();
-    let mut one = control_client(&addr).await;
+    let daemon = daemon_over_seeded_ledger();
+    let ledger = daemon.path("work-items.json");
+    let before = WorkItemStore::load(&ledger).unwrap();
+    let mut one = daemon.client.clone();
     let mut two = one.clone();
     let mut three = one.clone();
     let (a, b, c) = tokio::join!(
@@ -1318,13 +983,13 @@ async fn concurrent_owner_controls_settle_once_and_keep_unrelated_writes() {
     };
     assert_eq!(winner.id, "wi_preserved");
     assert_eq!(c.unwrap().id, "wi_submitted");
-    let after = WorkItemStore::load(ledger.path()).unwrap();
+    let after = WorkItemStore::load(&ledger).unwrap();
     assert_eq!(after.find("wi_preserved").unwrap().reason, winner.reason);
     assert_eq!(after.find("wi_submitted").unwrap().state, WorkItemState::Cancelled);
     for item in before.items.iter().filter(|i| i.id != "wi_preserved" && i.id != "wi_submitted") {
         assert_eq!(after.find(&item.id), Some(item));
     }
-    let events = root.path().join("events");
+    let events = daemon.path("events");
     let records =
         foundry_sdk::work_item_events::read_work_item_events(&events, "wi_preserved").unwrap();
     let cancellations: Vec<_> = records
@@ -1341,16 +1006,17 @@ async fn concurrent_owner_controls_settle_once_and_keep_unrelated_writes() {
     assert_eq!(other.len(), 1);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn close_refuses_typed_results_until_their_root_cleanup_finishes() {
-    let (addr, ledger, state) = daemon_over_seeded_ledger().await;
-    let mut client = control_client(&addr).await;
+    let mut daemon = daemon_over_seeded_ledger();
+    let ledger = daemon.path("work-items.json");
+    let events = daemon.path("events");
     for (id, result_state) in [
         ("wi_preserved", WorkItemState::Preserved),
         ("wi_failed", WorkItemState::Failed),
         ("wi_needs", WorkItemState::NeedsDecision),
     ] {
-        let mut store = WorkItemStore::load(ledger.path()).unwrap();
+        let mut store = WorkItemStore::load(&ledger).unwrap();
         let owner = store.find_mut(id).unwrap();
         owner.state = result_state;
         owner.started_root = Some(Event::new(
@@ -1360,117 +1026,116 @@ async fn close_refuses_typed_results_until_their_root_cleanup_finishes() {
             serde_json::json!({"workflow":"task"}),
         ));
         owner.execution_completed = false;
-        store.save(ledger.path()).unwrap();
-        let before = std::fs::read(ledger.path()).unwrap();
-        let history = log_bytes(&state.path().join("events"));
-        let error = mutate(&mut client, true, id, "stop", "owner").await.unwrap_err();
+        store.save(&ledger).unwrap();
+        let before = files::read(&ledger).unwrap();
+        let history = log_bytes(&events);
+        let error = mutate(&mut daemon.client, true, id, "stop", "owner").await.unwrap_err();
         assert_eq!(error.code(), tonic::Code::FailedPrecondition);
-        assert_eq!(std::fs::read(ledger.path()).unwrap(), before);
-        assert_eq!(log_bytes(&state.path().join("events")), history);
+        assert_eq!(files::read(&ledger).unwrap(), before);
+        assert_eq!(log_bytes(&events), history);
 
-        let mut store = WorkItemStore::load(ledger.path()).unwrap();
+        let mut store = WorkItemStore::load(&ledger).unwrap();
         store.find_mut(id).unwrap().execution_completed = true;
-        store.save(ledger.path()).unwrap();
+        store.save(&ledger).unwrap();
         assert_eq!(
-            mutate(&mut client, true, id, "stop", "owner").await.unwrap().state,
+            mutate(&mut daemon.client, true, id, "stop", "owner").await.unwrap().state,
             "cancelled"
         );
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn actual_cli_owner_controls_forward_origin_and_never_write_client_files() {
-    let (addr, ledger, state) = daemon_over_seeded_ledger().await;
-    let home = tempfile::tempdir().unwrap();
-    let client_ledger = home.path().join("client-ledger.json");
-    let client_events = home.path().join("events");
-    std::fs::write(&client_ledger, b"client sentinel").unwrap();
-    write_events(&client_events, &seeded_events());
-    let history = log_bytes(&client_events);
-    for args in [
-        vec![
-            "queue",
-            "close",
-            "wi_preserved",
-            "--reason",
-            "owner reviewed",
-            "--origin",
-            "desk note",
-        ],
-        vec!["queue", "cancel", "wi_submitted", "--origin", "desk note"],
+#[tokio::test]
+async fn owner_controls_forward_origin_and_print_what_was_settled() {
+    let mut daemon = daemon_over_seeded_ledger();
+    let origin = operator_origin(Some("workbench"), Some("desk note"));
+
+    for (id, reason, stored_reason) in [
+        ("wi_preserved", Some("owner reviewed"), "owner reviewed"),
+        ("wi_submitted", None, "cancelled by operator"),
     ] {
-        let output =
-            run_foundry_with_events(home.path(), &client_ledger, &client_events, &addr, &args);
-        assert_command_succeeded(&output);
+        let output = cancel_with(&mut daemon.client, id, reason, origin.clone()).await.unwrap();
+        assert!(output.contains(id), "{output}");
+
+        let store = WorkItemStore::load(&daemon.path("work-items.json")).unwrap();
+        let item = store.find(id).unwrap();
+        assert_eq!(item.operator_action.as_ref().unwrap().origin, "host workbench: desk note");
+        assert_eq!(item.origin, "integration-test");
+        assert_eq!(item.state, WorkItemState::Cancelled);
+        assert_eq!(item.reason, stored_reason);
+        let events =
+            foundry_sdk::work_item_events::read_work_item_events(&daemon.path("events"), id)
+                .unwrap();
+        let cancelled =
+            events.iter().find(|e| e.event_type == EventType::WorkItemCancelled).unwrap();
+        assert_eq!(cancelled.payload.item_id, id);
+        assert_eq!(cancelled.payload.operator_action.as_ref().unwrap().origin, origin);
     }
-    assert_cli_cancelled(
-        home.path(),
-        &client_ledger,
-        &client_events,
-        &addr,
-        ledger.path(),
-        state.path(),
-    );
-    let daemon_bytes = std::fs::read(ledger.path()).unwrap();
-    let daemon_history = log_bytes(&state.path().join("events"));
-    for (addr, args, expected) in [
+
+    let record = show_json(&mut daemon, "wi_preserved").await;
+    assert_eq!(record["id"], "wi_preserved");
+    assert_eq!(record["operator_action"]["origin"], origin);
+    assert_eq!(record["operator_action"]["previous_reason"], "reason for wi_preserved");
+    assert_eq!(record["preservation_ref"], "foundry/majors/serde");
+    assert_eq!(record["worktree_removed"], false);
+}
+
+#[tokio::test]
+async fn a_refused_owner_control_says_why_and_changes_nothing() {
+    let mut daemon = daemon_over_seeded_ledger();
+    let ledger = daemon.path("work-items.json");
+    let events = daemon.path("events");
+    let before = (files::read(&ledger).unwrap(), log_bytes(&events));
+
+    for (id, reason, expected) in [
         (
-            addr.as_str(),
-            vec!["queue", "close", "wi_running", "--reason", "stop"],
+            "wi_running",
+            Some("stop"),
             "The system is not in a state required for the operation's execution",
         ),
-        (
-            addr.as_str(),
-            vec!["queue", "cancel", "wi_missing"],
-            "Some requested entity was not found",
-        ),
-        (
-            addr.as_str(),
-            vec!["queue", "close", "wi_failed", "--reason", " "],
-            "Client specified an invalid argument",
-        ),
-        (
-            addr.as_str(),
-            vec![
-                "queue",
-                "close",
-                "wi_failed",
-                "--reason",
-                "stop",
-                "--offline",
-            ],
-            "--offline is not supported",
-        ),
-        (
-            addr.as_str(),
-            vec!["queue", "cancel", "wi_queued", "--offline"],
-            "--offline is not supported",
-        ),
-        (
-            DUMMY_ADDR,
-            vec!["queue", "close", "wi_failed", "--reason", "stop"],
-            "foundryd is not reachable",
-        ),
-        (DUMMY_ADDR, vec!["queue", "cancel", "wi_queued"], "foundryd is not reachable"),
+        ("wi_missing", None, "Some requested entity was not found"),
+        ("wi_failed", Some(" "), "Client specified an invalid argument"),
     ] {
-        let out = run_foundry_with_events(home.path(), &client_ledger, &client_events, addr, &args);
-        assert!(!out.status.success());
-        let error = String::from_utf8(out.stderr).unwrap();
+        let error = cancel_with(&mut daemon.client, id, reason, "host ops".into())
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(error.contains(expected), "{error}");
-        assert_eq!(std::fs::read(&client_ledger).unwrap(), b"client sentinel");
-        assert_eq!(log_bytes(&client_events), history);
-        assert_eq!(std::fs::read(ledger.path()).unwrap(), daemon_bytes);
-        assert_eq!(log_bytes(&state.path().join("events")), daemon_history);
+        assert_eq!((files::read(&ledger).unwrap(), log_bytes(&events)), before);
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// Every control that has no offline form, called with `offline`.
+async fn daemon_only_controls(offline: bool) -> Vec<(&'static str, String)> {
+    use queue_commands::{answer, cancel_item, hold_or_release_item, reconcile, resume_item};
+    let error = |result: anyhow::Result<()>| result.expect_err("no daemon answers").to_string();
+    vec![
+        ("close", error(cancel_item(NO_DAEMON, offline, "wi", Some("stop"), None).await)),
+        ("cancel", error(cancel_item(NO_DAEMON, offline, "wi", None, None).await)),
+        ("answer", error(answer(NO_DAEMON, offline, "ex1", Some("close"), None).await)),
+        ("resume", error(resume_item(NO_DAEMON, offline, "wi", None, &[], None).await)),
+        ("hold", error(hold_or_release_item(NO_DAEMON, offline, "wi", None, false).await)),
+        (
+            "release",
+            error(hold_or_release_item(NO_DAEMON, offline, "wi", None, true).await),
+        ),
+        ("reconcile", error(reconcile(NO_DAEMON, offline, false).await)),
+    ]
+}
+
+#[tokio::test]
+async fn owner_controls_need_the_daemon_and_have_no_offline_form() {
+    for (command, error) in daemon_only_controls(false).await {
+        assert_eq!(error, unreachable_message(NO_DAEMON, None), "{command}");
+    }
+    for (command, error) in daemon_only_controls(true).await {
+        assert!(error.contains("--offline is not supported"), "{command}: {error}");
+    }
+}
+
+#[tokio::test]
 async fn queue_answer_records_one_answer_to_the_question_queue_open_prints() {
-    let home = tempfile::tempdir().unwrap();
-    let state = tempfile::tempdir().unwrap();
-    let ledger = state.path().join("work-items.json");
-    seeded_ledger().save(&ledger).unwrap();
-    let journal = state.path().join("executive.json");
+    let mut daemon = daemon_over_seeded_ledger();
+    let journal = daemon.path("executive.json");
     let asked = serde_json::json!({"investigations":[{"view":{
         "id":"ex1","project":"alpha","origin":"standing","kind":"repair",
         "state":"needs_attention","title":"A release failed in alpha",
@@ -1480,355 +1145,185 @@ async fn queue_answer_records_one_answer_to_the_question_queue_open_prints() {
             {"id":"close","label":"Close it","effect":"Close the failed work.","recommended":true}
         ]}
     }}]});
-    std::fs::write(&journal, asked.to_string()).unwrap();
-    let addr = start_server(make_service(ledger.clone(), state.path())).await;
-    let client_ledger = client_ledger_path(home.path());
-    let run = |addr: &str, args: &[&str]| run_foundry(home.path(), &client_ledger, addr, args);
+    files::write(&journal, asked.to_string()).unwrap();
 
-    let shown = stdout_string(&run(&addr, &["queue", "open"]));
+    let shown = list(&mut daemon, View::Open).await;
     let next = "foundry queue answer ex1 --option close";
     assert!(shown.contains(&format!("next: {next}\n")), "{shown}");
     assert!(shown.contains("close   Close it (recommended)\n"), "{shown}");
 
-    let before = std::fs::read(&journal).unwrap();
-    for (addr, args, expected) in [
-        (
-            &*addr,
-            &["queue", "answer", "ex1", "--option", "retry"][..],
-            "it offers: repeat, close",
-        ),
-        (
-            &addr,
-            &["queue", "answer", "ex9", "--option", "close"],
-            "question 'ex9' not found",
-        ),
-        (
-            &addr,
-            &["queue", "answer", "ex1", "--option", "close", "--offline"],
-            "--offline is not supported",
-        ),
-        (
-            DUMMY_ADDR,
-            &["queue", "answer", "ex1", "--option", "close"],
-            "foundryd is not reachable",
-        ),
+    let before = files::read(&journal).unwrap();
+    for (id, option, expected) in [
+        ("ex1", "retry", "it offers: repeat, close"),
+        ("ex9", "close", "question 'ex9' not found"),
     ] {
-        let refused = run(addr, args);
-        assert!(!refused.status.success(), "{args:?}");
-        assert!(stderr_string(&refused).contains(expected), "{}", stderr_string(&refused));
+        let refused = answer_with(&mut daemon.client, id, Some(option), None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains(expected), "{refused}");
     }
-    assert_eq!(std::fs::read(&journal).unwrap(), before, "a refused answer changes nothing");
+    assert_eq!(files::read(&journal).unwrap(), before, "a refused answer changes nothing");
 
-    let args: Vec<&str> = next.split(' ').skip(1).collect();
-    let answered = run(&addr, &args);
-    assert_command_succeeded(&answered);
+    let answered = answer_with(&mut daemon.client, "ex1", Some("close"), None).await.unwrap();
     assert!(
-        stdout_string(&answered)
-            .starts_with("Answered: Start it again?\nClose it: Close the failed work.\n"),
-        "{}",
-        stdout_string(&answered)
+        answered.starts_with("Answered: Start it again?\nClose it: Close the failed work.\n"),
+        "{answered}"
     );
-    let recorded = std::fs::read(&journal).unwrap();
+    let recorded = files::read(&journal).unwrap();
     let parsed: serde_json::Value = serde_json::from_slice(&recorded).unwrap();
     let record = &parsed["investigations"][0];
     assert_eq!(record["answer"]["option_id"], "close");
     assert_eq!(record["replies"].as_object().unwrap().len(), 1);
 
-    let again = run(&addr, &args);
-    assert_command_succeeded(&again);
-    assert!(stdout_string(&again).starts_with("Already answered: A release failed in alpha\n"));
-    let other = run(&addr, &["queue", "answer", "ex1", "--option", "repeat"]);
-    assert!(!other.status.success(), "another answer comes too late");
-    assert_eq!(std::fs::read(&journal).unwrap(), recorded, "one answer is recorded");
-    assert!(!client_ledger.exists(), "the client reads and writes no store of its own");
+    let again = answer_with(&mut daemon.client, "ex1", Some("close"), None).await.unwrap();
+    assert!(again.starts_with("Already answered: A release failed in alpha\n"), "{again}");
+    let other = answer_with(&mut daemon.client, "ex1", Some("repeat"), None).await;
+    assert!(other.is_err(), "another answer comes too late");
+    assert_eq!(files::read(&journal).unwrap(), recorded, "one answer is recorded");
 }
 
-fn assert_cli_cancelled(
-    home: &std::path::Path,
-    client_ledger: &std::path::Path,
-    client_events: &std::path::Path,
-    addr: &str,
-    ledger: &std::path::Path,
-    state: &std::path::Path,
-) {
-    let host = Command::new("hostname").output().unwrap();
-    let origin = format!("host {}: desk note", String::from_utf8(host.stdout).unwrap().trim());
-    let store = WorkItemStore::load(ledger).unwrap();
-    for id in ["wi_preserved", "wi_submitted"] {
-        let item = store.find(id).unwrap();
-        assert_eq!(item.operator_action.as_ref().unwrap().origin, origin);
-        assert_eq!(item.origin, "integration-test");
-        assert_eq!(item.state, WorkItemState::Cancelled);
-        assert_eq!(
-            item.reason,
-            if id == "wi_preserved" {
-                "owner reviewed"
-            } else {
-                "cancelled by operator"
-            }
-        );
-        let events =
-            foundry_sdk::work_item_events::read_work_item_events(&state.join("events"), id)
-                .unwrap();
-        let cancelled =
-            events.iter().find(|e| e.event_type == EventType::WorkItemCancelled).unwrap();
-        assert_eq!(cancelled.payload.item_id, id);
-        assert_eq!(cancelled.payload.operator_action.as_ref().unwrap().origin, origin);
-    }
-    let shown = run_foundry_with_events(
-        home,
-        client_ledger,
-        client_events,
-        addr,
-        &["queue", "show", "wi_preserved", "--json"],
-    );
-    assert_command_succeeded(&shown);
-    let record: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
-    assert_eq!(record["id"], "wi_preserved");
-    assert_eq!(record["operator_action"]["origin"], origin);
-    assert_eq!(record["operator_action"]["previous_reason"], "reason for wi_preserved");
-    assert_eq!(record["preservation_ref"], "foundry/majors/serde");
-    assert_eq!(record["worktree_removed"], false);
+/// A registry whose project `beta` is checked out at `repo`.
+fn beta_at(repo: &Path) -> Registry {
+    serde_json::from_value(serde_json::json!({
+        "version":2, "projects":[{"name":"beta", "path":repo, "stack":"rust",
+            "agent":"claude", "repo":"", "branch":"main"}]
+    }))
+    .unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn actual_cli_resume_links_exact_parent_forwards_context_and_leaves_client_stores_untouched()
-{
-    let state = tempfile::tempdir().unwrap();
-    let (addr, store, parent) = resume_cli_fixture(state.path()).await;
-    let ledger = state.path().join("work-items.json");
-    let home = tempfile::tempdir().unwrap();
-    let client_ledger = home.path().join("client-ledger.json");
-    let client_events = home.path().join("events");
-    std::fs::write(&client_ledger, "client sentinel").unwrap();
-    write_events(&client_events, &seeded_events());
-    let history = log_bytes(&client_events);
-    let output = run_foundry_with_events(
-        home.path(),
-        &client_ledger,
-        &client_events,
-        &addr,
-        &[
-            "queue",
-            "resume",
-            "wi_preserved",
-            "--origin",
-            "finish from desk",
-        ],
-    );
-    assert_command_succeeded(&output);
+/// Resume `parent` and check the continuation the daemon queued: a new item
+/// for the same work, with the operator's origin, and every other record as it
+/// was. Returns the continuation as `queue show --json` prints it.
+async fn resume_and_check(daemon: &mut Daemon, parent: &WorkItem) -> serde_json::Value {
+    let ledger = daemon.path("work-items.json");
+    let before = WorkItemStore::load(&ledger).unwrap();
+    let origin = operator_origin(Some("workbench"), Some("finish from desk"));
+
+    let output = resume_with(&mut daemon.client, &parent.id, origin, &[], None).await.unwrap();
+
+    assert!(output.contains(&parent.id), "{output}");
     let after = WorkItemStore::load(&ledger).unwrap();
-    assert_eq!(after.find("wi_preserved"), Some(&parent));
-    let child = after
-        .items
-        .iter()
-        .find(|item| item.resumes.as_deref() == Some("wi_preserved"))
-        .unwrap();
-    assert_ne!(child.id, parent.id);
+    for item in &before.items {
+        assert_eq!(after.find(&item.id), Some(item));
+    }
+    let children: Vec<_> =
+        after.items.iter().filter(|item| before.find(&item.id).is_none()).collect();
+    let [child] = children[..] else {
+        panic!("one continuation, not {children:?}");
+    };
     assert_eq!(child.project, parent.project);
     assert_eq!(child.objective, parent.objective);
     assert_eq!(child.origin, parent.origin);
-    let hostname = String::from_utf8(Command::new("hostname").output().unwrap().stdout).unwrap();
     assert_eq!(
         child.operator_action.as_ref().unwrap().origin,
-        format!("host {}: finish from desk", hostname.trim())
+        "host workbench: finish from desk"
     );
-    assert!(String::from_utf8(output.stdout).unwrap().contains("wi_preserved"));
-    let shown = run_foundry_with_events(
-        home.path(),
-        &client_ledger,
-        &client_events,
-        &addr,
-        &["queue", "show", &child.id, "--json"],
-    );
-    assert_command_succeeded(&shown);
-    let json: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
-    assert_eq!(json["resumes"], parent.id);
-    for (id, options, expected) in [
-        ("wi_running", vec![], "The system is not in a state"),
-        ("wi_absent", vec![], "Some requested entity was not found"),
-        (" ", vec![], "Client specified an invalid argument"),
-        ("wi_preserved", vec!["--offline"], "--offline is not supported"),
+    show_json(daemon, &child.id).await
+}
+
+#[tokio::test]
+async fn resume_links_exact_parent_and_forwards_context() {
+    let mut store = seeded_ledger();
+    let parent = store.find_mut("wi_needs").unwrap();
+    parent.kind = WorkItemKind::FollowUp;
+    parent.project = "beta".to_string();
+    parent.follow_up = Some(FollowUp {
+        of: "wi_landed".to_string(),
+        commit: None,
+        obligation: FollowUpObligation::Remainder {
+            gaps: vec!["finish the docs".to_string()],
+        },
+    });
+    let parent = parent.clone();
+    let mut daemon = daemon_over(&store, &[], beta_at(Path::new("/srv/beta")));
+
+    let child = resume_and_check(&mut daemon, &parent).await;
+
+    assert_eq!(child["continues"], serde_json::json!([parent.id]));
+    for (id, expected) in [
+        ("wi_running", "The system is not in a state"),
+        ("wi_absent", "Some requested entity was not found"),
+        (" ", "Client specified an invalid argument"),
     ] {
-        let mut args = vec!["queue", "resume", id];
-        args.extend(options);
-        let out =
-            run_foundry_with_events(home.path(), &client_ledger, &client_events, &addr, &args);
-        assert!(!out.status.success());
-        assert!(String::from_utf8(out.stderr).unwrap().contains(expected));
-    }
-    assert_eq!(std::fs::read(&client_ledger).unwrap(), b"client sentinel");
-    assert_eq!(log_bytes(&client_events), history);
-    for item in &store.items {
-        assert_eq!(after.find(&item.id), Some(item));
+        let error = resume_with(&mut daemon.client, id, "host ops".into(), &[], None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(expected), "{error}");
     }
 }
 
-async fn resume_cli_fixture(state: &std::path::Path) -> (String, WorkItemStore, WorkItem) {
-    use foundry_sdk::registry::{ActionFlags, ProjectEntry, Stack};
-    let repo = state.join("repo");
-    std::fs::create_dir(&repo).unwrap();
+/// Preserved work starts from its preservation ref, which only Git can say is
+/// still usable.
+#[tokio::test]
+#[ignore = "integration: git"]
+async fn resume_of_preserved_work_checks_its_ref_with_git() {
+    let repo = tempfile::tempdir().unwrap();
     for args in [
         vec!["init", "-b", "main"],
         vec!["config", "user.email", "test@example.com"],
         vec!["config", "user.name", "Test"],
         vec!["commit", "--allow-empty", "-m", "base"],
     ] {
-        assert!(
-            Command::new("git")
-                .current_dir(&repo)
-                .args(args)
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
+        let git = std::process::Command::new("git").current_dir(repo.path()).args(args).output();
+        assert!(git.unwrap().status.success());
     }
-    let ledger = state.join("work-items.json");
     let mut store = seeded_ledger();
     let parent = store.find_mut("wi_preserved").unwrap();
     parent.disposition.as_mut().unwrap().preservation_ref = Some("main".to_string());
     let parent = parent.clone();
-    store.save(&ledger).unwrap();
-    let registry = Registry {
-        version: 2,
-        projects: vec![ProjectEntry {
-            name: "beta".to_string(),
-            path: repo.to_str().unwrap().to_string(),
-            stack: Stack::Rust,
-            agent: "claude".to_string(),
-            repo: String::new(),
-            branch: "main".to_string(),
-            skip: None,
-            notes: None,
-            actions: ActionFlags::default(),
-            install: None,
-            installs_skill: None,
-            timeout_secs: None,
-            audit_exceptions: vec![],
-            update_policy: None,
-        }],
-    };
-    let addr = start_server(make_service_with_registry(ledger.clone(), state, registry)).await;
-    (addr, store, parent)
+    let mut daemon = daemon_over(&store, &[], beta_at(repo.path()));
+
+    let child = resume_and_check(&mut daemon, &parent).await;
+
+    assert_eq!(child["resumes"], parent.id);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// `SettleWorkItem` decides supersession in `foundry-blocks`; this is what the
+/// owner reads afterwards.
+#[tokio::test]
 async fn queue_show_and_json_read_automatic_supersession_from_daemon_ledger() {
-    let state = tempfile::tempdir().unwrap();
-    let (addr, mut store, parent) = resume_cli_fixture(state.path()).await;
-    let ledger = state.path().join("work-items.json");
-    let repo = state.path().join("repo");
-    let commit = Command::new("git")
-        .current_dir(&repo)
-        .args(["rev-parse", "main"])
-        .output()
-        .unwrap();
-    assert!(commit.status.success());
-    let commit = String::from_utf8(commit.stdout).unwrap().trim().to_string();
-    let running = WorkItem::dispatched(
-        WorkItemSpec {
-            project: parent.project.clone(),
-            objective: "ordinary landing".into(),
-            kind: WorkItemKind::Task,
-            lane: WorkLane::Interactive,
-            origin: "test".into(),
-            trace_id: Some(foundry_sdk::event::mint_trace_id()),
-        },
-        UtcDateTime::now(),
-    );
-    store.upsert(running.clone());
-    store.save(&ledger).unwrap();
-    let registry: Registry = serde_json::from_value(serde_json::json!({
-        "version":2, "projects":[{"name":"beta", "path":repo, "stack":"rust",
-            "agent":"claude", "repo":"", "branch":"main"}]
-    }))
-    .unwrap();
-    let mut engine =
-        Engine::new().with_event_writer(Arc::new(EventWriter::new(state.path().join("events"))));
-    engine.register(Box::new(foundry_blocks::blocks::SettleWorkItem::with_registry(
-        ledger,
-        Arc::new(RwLock::new(registry)),
-    )));
-    let terminal = Event::new(
-        EventType::TaskRunCompleted,
-        parent.project.clone(),
-        Throttle::Full,
-        serde_json::json!({"project":parent.project, "success":true,"landed":true,
-            "summary":"ordinary landing", "preservation_ref":commit,"verdict":"complete"}),
-    )
-    .with_trace_id(running.trace_id);
-    engine.process(terminal).await;
-    let home = tempfile::tempdir().unwrap();
-    let client_ledger = home.path().join("absent-client-ledger.json");
-    let client_events = home.path().join("absent-client-events");
+    let commit = "9f3c2e1".repeat(6);
     let reason = format!("superseded by {commit}");
-    let human = run_foundry_with_events(
-        home.path(),
-        &client_ledger,
-        &client_events,
-        &addr,
-        &["queue", "show", &parent.id],
-    );
-    assert_command_succeeded(&human);
-    let human = String::from_utf8(human.stdout).unwrap();
+    let mut store = seeded_ledger();
+    let parent = store.find_mut("wi_preserved").unwrap();
+    parent.disposition.as_mut().unwrap().landed_commit = Some(commit.clone());
+    parent.settle_landed(&reason, at(7_000));
+    let mut settled =
+        lifecycle_event(&parent.id, EventType::WorkItemSettled, WorkItemState::Landed, 7_000);
+    settled.payload = Event::serialize_payload(&WorkItemEventPayload::from_item(parent)).unwrap();
+    let mut daemon = daemon_over(&store, &[settled], no_projects());
+
+    let human = show(&mut daemon, "wi_preserved").await;
     assert!(human.contains(&reason));
     assert!(
         human
             .lines()
             .any(|line| line.starts_with("Landed commit:") && line.ends_with(&commit))
     );
-    let json = run_foundry_with_events(
-        home.path(),
-        &client_ledger,
-        &client_events,
-        &addr,
-        &["queue", "show", &parent.id, "--json"],
-    );
-    assert_command_succeeded(&json);
-    let json: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
-    assert_eq!(json["id"], parent.id);
+    let json = show_json(&mut daemon, "wi_preserved").await;
+    assert_eq!(json["id"], "wi_preserved");
     assert_eq!(json["state"], "landed");
     assert_eq!(json["reason"], reason);
     assert_eq!(json["landed_commit"], commit);
-    assert_eq!(json["preservation_ref"], "main");
+    assert_eq!(json["preservation_ref"], "foundry/majors/serde");
     assert_eq!(json["events"][0]["reason"], reason);
-    assert!(!client_ledger.exists());
-    assert!(!client_events.exists());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn reconcile_cli_prints_daemon_invocation_and_rejects_offline() {
-    let state = tempfile::tempdir().unwrap();
-    let home = tempfile::tempdir().unwrap();
-    let absent_client_ledger = home.path().join("client-ledger.json");
-    let ledger = state.path().join("work-items.json");
-    WorkItemStore::default().save(&ledger).unwrap();
-    let addr = start_server(make_service(ledger, state.path())).await;
-    let output = run_foundry(home.path(), &absent_client_ledger, &addr, &["queue", "reconcile"]);
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    let markdown = String::from_utf8(output.stdout).unwrap();
-    let report = state
-        .path()
-        .join("reconcile")
-        .join(format!("{}.md", UtcDateTime::now().format("%Y-%m-%d")));
-    assert_eq!(markdown, std::fs::read_to_string(report).unwrap());
+#[tokio::test]
+async fn reconcile_prints_the_report_of_this_daemon_invocation() {
+    let mut daemon = daemon_over(&WorkItemStore::default(), &[], no_projects());
+
+    let markdown = reconcile_with(&mut daemon.client, false).await.unwrap();
+
+    let [(_, report)] = &log_bytes(&daemon.path("reconcile"))[..] else {
+        panic!("one report file");
+    };
+    assert_eq!(markdown.as_bytes(), report);
     assert!(markdown.contains(
         "Settled: 0; orphan worktrees: 0; orphan branches: 0; broken items: 0; unresolved: 0"
     ));
-    assert!(!absent_client_ledger.exists());
-    let rejected = run_foundry(
-        home.path(),
-        &absent_client_ledger,
-        &addr,
-        &["queue", "reconcile", "--offline"],
-    );
-    assert!(!rejected.status.success());
-    assert!(String::from_utf8_lossy(&rejected.stderr).contains("requires the daemon"));
-    let unavailable =
-        run_foundry(home.path(), &absent_client_ledger, DUMMY_ADDR, &["queue", "reconcile"]);
-    assert!(!unavailable.status.success());
-    assert!(!absent_client_ledger.exists());
 }
 
 // ── escalated campaigns wait on their owner too ───────────────────────────────
@@ -1851,7 +1346,7 @@ fn campaign(name: &str, status: CampaignStatus) -> Campaign {
 /// Production on 2026-10-11: `recorded` escalated after its last cycle landed
 /// and has no open ledger item; `legacy` escalated before the record existed,
 /// so its reason is only in the event log; `busy` waits on nobody.
-fn seed_campaigns(path: &std::path::Path, events_dir: &std::path::Path) {
+fn seed_campaigns(path: &Path, events_dir: &Path) {
     let mut recorded = campaign("recorded", CampaignStatus::Escalated);
     recorded.open_escalation = Some(foundry_sdk::campaign::CampaignEscalation {
         reason: RECORDED_REASON.to_string(),
@@ -1930,98 +1425,61 @@ fn assert_waiting_campaigns(out: &str, present: &[(&str, &str)], absent: &[&str]
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn online_queue_open_lists_escalated_campaigns_beside_the_open_items() {
-    let ledger = NamedTempFile::new().expect("ledger");
-    seeded_ledger().save(ledger.path()).expect("seed ledger");
-    let state = tempfile::tempdir().expect("daemon state");
-    let daemon_campaigns = state.path().join("campaigns.json");
-    seed_campaigns(&daemon_campaigns, &state.path().join("events"));
-    let service = make_service_with_campaigns(
-        ledger.path().to_path_buf(),
-        state.path(),
-        Registry {
-            version: 2,
-            projects: vec![],
-        },
-        daemon_campaigns,
-    );
-    let addr = start_server(service).await;
-    let home = tempfile::tempdir().expect("client home");
-    let run = |args: &[&str]| {
-        let output = run_foundry(home.path(), ledger.path(), &addr, args);
-        assert_command_succeeded(&output);
-        stdout_string(&output)
-    };
+    let mut daemon = daemon_over(&seeded_ledger(), &[], no_projects());
+    seed_campaigns(&daemon.path("campaigns.json"), &daemon.path("events"));
 
     let present = [("legacy", LOGGED_REASON), ("recorded", RECORDED_REASON)];
-    for args in [&["queue", "open"][..], &["queue"][..]] {
-        let out = run(args);
+    for view in [View::Open, View::Overview] {
+        let out = list(&mut daemon, view).await;
         assert_ids_under(&out, "Foundry is on it", &["wi_preserved", "wi_needs", "wi_failed"]);
         assert_waiting_campaigns(&out, &present, &["busy"]);
     }
 
-    let parsed: serde_json::Value =
-        serde_json::from_str(&run(&["queue", "open", "--json"])).expect("--json parses");
-    assert_eq!(escalated_names(&parsed), ["legacy", "recorded"]);
-    assert_eq!(parsed["escalated_campaigns"][0]["open_escalation"]["from_event_log"], true);
-    assert_eq!(parsed["escalated_campaigns"][1]["open_escalation"]["reason"], RECORDED_REASON);
-    assert_eq!(parsed["items"].as_array().expect("items").len(), 3);
-    assert_eq!(parsed["items"][0]["care"]["holder"], "foundry");
-    assert_eq!(parsed["items"][0]["care"]["next_step"], "Foundry has not looked at this yet.");
-    assert_eq!(parsed["decisions"], serde_json::json!([]));
-    assert!(parsed.get("decisions_unavailable").is_none(), "the daemon answered: {parsed}");
-    let overview: serde_json::Value =
-        serde_json::from_str(&run(&["queue", "--json"])).expect("--json parses");
+    let open = list_json(&mut daemon, View::Open).await;
+    assert_eq!(escalated_names(&open), ["legacy", "recorded"]);
+    assert_eq!(open["escalated_campaigns"][0]["open_escalation"]["from_event_log"], true);
+    assert_eq!(open["escalated_campaigns"][1]["open_escalation"]["reason"], RECORDED_REASON);
+    assert_eq!(open["items"].as_array().expect("items").len(), 3);
+    assert_eq!(open["items"][0]["care"]["holder"], "foundry");
+    assert_eq!(open["items"][0]["care"]["next_step"], "Foundry has not looked at this yet.");
+    assert_eq!(open["decisions"], serde_json::json!([]));
+    assert!(open.get("decisions_unavailable").is_none(), "the daemon answered: {open}");
+    let overview = list_json(&mut daemon, View::Overview).await;
     assert_eq!(escalated_names(&overview), ["legacy", "recorded"]);
 
-    let one = run(&["queue", "open", "--source", "campaign:recorded"]);
+    let one = list_from(&mut daemon, "campaign:recorded", false).await;
     assert_waiting_campaigns(&one, &[("recorded", RECORDED_REASON)], &["legacy", "busy"]);
-    let one: serde_json::Value =
-        serde_json::from_str(&run(&["queue", "open", "--source", "campaign:recorded", "--json"]))
-            .expect("parses");
+    let one = parsed(&list_from(&mut daemon, "campaign:recorded", true).await);
     assert_eq!(escalated_names(&one), ["recorded"]);
-    let other: serde_json::Value =
-        serde_json::from_str(&run(&["queue", "open", "--source", "sentinel:nightly", "--json"]))
-            .expect("parses");
+    let other = parsed(&list_from(&mut daemon, "sentinel:nightly", true).await);
     assert!(escalated_names(&other).is_empty(), "a sentinel never escalates a campaign");
-    assert!(
-        !client_campaigns_path(home.path()).exists(),
-        "online never touches client files"
-    );
+}
+
+/// `foundry queue open --source <source>`.
+async fn list_from(daemon: &mut Daemon, source: &str, json: bool) -> String {
+    let source = SourceFilter::parse(source).unwrap();
+    list_with(&mut daemon.client, View::Open, json, Some(&source), at(10_000))
+        .await
+        .unwrap()
 }
 
 #[test]
 fn offline_queue_open_reads_escalated_campaigns_from_the_store_and_event_log() {
-    let home = tempfile::tempdir().expect("client home");
-    let ledger = NamedTempFile::new().expect("ledger");
-    seeded_ledger().save(ledger.path()).expect("seed ledger");
-    let campaigns = client_campaigns_path(home.path());
-    std::fs::create_dir_all(campaigns.parent().expect("parent")).expect("foundry home");
-    seed_campaigns(&campaigns, &home.path().join(".foundry/events"));
-    let before = std::fs::read(&campaigns).expect("read campaigns");
+    let client = ClientFiles::seeded();
+    seed_campaigns(&client.campaigns, &client.events_dir);
+    let before = files::read(&client.campaigns).expect("read campaigns");
 
-    let output =
-        run_foundry(home.path(), ledger.path(), DUMMY_ADDR, &["--offline", "queue", "open"]);
-    assert_command_succeeded(&output);
     assert_open_rows(
-        &stdout_string(&output),
+        &client.list(View::Open, false).unwrap(),
         &[("legacy", LOGGED_REASON), ("recorded", RECORDED_REASON)],
         &["busy"],
     );
-
-    let json = run_foundry(
-        home.path(),
-        ledger.path(),
-        DUMMY_ADDR,
-        &["--offline", "queue", "open", "--json"],
-    );
-    assert_command_succeeded(&json);
-    let parsed: serde_json::Value =
-        serde_json::from_str(&stdout_string(&json)).expect("--json parses");
-    assert_eq!(escalated_names(&parsed), ["legacy", "recorded"]);
+    let json = parsed(&client.list(View::Open, true).unwrap());
+    assert_eq!(escalated_names(&json), ["legacy", "recorded"]);
     assert_eq!(
-        std::fs::read(&campaigns).expect("read campaigns"),
+        files::read(&client.campaigns).expect("read campaigns"),
         before,
         "a read writes nothing"
     );

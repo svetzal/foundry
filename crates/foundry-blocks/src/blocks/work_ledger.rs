@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use foundry_sdk::event::{Event, EventType};
+use foundry_sdk::gateway::ShellGateway;
 use foundry_sdk::pacing::{self, Decision, PacingPaths};
 use foundry_sdk::payload::{
     CharterCheckCompletedPayload, ExecutionRequestedPayload, PreflightCompletedPayload,
@@ -353,6 +354,7 @@ pub struct SettleWorkItem {
     registry: Option<Arc<RwLock<Registry>>>,
     /// The Foundry worktrees root. Disposal removes only worktrees under it.
     worktrees: PathBuf,
+    shell: Arc<dyn ShellGateway>,
 }
 
 impl SettleWorkItem {
@@ -363,6 +365,7 @@ impl SettleWorkItem {
             store_path,
             registry: None,
             worktrees: crate::run_home::worktrees_dir(),
+            shell: Arc::new(crate::gateway::ProcessShellGateway),
         }
     }
 
@@ -374,6 +377,7 @@ impl SettleWorkItem {
             store_path,
             registry: Some(registry),
             worktrees: crate::run_home::worktrees_dir(),
+            shell: Arc::new(crate::gateway::ProcessShellGateway),
         }
     }
 
@@ -381,6 +385,14 @@ impl SettleWorkItem {
     #[must_use]
     pub fn with_worktrees(mut self, worktrees: PathBuf) -> Self {
         self.worktrees = worktrees;
+        self
+    }
+
+    /// Run Git through `shell` rather than as a process.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn with_shell(mut self, shell: Arc<dyn ShellGateway>) -> Self {
+        self.shell = shell;
         self
     }
 
@@ -437,15 +449,16 @@ impl SettleWorkItem {
                 })
                 .collect::<Vec<_>>()
         };
+        let shell = self.shell.as_ref();
         let path = Path::new(&project.path);
-        let trunk = verified_commit(path, &format!("refs/heads/{}", project.branch)).await;
+        let trunk = verified_commit(shell, path, &format!("refs/heads/{}", project.branch)).await;
         let mut verified = Vec::new();
         let mut diagnostics = Vec::new();
         for item in candidates {
             let proof = match &trunk {
-                Ok(trunk) => {
-                    prove_supersession(path, trunk, &item).await.map(|proof| (trunk.clone(), proof))
-                }
+                Ok(trunk) => prove_supersession(shell, path, trunk, &item)
+                    .await
+                    .map(|proof| (trunk.clone(), proof)),
                 Err(error) => Err(anyhow::anyhow!("registered trunk unavailable: {error}")),
             };
             match proof {
@@ -670,6 +683,7 @@ impl TaskBlock for SettleWorkItem {
                 // A follow-up owns no branch, so it has nothing to dispose of.
                 if let Some(disposal) = super::work_disposal::Disposal::of(&settlement.child) {
                     super::work_disposal::dispose(
+                        self.shell.as_ref(),
                         &self.store_path,
                         self.registry.as_ref(),
                         &self.worktrees,
@@ -682,6 +696,7 @@ impl TaskBlock for SettleWorkItem {
                 // that item's work to trunk: what the item kept is not needed.
                 for item in &mut settlement.discharged {
                     super::work_disposal::dispose(
+                        self.shell.as_ref(),
                         &self.store_path,
                         self.registry.as_ref(),
                         &self.worktrees,
@@ -694,6 +709,7 @@ impl TaskBlock for SettleWorkItem {
                 for item in std::iter::once(&settlement.child).chain(&settlement.discharged) {
                     released.extend(
                         super::work_disposal::dispose_released(
+                            self.shell.as_ref(),
                             &self.store_path,
                             self.registry.as_ref(),
                             &self.worktrees,

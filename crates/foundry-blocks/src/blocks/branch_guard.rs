@@ -134,56 +134,49 @@ pub(super) async fn restore_configured_branch(
 #[cfg(test)]
 mod tests {
     use std::path::Path;
-    use std::process::Command;
+    use std::sync::Arc;
 
-    use crate::gateway::ProcessShellGateway;
+    use crate::gateway::fakes::{FakeShellGateway, exited, printed};
 
     use super::{BranchGuard, restore_configured_branch};
 
-    fn git(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new("git").current_dir(dir).args(args).output().unwrap();
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    /// Git in a checkout the agent left on `current` (`HEAD` when detached).
+    /// `ahead` is whether its commit has `main` as an ancestor.
+    fn left_on(current: &'static str, ahead: bool) -> Arc<FakeShellGateway> {
+        FakeShellGateway::answering(move |call| {
+            assert_eq!(call.command, "git");
+            Ok(match call.args().as_slice() {
+                ["rev-parse", "--abbrev-ref", "HEAD"] => printed(format!("{current}\n")),
+                ["merge-base", "--is-ancestor", "main", "HEAD"] => exited(i32::from(!ahead), ""),
+                ["branch", "-f", "main", "HEAD"] => printed(""),
+                ["checkout", "main"] => printed("Your branch is ahead of 'origin/main'.\n"),
+                ["branch", "-d", branch] => printed(format!("Deleted branch {branch}.\n")),
+                other => panic!("unexpected git {other:?}"),
+            })
+        })
     }
 
-    fn commit(dir: &Path, file: &str, message: &str) {
-        foundry_sdk::files::write(dir.join(file), message).unwrap();
-        git(dir, &["add", "-A"]);
-        git(dir, &["commit", "-q", "-m", message]);
-    }
-
-    fn repo() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
-        git(dir.path(), &["init", "-q", "-b", "main"]);
-        git(dir.path(), &["config", "user.email", "test@example.com"]);
-        git(dir.path(), &["config", "user.name", "Test"]);
-        commit(dir.path(), "README.md", "init");
-        dir
-    }
-
-    fn branches(dir: &Path) -> Vec<String> {
-        git(dir, &["branch", "--format=%(refname:short)"])
-            .lines()
-            .map(str::to_string)
-            .collect()
+    async fn restore(shell: &FakeShellGateway) -> (BranchGuard, Vec<String>) {
+        let guard = restore_configured_branch(shell, Path::new("/repo"), "main").await;
+        let sent = shell.invocations().iter().map(|call| call.args.join(" ")).collect();
+        (guard, sent)
     }
 
     #[tokio::test]
     async fn on_the_configured_branch_nothing_happens() {
-        let dir = repo();
-        let guard = restore_configured_branch(&ProcessShellGateway, dir.path(), "main").await;
+        let (guard, sent) = restore(&left_on("main", true)).await;
         assert_eq!(guard, BranchGuard::OnBranch);
+        assert_eq!(sent, ["rev-parse --abbrev-ref HEAD"]);
     }
 
+    /// The configured branch moves to the agent's commit before it is checked
+    /// out, so the checkout changes no file: work the agent left uncommitted
+    /// survives. Neither step forces the working tree, and `-d` lets Git
+    /// refuse to delete a branch that is not merged.
     #[tokio::test]
     async fn agent_branch_that_fast_forwards_is_merged_back_and_deleted() {
         // reaction_new on 2026-09-24: the agent created a branch and committed there.
-        let dir = repo();
-        git(dir.path(), &["checkout", "-q", "-b", "chore/dependency-update-2026-09-24"]);
-        commit(dir.path(), "mix.lock", "Update deps");
-        let agent_tip = git(dir.path(), &["rev-parse", "HEAD"]);
-
-        let guard = restore_configured_branch(&ProcessShellGateway, dir.path(), "main").await;
+        let (guard, sent) = restore(&left_on("chore/dependency-update-2026-09-24", true)).await;
 
         assert_eq!(
             guard,
@@ -191,34 +184,19 @@ mod tests {
                 from: "chore/dependency-update-2026-09-24".to_string()
             }
         );
-        assert_eq!(git(dir.path(), &["rev-parse", "--abbrev-ref", "HEAD"]), "main");
-        assert_eq!(git(dir.path(), &["rev-parse", "main"]), agent_tip, "main carries the commit");
-        assert_eq!(branches(dir.path()), ["main"], "agent branch deleted");
-    }
-
-    #[tokio::test]
-    async fn uncommitted_work_survives_the_move_back() {
-        let dir = repo();
-        git(dir.path(), &["checkout", "-q", "-b", "agent-work"]);
-        commit(dir.path(), "a.txt", "committed");
-        foundry_sdk::files::write(dir.path().join("README.md"), "left uncommitted").unwrap();
-
-        let guard = restore_configured_branch(&ProcessShellGateway, dir.path(), "main").await;
-
-        assert!(matches!(guard, BranchGuard::Restored { .. }), "{guard:?}");
         assert_eq!(
-            foundry_sdk::files::read_to_string(dir.path().join("README.md")).unwrap(),
-            "left uncommitted"
+            sent[2..],
+            [
+                "branch -f main HEAD",
+                "checkout main",
+                "branch -d chore/dependency-update-2026-09-24",
+            ]
         );
     }
 
     #[tokio::test]
     async fn detached_head_ahead_of_the_branch_is_fast_forwarded() {
-        let dir = repo();
-        git(dir.path(), &["checkout", "-q", "--detach"]);
-        commit(dir.path(), "b.txt", "detached work");
-
-        let guard = restore_configured_branch(&ProcessShellGateway, dir.path(), "main").await;
+        let (guard, sent) = restore(&left_on("HEAD", true)).await;
 
         assert_eq!(
             guard,
@@ -226,19 +204,12 @@ mod tests {
                 from: "a detached HEAD".to_string()
             }
         );
-        assert_eq!(git(dir.path(), &["rev-parse", "--abbrev-ref", "HEAD"]), "main");
+        assert_eq!(sent[2..], ["branch -f main HEAD", "checkout main"], "no branch to delete");
     }
 
     #[tokio::test]
     async fn diverged_agent_branch_fails_with_a_clear_reason_and_is_left_alone() {
-        let dir = repo();
-        git(dir.path(), &["checkout", "-q", "-b", "agent-work"]);
-        commit(dir.path(), "a.txt", "agent");
-        git(dir.path(), &["checkout", "-q", "main"]);
-        commit(dir.path(), "c.txt", "main moved");
-        git(dir.path(), &["checkout", "-q", "agent-work"]);
-
-        let guard = restore_configured_branch(&ProcessShellGateway, dir.path(), "main").await;
+        let (guard, sent) = restore(&left_on("agent-work", false)).await;
 
         let BranchGuard::Failed(reason) = guard else {
             panic!("diverged branch must fail: {guard:?}");
@@ -248,17 +219,64 @@ mod tests {
             "{reason}"
         );
         assert_eq!(
-            git(dir.path(), &["rev-parse", "--abbrev-ref", "HEAD"]),
-            "agent-work",
+            sent,
+            [
+                "rev-parse --abbrev-ref HEAD",
+                "merge-base --is-ancestor main HEAD"
+            ],
             "untouched"
         );
-        assert_eq!(branches(dir.path()), ["agent-work", "main"]);
     }
 
     #[tokio::test]
     async fn not_a_git_checkout_is_unknown_not_a_failure() {
-        let dir = foundry_sdk::test_support::MemoryDir::new();
-        let guard = restore_configured_branch(&ProcessShellGateway, dir.path(), "main").await;
-        assert!(matches!(guard, BranchGuard::Unknown(_)), "{guard:?}");
+        for shell in [
+            FakeShellGateway::failure("fatal: not a git repository"),
+            FakeShellGateway::answering(|_| anyhow::bail!("No such file or directory")),
+        ] {
+            let (guard, _) = restore(&shell).await;
+            assert!(matches!(guard, BranchGuard::Unknown(_)), "{guard:?}");
+        }
+    }
+
+    /// Git moves the branch back without touching uncommitted work, and
+    /// reports a diverged branch as scripted.
+    #[tokio::test]
+    #[ignore = "integration: real git"]
+    async fn real_git_moves_back_with_uncommitted_work_and_refuses_a_diverged_branch() {
+        use crate::blocks::test_helpers::git_repo::{CleanProcessShellGateway, commit, git, repo};
+        let repo = repo();
+        let work = &repo.work;
+        let on_branch = |expected: &str| {
+            assert_eq!(git(work, &["rev-parse", "--abbrev-ref", "HEAD"]), expected);
+        };
+        git(work, &["checkout", "-q", "-b", "agent-work"]);
+        commit(work, "a.txt", "agent", "committed");
+        let agent_tip = git(work, &["rev-parse", "HEAD"]);
+        foundry_sdk::files::write(work.join("README.md"), "left uncommitted").unwrap();
+
+        let guard = restore_configured_branch(&CleanProcessShellGateway, work, "main").await;
+
+        assert!(matches!(guard, BranchGuard::Restored { .. }), "{guard:?}");
+        on_branch("main");
+        assert_eq!(git(work, &["rev-parse", "main"]), agent_tip, "main carries the commit");
+        assert_eq!(git(work, &["branch", "--format=%(refname:short)"]), "main");
+        assert_eq!(
+            foundry_sdk::files::read_to_string(work.join("README.md")).unwrap(),
+            "left uncommitted"
+        );
+
+        git(work, &["checkout", "-q", "README.md"]);
+        git(work, &["checkout", "-q", "--detach"]);
+        commit(work, "b.txt", "detached", "detached work");
+        let guard = restore_configured_branch(&CleanProcessShellGateway, work, "main").await;
+        assert!(matches!(guard, BranchGuard::Restored { .. }), "{guard:?}");
+        on_branch("main");
+
+        git(work, &["checkout", "-q", "-b", "agent-work", "HEAD^"]);
+        commit(work, "c.txt", "agent", "diverged");
+        let guard = restore_configured_branch(&CleanProcessShellGateway, work, "main").await;
+        assert!(matches!(guard, BranchGuard::Failed(_)), "{guard:?}");
+        on_branch("agent-work");
     }
 }

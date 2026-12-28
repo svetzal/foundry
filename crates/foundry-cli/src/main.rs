@@ -1,5 +1,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+use std::path::PathBuf;
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
@@ -783,6 +785,27 @@ enum RegistryCommands {
     },
 }
 
+/// The client-side files `--offline` commands read and change.
+struct ClientPaths {
+    registry: PathBuf,
+    campaigns: PathBuf,
+    sentinels: PathBuf,
+    work_items: PathBuf,
+    events_dir: PathBuf,
+}
+
+impl ClientPaths {
+    fn from_env() -> Self {
+        Self {
+            registry: foundry_sdk::paths::registry_path(),
+            campaigns: foundry_sdk::paths::campaigns_path(),
+            sentinels: foundry_sdk::paths::sentinels_path(),
+            work_items: foundry_sdk::paths::work_items_path(),
+            events_dir: foundry_sdk::paths::events_dir(),
+        }
+    }
+}
+
 async fn handle_registry_command(
     sub: RegistryCommands,
     path: &std::path::Path,
@@ -894,19 +917,17 @@ async fn handle_queue_command(
     command: Option<QueueCommands>,
     parent_json: bool,
     source: Option<&str>,
+    paths: &ClientPaths,
     addr: &str,
     offline: bool,
 ) -> Result<()> {
     if source.is_some() && !matches!(command, None | Some(QueueCommands::Open { .. })) {
         anyhow::bail!("--source applies to `foundry queue` and `foundry queue open` only");
     }
-    let work_items_path = &foundry_sdk::paths::work_items_path();
-    let events_dir = &foundry_sdk::paths::events_dir();
-    let campaigns_path = &foundry_sdk::paths::campaigns_path();
     let list_paths = queue_commands::ListPaths {
-        work_items: work_items_path,
-        campaigns: campaigns_path,
-        events_dir,
+        work_items: &paths.work_items,
+        campaigns: &paths.campaigns,
+        events_dir: &paths.events_dir,
     };
     match command {
         None => {
@@ -967,8 +988,8 @@ async fn handle_queue_command(
         }
         Some(QueueCommands::Show { id, json }) => {
             queue_commands::show(
-                work_items_path,
-                events_dir,
+                &paths.work_items,
+                &paths.events_dir,
                 addr,
                 offline,
                 &id,
@@ -1001,32 +1022,24 @@ async fn handle_sentinel_command(
 
 async fn handle_campaign_command(
     command: CampaignCommands,
-    campaigns_path: &std::path::Path,
+    paths: &ClientPaths,
     addr: &str,
     offline: bool,
 ) -> Result<()> {
+    let campaigns_path = &paths.campaigns;
     match command {
         CampaignCommands::Add { file } => {
-            campaign_commands::add(
-                campaigns_path,
-                &foundry_sdk::paths::registry_path(),
-                addr,
-                offline,
-                &file,
-            )
-            .await
+            campaign_commands::add(campaigns_path, &paths.registry, addr, offline, &file).await
         }
         CampaignCommands::Report { name, json } => {
             campaign_commands::report(campaigns_path, addr, offline, &name, json).await
         }
         CampaignCommands::List => campaign_commands::list(campaigns_path, addr, offline).await,
         CampaignCommands::Show { name, json } => {
-            let (work_items, events_dir) =
-                (foundry_sdk::paths::work_items_path(), foundry_sdk::paths::events_dir());
             let paths = campaign_commands::ShowPaths {
                 campaigns: campaigns_path,
-                work_items: &work_items,
-                events_dir: &events_dir,
+                work_items: &paths.work_items,
+                events_dir: &paths.events_dir,
             };
             campaign_commands::show(paths, addr, offline, &name, json).await
         }
@@ -1106,10 +1119,10 @@ async fn main() -> Result<()> {
         foundry_sdk::paths::daemon_url().as_deref(),
     );
 
-    dispatch_command(cli, &addr).await
+    dispatch_command(cli, &addr, &ClientPaths::from_env()).await
 }
 
-async fn dispatch_command(cli: Cli, addr: &str) -> Result<()> {
+async fn dispatch_command(cli: Cli, addr: &str, paths: &ClientPaths) -> Result<()> {
     match cli.command {
         Commands::Capture { log_dir, command } => capture_commands::run(log_dir, command).await,
         Commands::Emit {
@@ -1132,8 +1145,7 @@ async fn dispatch_command(cli: Cli, addr: &str) -> Result<()> {
             workflow_commands::run(addr, project, &throttle).await
         }
         Commands::Validate { projects, all } => {
-            workflow_commands::validate(addr, projects, all, &foundry_sdk::paths::registry_path())
-                .await
+            workflow_commands::validate(addr, projects, all, &paths.registry).await
         }
         Commands::Iterate { project, agent } => {
             workflow_commands::iterate(addr, &project, agent.as_deref()).await
@@ -1168,51 +1180,38 @@ async fn dispatch_command(cli: Cli, addr: &str) -> Result<()> {
             }
         }
         Commands::Gates { project, dir, init } => {
-            handle_gates_command(project.as_deref(), dir.as_deref(), init)
+            handle_gates_command(project.as_deref(), dir.as_deref(), init, &paths.registry)
         }
         Commands::Queue {
             command,
             json,
             source,
-        } => handle_queue_command(command, json, source.as_deref(), addr, cli.offline).await,
+        } => handle_queue_command(command, json, source.as_deref(), paths, addr, cli.offline).await,
         Commands::Registry(sub) => {
-            handle_registry_command(*sub, &foundry_sdk::paths::registry_path(), addr, cli.offline)
-                .await
+            handle_registry_command(*sub, &paths.registry, addr, cli.offline).await
         }
         Commands::Initiative(sub) => {
-            initiative_commands::run(
-                sub,
-                &foundry_sdk::paths::campaigns_path(),
-                &foundry_sdk::paths::registry_path(),
-                addr,
-                cli.offline,
-            )
-            .await
+            initiative_commands::run(sub, &paths.campaigns, &paths.registry, addr, cli.offline)
+                .await
         }
         Commands::Finding(sub) => {
-            initiative_commands::finding(
-                sub,
-                &foundry_sdk::paths::campaigns_path(),
-                addr,
-                cli.offline,
-            )
-            .await
+            initiative_commands::finding(sub, &paths.campaigns, addr, cli.offline).await
         }
-        Commands::Campaign(sub) => {
-            let campaigns = foundry_sdk::paths::campaigns_path();
-            handle_campaign_command(sub, &campaigns, addr, cli.offline).await
-        }
+        Commands::Campaign(sub) => handle_campaign_command(sub, paths, addr, cli.offline).await,
         Commands::Sentinel(sub) => {
-            handle_sentinel_command(sub, &foundry_sdk::paths::sentinels_path(), addr, cli.offline)
-                .await
+            handle_sentinel_command(sub, &paths.sentinels, addr, cli.offline).await
         }
         Commands::Pacing(sub) => handle_pacing_command(sub, addr, cli.offline).await,
     }
 }
 
-fn handle_gates_command(project: Option<&str>, dir: Option<&str>, init: bool) -> Result<()> {
-    let project_dir =
-        gates_commands::resolve_project_dir(project, dir, &foundry_sdk::paths::registry_path())?;
+fn handle_gates_command(
+    project: Option<&str>,
+    dir: Option<&str>,
+    init: bool,
+    registry: &std::path::Path,
+) -> Result<()> {
+    let project_dir = gates_commands::resolve_project_dir(project, dir, registry)?;
     if init {
         gates_commands::init(&project_dir)
     } else {
@@ -1235,6 +1234,9 @@ async fn handle_pacing_command(sub: PacingCommands, addr: &str, offline: bool) -
         }
     }
 }
+
+#[cfg(test)]
+mod dispatch_tests;
 
 #[cfg(test)]
 mod cli_surface_tests {

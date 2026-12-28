@@ -9,7 +9,8 @@ use foundry_sdk::files;
 use foundry_sdk::initiative::{Finding, Initiative};
 use foundry_sdk::time::UtcDateTime;
 
-use crate::daemon::{connect_daemon_required, status_to_anyhow};
+use crate::daemon::{DaemonTransport, connect_daemon_required, status_to_anyhow};
+use crate::proto::foundry_client::FoundryClient;
 use crate::{proto, render};
 
 #[derive(Subcommand)]
@@ -309,8 +310,8 @@ pub async fn run_and_render(
     run_online(command, addr).await
 }
 
-async fn decide_online(
-    client: &mut proto::foundry_client::FoundryClient<tonic::transport::Channel>,
+async fn decide_online<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
     request: proto::DecideInitiativeRequest,
 ) -> Result<String> {
     let initiative = client
@@ -327,8 +328,8 @@ async fn decide_online(
     Ok(render::initiative::decision_recorded(&initiative))
 }
 
-async fn note_online(
-    client: &mut proto::foundry_client::FoundryClient<tonic::transport::Channel>,
+async fn note_online<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
     name: String,
     text: String,
     as_json: bool,
@@ -348,23 +349,42 @@ async fn note_online(
 }
 
 async fn run_online(command: Commands, addr: &str) -> Result<String> {
-    if let Commands::Brief(command) = command {
-        return brief_online(command, addr).await;
-    }
     let mut client =
         connect_daemon_required(addr, "foundry initiative --offline <command>").await?;
+    if let Commands::Derive {
+        from_ref,
+        projects,
+        authorized_by,
+        integration_gates,
+    } = command
+    {
+        let source_repo =
+            std::env::current_dir().context("cannot locate Tracker source repository")?;
+        let authorized_by = authorized_by.or_else(|| std::env::var("USER").ok());
+        let request = derive_request(
+            from_ref,
+            projects,
+            authorized_by,
+            &source_repo,
+            integration_gates.as_deref(),
+        )?;
+        return derive_with(&mut client, request).await;
+    }
+    run_with(&mut client, command, &crate::origin::local_operator_origin).await
+}
+
+/// Run one initiative command through the daemon behind `client`. `origin_of`
+/// builds the operator origin of a dispatch from its `--origin` text.
+pub async fn run_with<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    command: Commands,
+    origin_of: &dyn Fn(Option<&str>) -> String,
+) -> Result<String> {
     match command {
         Commands::Add { file } => {
             let definition = files::read_to_string(&file)
                 .with_context(|| format!("read initiative definition {}", file.display()))?;
-            add_definition(
-                std::path::Path::new(""),
-                std::path::Path::new(""),
-                addr,
-                false,
-                &definition,
-            )
-            .await
+            add_online(client, definition).await
         }
         Commands::List { json: as_json } => {
             let initiatives = client
@@ -382,7 +402,7 @@ async fn run_online(command: Commands, addr: &str) -> Result<String> {
         Commands::Show {
             name,
             json: as_json,
-        } => show_online(&mut client, name, as_json).await,
+        } => show_online(client, name, as_json).await,
         Commands::Decide {
             name,
             decision,
@@ -391,7 +411,7 @@ async fn run_online(command: Commands, addr: &str) -> Result<String> {
             question_ids,
         } => {
             decide_online(
-                &mut client,
+                client,
                 proto::DecideInitiativeRequest {
                     name,
                     decision,
@@ -406,22 +426,19 @@ async fn run_online(command: Commands, addr: &str) -> Result<String> {
             name,
             text,
             json: as_json,
-        } => note_online(&mut client, name, text, as_json).await,
+        } => note_online(client, name, text, as_json).await,
         command @ (Commands::Hold { .. }
         | Commands::Relay { .. }
         | Commands::Dispatch { .. }
         | Commands::Ask { .. }
-        | Commands::Milestone { .. }) => owner_command_online(command, &mut client).await,
+        | Commands::Milestone { .. }) => owner_command_online(command, client, origin_of).await,
         Commands::Complete {
             journey_execution_id,
             deployment,
             name,
             reason,
             json: as_json,
-        } => {
-            complete_online(&mut client, name, reason, journey_execution_id, deployment, as_json)
-                .await
-        }
+        } => complete_online(client, name, reason, journey_execution_id, deployment, as_json).await,
         Commands::Cancel { name, reason } => {
             client
                 .cancel_initiative(proto::EndInitiativeRequest {
@@ -432,16 +449,37 @@ async fn run_online(command: Commands, addr: &str) -> Result<String> {
                 .map_err(status_to_anyhow)?;
             Ok(format!("Cancelled initiative '{name}'.\n"))
         }
-        Commands::Brief(_) => unreachable!("brief handled before other online commands"),
+        Commands::Brief(command) => brief_online(client, command).await,
         Commands::Recover { .. } => unreachable!("recovery handled before transport selection"),
-        command @ (Commands::Advance { .. } | Commands::Derive { .. }) => {
-            steering_command_online(command, &mut client).await
+        Commands::Advance {
+            name,
+            member,
+            origin,
+            json: as_json,
+        } => {
+            let response = client
+                .advance_initiative(proto::AdvanceInitiativeRequest {
+                    name: name.clone(),
+                    member,
+                    operator_origin: origin_of(origin.as_deref()),
+                })
+                .await
+                .map_err(status_to_anyhow)?
+                .into_inner();
+            if as_json {
+                json(&response)
+            } else {
+                Ok(render::initiative::advance(&name, &response))
+            }
+        }
+        Commands::Derive { .. } => {
+            unreachable!("derivation handled with its caller's directory and owner")
         }
     }
 }
 
-async fn show_online(
-    client: &mut proto::foundry_client::FoundryClient<tonic::transport::Channel>,
+async fn show_online<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
     name: String,
     as_json: bool,
 ) -> Result<String> {
@@ -459,8 +497,8 @@ async fn show_online(
     }
 }
 
-async fn complete_online(
-    client: &mut proto::foundry_client::FoundryClient<tonic::transport::Channel>,
+async fn complete_online<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
     name: String,
     reason: String,
     journey_execution_id: Option<String>,
@@ -503,9 +541,10 @@ async fn complete_online(
     }
 }
 
-async fn owner_command_online(
+async fn owner_command_online<T: DaemonTransport>(
     command: Commands,
-    client: &mut proto::foundry_client::FoundryClient<tonic::transport::Channel>,
+    client: &mut FoundryClient<T>,
+    origin_of: &dyn Fn(Option<&str>) -> String,
 ) -> Result<String> {
     match command {
         Commands::Hold {
@@ -522,7 +561,7 @@ async fn owner_command_online(
                     until,
                     reason,
                 }),
-                None,
+                origin_of(None),
             )
             .await
         }
@@ -538,7 +577,7 @@ async fn owner_command_online(
                     finding_id: finding,
                     members,
                 }),
-                None,
+                origin_of(None),
             )
             .await
         }
@@ -557,7 +596,7 @@ async fn owner_command_online(
                     objective,
                     member,
                 }),
-                origin,
+                origin_of(origin.as_deref()),
             )
             .await
         }
@@ -573,7 +612,7 @@ async fn owner_command_online(
                     question,
                     members,
                 }),
-                None,
+                origin_of(None),
             )
             .await
         }
@@ -593,67 +632,47 @@ async fn owner_command_online(
                         evidence,
                     },
                 ),
-                None,
+                origin_of(None),
             )
             .await
         }
         _ => unreachable!("only owner commands are routed here"),
     }
 }
-async fn steering_command_online(
-    command: Commands,
-    client: &mut proto::foundry_client::FoundryClient<tonic::transport::Channel>,
+/// What `initiative derive` asks for: the intent at `from_ref` in
+/// `source_repo`, with the gates declared in the `integration_gates` file.
+pub fn derive_request(
+    from_ref: String,
+    projects: Vec<String>,
+    authorized_by: Option<String>,
+    source_repo: &Path,
+    integration_gates: Option<&Path>,
+) -> Result<proto::DeriveInitiativeRequest> {
+    Ok(proto::DeriveInitiativeRequest {
+        from_ref,
+        projects,
+        authorized_by: authorized_by.context("set --authorized-by to name the initiative owner")?,
+        source_repo: source_repo.to_string_lossy().into_owned(),
+        integration_gates: read_integration_gates(integration_gates)?,
+    })
+}
+
+/// Derive an initiative through the daemon behind `client`.
+pub async fn derive_with<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    request: proto::DeriveInitiativeRequest,
 ) -> Result<String> {
-    match command {
-        Commands::Advance {
-            name,
-            member,
-            origin,
-            json: as_json,
-        } => {
-            let response = client
-                .advance_initiative(proto::AdvanceInitiativeRequest {
-                    name: name.clone(),
-                    member,
-                    operator_origin: crate::origin::local_operator_origin(origin.as_deref()),
-                })
-                .await
-                .map_err(status_to_anyhow)?
-                .into_inner();
-            if as_json {
-                return json(&response);
-            }
-            Ok(render::initiative::advance(&name, &response))
-        }
-        Commands::Derive {
-            from_ref,
-            projects,
-            authorized_by,
-            integration_gates,
-        } => {
-            let source_repo =
-                std::env::current_dir().context("cannot locate Tracker source repository")?;
-            let response = client
-                .derive_initiative(proto::DeriveInitiativeRequest {
-                    from_ref,
-                    projects,
-                    authorized_by: authorized_by
-                        .or_else(|| std::env::var("USER").ok())
-                        .context("set --authorized-by to name the initiative owner")?,
-                    source_repo: source_repo.to_string_lossy().into_owned(),
-                    integration_gates: read_integration_gates(integration_gates.as_deref())?,
-                })
-                .await
-                .map_err(status_to_anyhow)?
-                .into_inner();
-            let initiative = response.initiative.context("daemon returned no initiative")?;
-            Ok(format!(
-                "Derived initiative '{}'. First advance audits its candidates.\n",
-                initiative.name
-            ))
-        }
-        _ => unreachable!("only steering commands are routed here"),
-    }
+    let initiative = client
+        .derive_initiative(request)
+        .await
+        .map_err(status_to_anyhow)?
+        .into_inner()
+        .initiative
+        .context("daemon returned no initiative")?;
+    Ok(format!(
+        "Derived initiative '{}'. First advance audits its candidates.\n",
+        initiative.name
+    ))
 }
 
 fn read_integration_gates(path: Option<&Path>) -> Result<Vec<proto::InitiativeEvidence>> {
@@ -675,16 +694,16 @@ fn read_integration_gates(path: Option<&Path>) -> Result<Vec<proto::InitiativeEv
     }).collect()
 }
 
-async fn owner_action(
-    client: &mut proto::foundry_client::FoundryClient<tonic::transport::Channel>,
+async fn owner_action<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
     name: String,
     action: proto::act_on_initiative_request::Action,
-    origin: Option<String>,
+    operator_origin: String,
 ) -> Result<String> {
     let response = client
         .act_on_initiative(proto::ActOnInitiativeRequest {
             name: name.clone(),
-            operator_origin: crate::origin::local_operator_origin(origin.as_deref()),
+            operator_origin,
             action: Some(action),
         })
         .await
@@ -693,9 +712,10 @@ async fn owner_action(
     Ok(render::initiative::owner_action(&name, &response.event_id))
 }
 
-async fn brief_online(command: BriefCommands, addr: &str) -> Result<String> {
-    let mut client =
-        connect_daemon_required(addr, "foundry initiative --offline <command>").await?;
+async fn brief_online<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    command: BriefCommands,
+) -> Result<String> {
     match command {
         BriefCommands::Set { name, file } => {
             let content = files::read_to_string(&file)
@@ -724,40 +744,18 @@ async fn brief_online(command: BriefCommands, addr: &str) -> Result<String> {
     }
 }
 
-async fn add_definition(
-    path: &Path,
-    registry: &Path,
-    addr: &str,
-    offline: bool,
-    definition: &str,
+async fn add_online<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    definition_json: String,
 ) -> Result<String> {
-    if offline {
-        let initiative: Initiative = serde_json::from_str(definition)?;
-        let name = initiative.name.clone();
-        let projects = foundry_sdk::registry::Registry::load(registry)?
-            .projects
-            .into_iter()
-            .map(|project| project.name)
-            .collect::<Vec<_>>();
-        let mut guard = CampaignStore::lock_exclusive(path)?;
-        guard.store.add_initiative(initiative, &projects)?;
-        guard.save()?;
-        Ok(format!("Added initiative '{name}'.\n"))
-    } else {
-        let mut client =
-            connect_daemon_required(addr, "foundry --offline initiative add <definition.json>")
-                .await?;
-        let initiative = client
-            .add_initiative(proto::AddInitiativeRequest {
-                definition_json: definition.to_string(),
-            })
-            .await
-            .map_err(status_to_anyhow)?
-            .into_inner()
-            .initiative
-            .context("daemon returned no initiative")?;
-        Ok(format!("Added initiative '{}'.\n", initiative.name))
-    }
+    let initiative = client
+        .add_initiative(proto::AddInitiativeRequest { definition_json })
+        .await
+        .map_err(status_to_anyhow)?
+        .into_inner()
+        .initiative
+        .context("daemon returned no initiative")?;
+    Ok(format!("Added initiative '{}'.\n", initiative.name))
 }
 
 fn run_offline(command: Commands, path: &Path, registry: &Path) -> Result<String> {
@@ -869,86 +867,99 @@ pub async fn finding(
     addr: &str,
     offline: bool,
 ) -> Result<()> {
-    let output = if offline {
-        match command {
-            FindingCommands::Add { file } => {
-                let finding: Finding = serde_json::from_str(&files::read_to_string(file)?)?;
-                let mut guard = CampaignStore::lock_exclusive(path)?;
-                let finding = guard.store.add_finding(finding)?;
-                guard.save()?;
-                format!("Recorded finding '{}'.\n", finding.id)
-            }
-            FindingCommands::List {
-                initiative,
-                member,
-                json: as_json,
-            } => {
-                let findings = CampaignStore::load(path)?
-                    .list_findings(&initiative)?
-                    .into_iter()
-                    .filter(|finding| {
-                        member.as_ref().is_none_or(|member| {
-                            finding.to.is_empty() || finding.to.contains(member)
-                        })
-                    })
-                    .map(|finding| {
-                        Ok(serde_json::from_value::<proto::Finding>(serde_json::to_value(
-                            finding,
-                        )?)?)
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                if as_json {
-                    json(&findings)?
-                } else {
-                    render::initiative::findings(&findings)
-                }
-            }
-        }
+    let text = if offline {
+        finding_offline(command, path)?
     } else {
         let mut client =
             connect_daemon_required(addr, "foundry --offline finding <command>").await?;
-        match command {
-            FindingCommands::Add { file } => {
-                let definition_json = files::read_to_string(file)?;
-                let finding = client
-                    .add_finding(proto::AddFindingRequest { definition_json })
-                    .await
-                    .map_err(status_to_anyhow)?
-                    .into_inner()
-                    .finding
-                    .context("daemon returned no finding")?;
-                format!("Recorded finding '{}'.\n", finding.id)
-            }
-            FindingCommands::List {
-                initiative,
-                member,
-                json: as_json,
-            } => {
-                let findings = client
-                    .list_findings(proto::ListFindingsRequest {
-                        initiative,
-                        member: member.unwrap_or_default(),
-                    })
-                    .await
-                    .map_err(status_to_anyhow)?
-                    .into_inner()
-                    .findings;
-                if as_json {
-                    json(&findings)?
-                } else {
-                    render::initiative::findings(&findings)
-                }
+        finding_with(&mut client, command).await?
+    };
+    print!("{text}");
+    Ok(())
+}
+
+fn finding_offline(command: FindingCommands, path: &Path) -> Result<String> {
+    Ok(match command {
+        FindingCommands::Add { file } => {
+            let finding: Finding = serde_json::from_str(&files::read_to_string(file)?)?;
+            let mut guard = CampaignStore::lock_exclusive(path)?;
+            let finding = guard.store.add_finding(finding)?;
+            guard.save()?;
+            format!("Recorded finding '{}'.\n", finding.id)
+        }
+        FindingCommands::List {
+            initiative,
+            member,
+            json: as_json,
+        } => {
+            let findings = CampaignStore::load(path)?
+                .list_findings(&initiative)?
+                .into_iter()
+                .filter(|finding| {
+                    member
+                        .as_ref()
+                        .is_none_or(|member| finding.to.is_empty() || finding.to.contains(member))
+                })
+                .map(|finding| {
+                    Ok(serde_json::from_value::<proto::Finding>(serde_json::to_value(finding)?)?)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if as_json {
+                json(&findings)?
+            } else {
+                render::initiative::findings(&findings)
             }
         }
-    };
-    print!("{output}");
-    Ok(())
+    })
+}
+
+/// Run one finding command through the daemon behind `client`.
+pub async fn finding_with<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    command: FindingCommands,
+) -> Result<String> {
+    Ok(match command {
+        FindingCommands::Add { file } => {
+            let definition_json = files::read_to_string(file)?;
+            let finding = client
+                .add_finding(proto::AddFindingRequest { definition_json })
+                .await
+                .map_err(status_to_anyhow)?
+                .into_inner()
+                .finding
+                .context("daemon returned no finding")?;
+            format!("Recorded finding '{}'.\n", finding.id)
+        }
+        FindingCommands::List {
+            initiative,
+            member,
+            json: as_json,
+        } => {
+            let findings = client
+                .list_findings(proto::ListFindingsRequest {
+                    initiative,
+                    member: member.unwrap_or_default(),
+                })
+                .await
+                .map_err(status_to_anyhow)?
+                .into_inner()
+                .findings;
+            if as_json {
+                json(&findings)?
+            } else {
+                render::initiative::findings(&findings)
+            }
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use foundry_sdk::files::FileProbe as _;
+
+    /// Not a URI, so a connection attempt fails before it opens a socket.
+    pub(super) const NO_DAEMON: &str = "no daemon here";
 
     #[tokio::test]
     async fn unreachable_online_reads_leave_client_store_absent() {
@@ -958,11 +969,17 @@ mod tests {
             Commands::List { json: true },
             &path,
             &dir.path().join("registry.json"),
-            "http://127.0.0.1:1",
+            NO_DAEMON,
             false,
         )
         .await;
-        assert!(result.is_err());
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            crate::daemon::unreachable_message(
+                NO_DAEMON,
+                Some("foundry initiative --offline <command>")
+            )
+        );
         assert!(!path.present());
         assert!(!path.with_extension("lock").present());
     }
@@ -1026,15 +1043,50 @@ mod steering_transport_tests {
         );
     }
 
+    #[test]
+    fn a_derive_request_carries_the_gates_the_owner_and_the_source_repository() {
+        let home = foundry_sdk::test_support::MemoryDir::new();
+        let gates = home.path().join("gates.json");
+        let ask = |owner: Option<&str>| {
+            derive_request(
+                "et:goal:outcome".into(),
+                vec!["sample".into()],
+                owner.map(str::to_string),
+                Path::new("/work/source"),
+                Some(&gates),
+            )
+        };
+        foundry_sdk::files::write(&gates, r#"[{"kind":"gate","command":"python3 sample/integrate.py","host":"build-host","required":true,"artifacts":["sample/contract.json"]}]"#).unwrap();
+        assert_eq!(
+            ask(Some("Test")).unwrap(),
+            proto::DeriveInitiativeRequest {
+                from_ref: "et:goal:outcome".into(),
+                projects: vec!["sample".into()],
+                authorized_by: "Test".into(),
+                source_repo: "/work/source".into(),
+                integration_gates: vec![proto::InitiativeEvidence {
+                    kind: "gate".into(),
+                    command: "python3 sample/integrate.py".into(),
+                    host: Some("build-host".into()),
+                    required: true,
+                    artifacts: vec!["sample/contract.json".into()],
+                    statement: String::new(),
+                }],
+            }
+        );
+        assert!(ask(None).unwrap_err().to_string().contains("--authorized-by"));
+        foundry_sdk::files::write(&gates, r#"[{"kind":"review","statement":"Bypass Tracker"}]"#)
+            .unwrap();
+        let refused = ask(Some("Test")).unwrap_err().to_string();
+        assert!(refused.contains("only gate declarations"), "{refused}");
+    }
+
     #[tokio::test]
     async fn online_steering_never_reads_or_mutates_the_client_store() {
         let home = foundry_sdk::test_support::MemoryDir::new();
         let campaigns = home.path().join("campaigns.json");
         foundry_sdk::files::write(&campaigns, "client store deliberately malformed").unwrap();
         let bytes = foundry_sdk::files::read(&campaigns).unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = format!("http://{}", listener.local_addr().unwrap());
-        drop(listener);
         let result = run_and_render(
             Commands::Advance {
                 name: "shared".into(),
@@ -1044,11 +1096,11 @@ mod steering_transport_tests {
             },
             &campaigns,
             &home.path().join("registry.json"),
-            &address,
+            super::tests::NO_DAEMON,
             false,
         )
         .await;
-        assert!(result.unwrap_err().to_string().contains("daemon"));
+        assert!(result.unwrap_err().to_string().contains("foundryd is not reachable"));
         assert_eq!(foundry_sdk::files::read(campaigns).unwrap(), bytes);
     }
 

@@ -605,7 +605,7 @@ mod tests {
 
     use foundry_sdk::task_block::TaskBlock;
 
-    use crate::gateway::fakes::FakeShellGateway;
+    use crate::gateway::fakes::{FakeShellGateway, exited};
     use crate::shell::CommandResult;
 
     use super::super::test_helpers;
@@ -1166,93 +1166,111 @@ mod tests {
         );
     }
 
+    /// The 2026-10-13 regression: a maintenance run left agent logs under
+    /// `.foundry/logs` in a project that does not ignore `.foundry/`. The
+    /// maintenance commit is made of what `stage_all_but_foundry_dir` staged:
+    /// the project change and the deletion of a file HEAD tracked there.
+    /// (That function's own decisions are tested in `workspace`.)
     #[tokio::test]
-    async fn real_git_pushes_commits_an_agent_already_made() {
-        // End to end against real git: a bare remote, a clone, an agent-style
-        // commit, and a clean tree when the block runs.
-        let tmp = tempfile::tempdir().unwrap();
-        let remote = tmp.path().join("remote.git");
-        let work = tmp.path().join("work");
-        let run = crate::blocks::test_helpers::git_repo::git;
-        run(tmp.path(), &["init", "--bare", "-b", "main", remote.to_str().unwrap()]);
-        run(tmp.path(), &["clone", remote.to_str().unwrap(), work.to_str().unwrap()]);
-        run(&work, &["config", "user.email", "test@example.com"]);
-        run(&work, &["config", "user.name", "Test"]);
-        run(&work, &["checkout", "-b", "main"]);
-        foundry_sdk::files::write(work.join("README.md"), "init").unwrap();
-        run(&work, &["add", "-A"]);
-        run(&work, &["commit", "-m", "init"]);
-        run(&work, &["push", "-u", "origin", "main"]);
-        // The agent's own commit:
-        foundry_sdk::files::write(work.join("Cargo.lock"), "bumped").unwrap();
-        run(&work, &["add", "-A"]);
-        run(&work, &["commit", "-m", "Update thiserror"]);
-
-        let registry = registry_for("my-project", work.to_str().unwrap(), true);
-        let block = CommitAndPush::with_gateways(
-            registry,
-            Arc::new(crate::blocks::test_helpers::git_repo::CleanProcessShellGateway),
-        );
+    async fn maintenance_commit_never_stages_dot_foundry() {
+        let shell = FakeShellGateway::answering(|call| {
+            Ok(match call.args().as_slice() {
+                ["status", "--porcelain"] => ok(" M .foundry/proof.json\n\
+                     \u{20}D .foundry/logs/committed-earlier.stdout.log\n\
+                     \u{20}M Cargo.lock\n\
+                     ?? .foundry/logs/4242-1.stdout.log\n"),
+                ["add" | "reset" | "commit" | "fetch" | "merge" | "push", ..]
+                | ["--literal-pathspecs", "rm", ..] => ok(""),
+                [
+                    "diff",
+                    "--name-only",
+                    "-z",
+                    "--diff-filter=D",
+                    "--",
+                    ".foundry",
+                ] => ok(".foundry/logs/committed-earlier.stdout.log\0"),
+                ["diff", "--cached", "--quiet"] => exited(1, ""),
+                ["rev-list", ..] => ok("1\t0\n"),
+                other => panic!("unexpected git {other:?}"),
+            })
+        });
+        let block =
+            CommitAndPush::with_gateways(registry_for("my-project", "/p", true), shell.clone());
         let trigger = make_trigger_for(EventType::ProjectMaintenanceCompleted, "my-project");
 
         let result = block.execute(&trigger).await.unwrap();
 
         assert!(result.summary.contains("pushed 1 commit(s)"), "{}", result.summary);
         assert_eq!(
-            run(&work, &["rev-parse", "HEAD"]),
-            run(&remote, &["rev-parse", "main"]),
-            "the agent's commit reached the remote"
+            git_calls(&shell)[1..6],
+            [
+                "add -A -- .",
+                "reset -q HEAD -- .foundry",
+                "diff --name-only -z --diff-filter=D -- .foundry",
+                "--literal-pathspecs rm --cached --quiet -- \
+                 .foundry/logs/committed-earlier.stdout.log",
+                "diff --cached --quiet",
+            ]
         );
+        assert_eq!(git_calls(&shell)[6], "commit -m chore(my-project): automated maintenance");
     }
 
-    /// The 2026-10-13 regression, against real git: a maintenance run left
-    /// agent logs under `.foundry/logs` in a project that does not ignore
-    /// `.foundry/`. The maintenance commit carries the project change and
-    /// nothing under `.foundry/`, except the deletion of a file HEAD tracked
-    /// there, so a project can clean up what an earlier run committed.
+    /// Only `.foundry/` content left after the agent: nothing to commit, and
+    /// the run is a successful no-op.
     #[tokio::test]
-    async fn real_git_maintenance_commit_never_stages_dot_foundry() {
-        let tmp = tempfile::tempdir().unwrap();
-        let remote = tmp.path().join("remote.git");
-        let work = tmp.path().join("work");
-        let run = crate::blocks::test_helpers::git_repo::git;
-        run(tmp.path(), &["init", "--bare", "-b", "main", remote.to_str().unwrap()]);
-        run(tmp.path(), &["clone", remote.to_str().unwrap(), work.to_str().unwrap()]);
-        run(&work, &["config", "user.email", "test@example.com"]);
-        run(&work, &["config", "user.name", "Test"]);
-        run(&work, &["checkout", "-b", "main"]);
-        foundry_sdk::files::write(work.join("Cargo.lock"), "old").unwrap();
-        foundry_sdk::files::create_dir_all(work.join(".foundry/logs")).unwrap();
-        foundry_sdk::files::write(
-            work.join(".foundry/logs/committed-earlier.stdout.log"),
-            "old log",
-        )
-        .unwrap();
-        foundry_sdk::files::write(work.join(".foundry/proof.json"), "{}").unwrap();
-        run(&work, &["add", "-A"]);
-        run(&work, &["commit", "-m", "init with legacy .foundry content"]);
-        run(&work, &["push", "-u", "origin", "main"]);
-
-        // The maintenance agent's leftovers.
-        foundry_sdk::files::write(work.join("Cargo.lock"), "bumped").unwrap();
-        foundry_sdk::files::write(work.join(".foundry/logs/4242-1.stdout.log"), "cargo update")
-            .unwrap();
-        foundry_sdk::files::write(work.join(".foundry/logs/4242-1.stderr.log"), "").unwrap();
-        foundry_sdk::files::write(work.join(".foundry/proof.json"), "{\"edited\":true}").unwrap();
-        foundry_sdk::files::remove_file(work.join(".foundry/logs/committed-earlier.stdout.log"))
-            .unwrap();
-
-        let registry = registry_for("my-project", work.to_str().unwrap(), true);
-        let block = CommitAndPush::with_gateways(
-            registry,
-            Arc::new(crate::blocks::test_helpers::git_repo::CleanProcessShellGateway),
-        );
+    async fn only_dot_foundry_changes_make_no_commit() {
+        let shell = FakeShellGateway::answering(|call| {
+            Ok(match call.args().as_slice() {
+                ["status", "--porcelain"] => ok("?? .foundry/\n"),
+                ["add" | "reset" | "diff", ..] => ok(""),
+                other => panic!("unexpected git {other:?}"),
+            })
+        });
+        let block =
+            CommitAndPush::with_gateways(registry_for("my-project", "/p", false), shell.clone());
         let trigger = make_trigger_for(EventType::ProjectMaintenanceCompleted, "my-project");
 
         let result = block.execute(&trigger).await.unwrap();
 
+        assert!(result.success, "{}", result.summary);
+        assert!(result.events.is_empty(), "no commit event: {:?}", result.events);
+        assert_eq!(git_calls(&shell).last().map(String::as_str), Some("diff --cached --quiet"));
+    }
+
+    /// Three runs of one project against a real origin: a maintenance run that
+    /// left `.foundry/` content behind, one whose agent committed its own work,
+    /// and one with nothing but `.foundry/` content.
+    #[tokio::test]
+    #[ignore = "integration: real git"]
+    async fn real_git_commits_and_pushes_project_changes_and_nothing_from_dot_foundry() {
+        use crate::blocks::test_helpers::git_repo::{CleanProcessShellGateway, git, repo};
+        let repo = repo();
+        let (work, remote) = (&repo.work, &repo.remote);
+        let write = |file: &str, contents: &str| {
+            foundry_sdk::files::create_dir_all(work.join(".foundry/logs")).unwrap();
+            foundry_sdk::files::write(work.join(file), contents).unwrap();
+        };
+        let block = CommitAndPush::with_gateways(
+            registry_for("my-project", work.to_str().unwrap(), true),
+            Arc::new(CleanProcessShellGateway),
+        );
+        let trigger = make_trigger_for(EventType::ProjectMaintenanceCompleted, "my-project");
+        write("Cargo.lock", "old");
+        write(".foundry/logs/committed-earlier.stdout.log", "old log");
+        write(".foundry/proof.json", "{}");
+        git(work, &["add", "-A"]);
+        git(work, &["commit", "-m", "init with legacy .foundry content"]);
+        git(work, &["push", "origin", "main"]);
+
+        write("Cargo.lock", "bumped");
+        write(".foundry/logs/4242-1.stdout.log", "cargo update");
+        write(".foundry/logs/4242-1.stderr.log", "");
+        write(".foundry/proof.json", "{\"edited\":true}");
+        foundry_sdk::files::remove_file(work.join(".foundry/logs/committed-earlier.stdout.log"))
+            .unwrap();
+        let result = block.execute(&trigger).await.unwrap();
         assert!(result.summary.contains("pushed 1 commit(s)"), "{}", result.summary);
-        let changed = run(&remote, &["show", "--name-status", "--format=%s", "main"]);
+        let changed = git(remote, &["show", "--name-status", "--format=%s", "main"]);
         assert_eq!(
             changed.lines().filter(|l| !l.is_empty()).collect::<Vec<_>>(),
             [
@@ -1262,39 +1280,20 @@ mod tests {
             ],
             "only the project change and the tracked deletion land"
         );
-        assert_eq!(run(&remote, &["show", "main:.foundry/proof.json"]), "{}");
-    }
+        assert_eq!(git(remote, &["show", "main:.foundry/proof.json"]), "{}");
 
-    /// Only `.foundry/` content left after the agent: nothing to commit, and
-    /// the run is a successful no-op.
-    #[tokio::test]
-    async fn real_git_only_dot_foundry_changes_make_no_commit() {
-        let tmp = tempfile::tempdir().unwrap();
-        let work = tmp.path().join("work");
-        let run = crate::blocks::test_helpers::git_repo::git;
-        run(tmp.path(), &["init", "-b", "main", work.to_str().unwrap()]);
-        run(&work, &["config", "user.email", "test@example.com"]);
-        run(&work, &["config", "user.name", "Test"]);
-        foundry_sdk::files::write(work.join("README.md"), "init").unwrap();
-        run(&work, &["add", "-A"]);
-        run(&work, &["commit", "-m", "init"]);
-        let head = run(&work, &["rev-parse", "HEAD"]);
-        foundry_sdk::files::create_dir_all(work.join(".foundry/logs")).unwrap();
-        foundry_sdk::files::write(work.join(".foundry/logs/1.stdout.log"), "output").unwrap();
-
-        let registry = registry_for("my-project", work.to_str().unwrap(), false);
-        let block = CommitAndPush::with_gateways(
-            registry,
-            Arc::new(crate::blocks::test_helpers::git_repo::CleanProcessShellGateway),
-        );
-        let trigger = make_trigger_for(EventType::ProjectMaintenanceCompleted, "my-project");
-
+        write("Cargo.lock", "bumped again");
+        git(work, &["commit", "-m", "Update thiserror", "Cargo.lock"]);
+        let agents = git(work, &["rev-parse", "HEAD"]);
         let result = block.execute(&trigger).await.unwrap();
+        assert!(result.summary.contains("pushed 1 commit(s)"), "{}", result.summary);
+        assert_eq!(git(remote, &["rev-parse", "main"]), agents, "the agent's commit, as it was");
 
-        assert!(result.success, "{}", result.summary);
+        write(".foundry/logs/1.stdout.log", "output");
+        let result = block.execute(&trigger).await.unwrap();
         assert!(result.events.is_empty(), "no commit event: {:?}", result.events);
-        assert_eq!(run(&work, &["rev-parse", "HEAD"]), head);
-        assert_eq!(run(&work, &["diff", "--cached", "--name-only"]), "", "nothing left staged");
+        assert_eq!(git(work, &["rev-parse", "HEAD"]), agents);
+        assert_eq!(git(work, &["diff", "--cached", "--name-only"]), "", "nothing left staged");
     }
 
     #[test]
@@ -1546,41 +1545,6 @@ mod tests {
         let policy = block.retry_policy();
         assert_eq!(policy.max_retries, 2);
         assert_eq!(policy.backoff, Duration::from_secs(5));
-    }
-
-    // -- Real git repo tests for commit message variants --
-
-    async fn init_git_repo_real(dir: &std::path::Path) {
-        crate::shell::run(dir, "git", &["init"], None, None).await.unwrap();
-        crate::shell::run(dir, "git", &["config", "user.email", "test@example.com"], None, None)
-            .await
-            .unwrap();
-        crate::shell::run(dir, "git", &["config", "user.name", "Test"], None, None)
-            .await
-            .unwrap();
-        foundry_sdk::files::write(dir.join("README.md"), "init").unwrap();
-        crate::shell::run(dir, "git", &["add", "-A"], None, None).await.unwrap();
-        crate::shell::run(dir, "git", &["commit", "-m", "init"], None, None)
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn real_git_dirty_tree_commits_with_correct_message() {
-        let tmp = tempfile::tempdir().unwrap();
-        init_git_repo_real(tmp.path()).await;
-        foundry_sdk::files::write(tmp.path().join("change.txt"), "change").unwrap();
-
-        let registry = registry_for("my-project", tmp.path().to_str().unwrap(), false);
-        let block = CommitAndPush::new(registry);
-        let trigger = make_trigger("my-project", "CVE-2026-9999");
-
-        let result = block.execute(&trigger).await.unwrap();
-
-        assert!(result.success);
-        assert_eq!(result.events.len(), 1);
-        let msg = result.events[0].payload["message"].as_str().unwrap();
-        assert!(msg.contains("remediation"), "expected 'remediation' in '{msg}'");
     }
 
     // --- decide_commit pure function tests ---

@@ -49,11 +49,16 @@ pub fn local_operator_origin(origin: Option<&str>) -> String {
 }
 
 /// This machine's hostname, or `None` when it cannot be determined.
+fn hostname() -> Option<String> {
+    hostname_from(std::process::Command::new("hostname").output())
+}
+
+/// The name a `hostname` process answered with, or `None` when it gave none.
 ///
 /// A hostname lookup is not worth failing a dispatch over, so the fault is
 /// absorbed: the caller records [`UNKNOWN_HOST`] instead.
-fn hostname() -> Option<String> {
-    match std::process::Command::new("hostname").output() {
+fn hostname_from(lookup: std::io::Result<std::process::Output>) -> Option<String> {
+    match lookup {
         Ok(output) if output.status.success() => {
             let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
             if name.is_empty() { None } else { Some(name) }
@@ -108,9 +113,27 @@ mod tests {
     }
 
     #[test]
-    fn the_local_lookup_always_produces_an_origin() {
-        // Whether or not this machine answers a hostname lookup, a dispatch
-        // from the CLI always carries operator context — it never fails here.
-        assert!(local_operator_origin(Some("by hand")).ends_with(": by hand"));
+    fn a_hostname_lookup_answers_only_with_a_name() {
+        let answered = |code: i32, stdout: &str| {
+            Ok(std::process::Output {
+                status: std::os::unix::process::ExitStatusExt::from_raw(code << 8),
+                stdout: stdout.as_bytes().to_vec(),
+                stderr: Vec::new(),
+            })
+        };
+
+        assert_eq!(hostname_from(answered(0, "workbench\n")).as_deref(), Some("workbench"));
+        assert_eq!(hostname_from(answered(0, "\n")), None);
+        assert_eq!(hostname_from(answered(1, "workbench\n")), None);
+        assert_eq!(hostname_from(Err(std::io::ErrorKind::NotFound.into())), None);
+    }
+
+    #[test]
+    fn a_dispatch_always_carries_an_origin_whatever_the_lookup_says() {
+        let lookup = hostname_from(Err(std::io::ErrorKind::NotFound.into()));
+        assert_eq!(
+            operator_origin(lookup.as_deref(), Some("by hand")),
+            "host unknown host: by hand"
+        );
     }
 }

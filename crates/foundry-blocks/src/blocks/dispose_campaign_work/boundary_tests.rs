@@ -1,10 +1,8 @@
-//! `campaign cancel --now` against real Git: a checkout, a bare origin and a
-//! campaign cycle worktree holding uncommitted work.
+//! `campaign cancel --now` from end to end: a checkout, a bare origin and a
+//! campaign cycle worktree holding uncommitted work, all in memory.
 //!
 //! The blocks are routed the way the engine routes them, by `sinks_on` and
-//! `accepts`, following every event they emit. Each scenario runs in a child
-//! process so `FOUNDRY_WORKTREES_DIR`, `FOUNDRY_PRESERVED_DIR` and the global
-//! Git configuration never leak into parallel tests.
+//! `accepts`, following every event they emit.
 
 use foundry_sdk::files::FileProbe as _;
 use std::path::{Path, PathBuf};
@@ -19,6 +17,7 @@ use foundry_sdk::payload::{
 };
 use foundry_sdk::registry::Registry;
 use foundry_sdk::task_block::TaskBlock;
+use foundry_sdk::test_support::{MemoryDir, MemoryGit};
 use foundry_sdk::throttle::Throttle;
 use foundry_sdk::time::UtcDateTime;
 use foundry_sdk::work_item::{
@@ -39,34 +38,21 @@ const WORKSPACE: &str = "ship-c2-abcdef";
 const BRANCH: &str = "foundry-task/demo-ship-c2-abcdef";
 const TRACE: &str = "cccccccccccccccccccccccccccccccc";
 const ABORTED_ROOT: &str = "evt_aborted";
-const CHILD_ENV: &str = "FOUNDRY_CANCEL_BOUNDARY_ROOT";
 
-async fn git(path: &Path, args: &[&str]) -> String {
-    let result = crate::shell::run(path, "git", args, None, None).await.unwrap();
-    assert!(result.success, "git {args:?}: {}", result.stderr);
-    result.stdout.trim_end().to_owned()
-}
-
-async fn local(checkout: &Path, branch: &str) -> bool {
-    crate::shell::run(
+fn local(git: &MemoryGit, checkout: &Path, branch: &str) -> bool {
+    git.succeeds(
         checkout,
-        "git",
         &[
-            "rev-parse",
+            "show-ref",
             "--verify",
             "--quiet",
             &format!("refs/heads/{branch}"),
         ],
-        None,
-        None,
     )
-    .await
-    .unwrap()
-    .success
 }
 
-async fn on_origin(checkout: &Path, branch: &str) -> bool {
-    !git(
+fn on_origin(git: &MemoryGit, checkout: &Path, branch: &str) -> bool {
+    !git.git(
         checkout,
         &[
             "ls-remote",
@@ -75,12 +61,12 @@ async fn on_origin(checkout: &Path, branch: &str) -> bool {
             &format!("refs/heads/{branch}"),
         ],
     )
-    .await
     .is_empty()
 }
 
 /// A campaign cycle aborted mid-agent, before anything was cancelled.
 struct World {
+    git: Arc<MemoryGit>,
     root: PathBuf,
     checkout: PathBuf,
     worktree: PathBuf,
@@ -91,24 +77,25 @@ struct World {
 }
 
 impl World {
-    async fn new(root: &Path) -> Self {
+    fn new(root: &Path) -> Self {
+        let git = MemoryGit::new();
         let remote = root.join("origin.git");
         let checkout = root.join("checkout");
-        git(root, &["init", "--bare", remote.to_str().unwrap()]).await;
-        git(root, &["init", "-b", "main", checkout.to_str().unwrap()]).await;
-        git(&checkout, &["config", "user.name", "Test"]).await;
-        git(&checkout, &["config", "user.email", "test@example.com"]).await;
+        git.git(root, &["init", "--bare", remote.to_str().unwrap()]);
+        git.git(root, &["init", "-b", "main", checkout.to_str().unwrap()]);
+        git.git(&checkout, &["config", "user.name", "Test"]);
+        git.git(&checkout, &["config", "user.email", "test@example.com"]);
         foundry_sdk::files::write(checkout.join("app.txt"), "base\n").unwrap();
-        git(&checkout, &["add", "app.txt"]).await;
-        git(&checkout, &["commit", "-q", "-m", "base"]).await;
-        git(&checkout, &["remote", "add", "origin", remote.to_str().unwrap()]).await;
-        git(&checkout, &["push", "-q", "-u", "origin", "main"]).await;
+        git.git(&checkout, &["add", "app.txt"]);
+        git.git(&checkout, &["commit", "-q", "-m", "base"]);
+        git.git(&checkout, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        git.git(&checkout, &["push", "-q", "-u", "origin", "main"]);
 
         // The cycle's worktree, as `prepare_task_workspace` lays it out, with
         // the agent's uncommitted edit in it.
         let worktree = root.join("worktrees").join(PROJECT).join(WORKSPACE);
         foundry_sdk::files::create_dir_all(worktree.parent().unwrap()).unwrap();
-        git(
+        git.git(
             &checkout,
             &[
                 "worktree",
@@ -119,8 +106,7 @@ impl World {
                 worktree.to_str().unwrap(),
                 "main",
             ],
-        )
-        .await;
+        );
         foundry_sdk::files::write(worktree.join("app.txt"), "half-finished change\n").unwrap();
 
         let mut item = WorkItem::dispatched(
@@ -172,6 +158,7 @@ impl World {
         .unwrap();
 
         Self {
+            git,
             registry: registry_with_project(PROJECT, checkout.to_str().unwrap()),
             root: root.to_path_buf(),
             checkout,
@@ -186,18 +173,26 @@ impl World {
         let worktrees = self.root.join("worktrees");
         vec![
             Box::new(
-                DisposeCampaignWork::new(Arc::clone(&self.registry), self.ledger.clone())
-                    .with_home(worktrees.clone(), self.root.join("preserved")),
+                DisposeCampaignWork::with_gateways(
+                    Arc::clone(&self.registry),
+                    self.git.clone(),
+                    self.ledger.clone(),
+                )
+                .with_home(worktrees.clone(), self.root.join("preserved")),
             ),
             Box::new(SettleCarriedCampaignWork::new(self.ledger.clone(), self.campaigns.clone())),
-            Box::new(DisposeCancelledWork::new(
-                Arc::clone(&self.registry),
-                self.ledger.clone(),
-                worktrees.clone(),
-            )),
+            Box::new(
+                DisposeCancelledWork::new(
+                    Arc::clone(&self.registry),
+                    self.ledger.clone(),
+                    worktrees.clone(),
+                )
+                .with_shell(self.git.clone()),
+            ),
             Box::new(
                 SettleWorkItem::with_registry(self.ledger.clone(), Arc::clone(&self.registry))
-                    .with_worktrees(worktrees),
+                    .with_worktrees(worktrees)
+                    .with_shell(self.git.clone()),
             ),
         ]
     }
@@ -259,7 +254,8 @@ impl World {
             self.root.join("events"),
             self.root.join("digest"),
         )
-        .with_sweep_after(Some(Duration::ZERO));
+        .with_sweep_after(Some(Duration::ZERO))
+        .with_shell(self.git.clone());
         let result = block
             .execute(&make_trigger(
                 EventType::WorkReconcileStarted,
@@ -285,8 +281,8 @@ impl World {
 /// orphan sweep. A genuine orphan in the same repository is swept, so the
 /// sweep was live.
 async fn plain_now_keeps_the_cycle_preserved(root: &Path) -> World {
-    let world = World::new(root).await;
-    git(&world.checkout, &["branch", "foundry-task/demo-orphan", "main"]).await;
+    let world = World::new(root);
+    world.git.git(&world.checkout, &["branch", "foundry-task/demo-orphan", "main"]);
 
     let events = world.cancel_now(false).await;
 
@@ -302,9 +298,9 @@ async fn plain_now_keeps_the_cycle_preserved(root: &Path) -> World {
         && event.payload["item_id"] == world.item.as_str()
         && event.payload["state"] == "preserved"));
     assert!(!world.worktree.present(), "the work is on the branch, not the worktree");
-    assert!(local(&world.checkout, BRANCH).await);
-    assert!(on_origin(&world.checkout, BRANCH).await);
-    let preserved = git(&world.checkout, &["show", &format!("{BRANCH}:app.txt")]).await;
+    assert!(local(&world.git, &world.checkout, BRANCH));
+    assert!(on_origin(&world.git, &world.checkout, BRANCH));
+    let preserved = world.git.git(&world.checkout, &["show", &format!("{BRANCH}:app.txt")]);
     assert_eq!(preserved, "half-finished change", "the uncommitted edit was committed");
 
     let swept = world.sweep().await;
@@ -313,8 +309,8 @@ async fn plain_now_keeps_the_cycle_preserved(root: &Path) -> World {
         "{swept:?}"
     );
     assert!(swept.iter().all(|identity| !identity.contains(BRANCH)), "{swept:?}");
-    assert!(local(&world.checkout, BRANCH).await);
-    assert!(on_origin(&world.checkout, BRANCH).await);
+    assert!(local(&world.git, &world.checkout, BRANCH));
+    assert!(on_origin(&world.git, &world.checkout, BRANCH));
     assert_eq!(world.item(), kept, "the sweep left the kept item alone");
     world
 }
@@ -324,9 +320,11 @@ async fn plain_now_then_a_resumed_landing_disposes(root: &Path) {
 
     // `foundry queue resume` admits a task that resumes the kept cycle; that
     // task's work reaches trunk.
-    git(&world.checkout, &["merge", "-q", "--no-ff", "-m", "land", BRANCH]).await;
-    git(&world.checkout, &["push", "-q", "origin", "main"]).await;
-    let landed = git(&world.checkout, &["rev-parse", "HEAD"]).await;
+    world
+        .git
+        .git(&world.checkout, &["merge", "-q", "--no-ff", "-m", "land", BRANCH]);
+    world.git.git(&world.checkout, &["push", "-q", "origin", "main"]);
+    let landed = world.git.git(&world.checkout, &["rev-parse", "HEAD"]);
     let child_trace = "d".repeat(32);
     let mut child = WorkItem::dispatched(
         WorkItemSpec {
@@ -370,8 +368,8 @@ async fn plain_now_then_a_resumed_landing_disposes(root: &Path) {
         .await;
 
     assert_eq!(world.item().state, WorkItemState::Landed);
-    assert!(!local(&world.checkout, BRANCH).await);
-    assert!(!on_origin(&world.checkout, BRANCH).await);
+    assert!(!local(&world.git, &world.checkout, BRANCH));
+    assert!(!on_origin(&world.git, &world.checkout, BRANCH));
 }
 
 async fn plain_now_then_a_close_disposes(root: &Path) {
@@ -404,12 +402,12 @@ async fn plain_now_then_a_close_disposes(root: &Path) {
         .await;
 
     assert_eq!(world.item().state, WorkItemState::Cancelled);
-    assert!(!local(&world.checkout, BRANCH).await);
-    assert!(!on_origin(&world.checkout, BRANCH).await);
+    assert!(!local(&world.git, &world.checkout, BRANCH));
+    assert!(!on_origin(&world.git, &world.checkout, BRANCH));
 }
 
 async fn discard_work_disposes(root: &Path) {
-    let world = World::new(root).await;
+    let world = World::new(root);
 
     let events = world.cancel_now(true).await;
 
@@ -419,84 +417,29 @@ async fn discard_work_disposes(root: &Path) {
     assert!(events.iter().any(|event| event.event_type == EventType::WorkItemCancelled
         && event.payload["item_id"] == world.item.as_str()));
     assert!(!world.worktree.present());
-    assert!(!local(&world.checkout, BRANCH).await);
-    assert!(!on_origin(&world.checkout, BRANCH).await, "discarded work is never pushed");
-}
-
-async fn scenario(name: &str, root: &Path) {
-    match name {
-        "plain" => {
-            plain_now_keeps_the_cycle_preserved(root).await;
-        }
-        "resumed" => plain_now_then_a_resumed_landing_disposes(root).await,
-        "closed" => plain_now_then_a_close_disposes(root).await,
-        "discard" => discard_work_disposes(root).await,
-        other => panic!("unknown scenario {other}"),
-    }
-}
-
-/// Run `scenario` in a child process with its own Foundry roots and an empty
-/// global Git configuration.
-async fn isolated(scenario_name: &str, test: &str) {
-    if let Some(root) = std::env::var_os(CHILD_ENV) {
-        scenario(scenario_name, Path::new(&root)).await;
-        return;
-    }
-    let root = tempfile::tempdir().unwrap();
-    let global = root.path().join("gitconfig");
-    foundry_sdk::files::write(&global, "").unwrap();
-    let output = tokio::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test, "--nocapture"])
-        .env(CHILD_ENV, root.path())
-        .env("FOUNDRY_WORKTREES_DIR", root.path().join("worktrees"))
-        .env("FOUNDRY_PRESERVED_DIR", root.path().join("preserved"))
-        .env("GIT_CONFIG_GLOBAL", global)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .output()
-        .await
-        .unwrap();
+    assert!(!local(&world.git, &world.checkout, BRANCH));
     assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        !on_origin(&world.git, &world.checkout, BRANCH),
+        "discarded work is never pushed"
     );
 }
 
 #[tokio::test]
 async fn plain_cancel_now_leaves_a_preserved_cycle_that_survives_disposal_and_the_sweep() {
-    isolated(
-        "plain",
-        "blocks::dispose_campaign_work::boundary_tests::plain_cancel_now_leaves_a_preserved_cycle_that_survives_disposal_and_the_sweep",
-    )
-    .await;
+    plain_now_keeps_the_cycle_preserved(MemoryDir::new().path()).await;
 }
 
 #[tokio::test]
 async fn cancel_now_with_discard_work_disposes_of_the_cycle() {
-    isolated(
-        "discard",
-        "blocks::dispose_campaign_work::boundary_tests::cancel_now_with_discard_work_disposes_of_the_cycle",
-    )
-    .await;
+    discard_work_disposes(MemoryDir::new().path()).await;
 }
 
 #[tokio::test]
 async fn a_kept_cycle_resumed_and_landed_is_disposed_of() {
-    isolated(
-        "resumed",
-        "blocks::dispose_campaign_work::boundary_tests::a_kept_cycle_resumed_and_landed_is_disposed_of",
-    )
-    .await;
+    plain_now_then_a_resumed_landing_disposes(MemoryDir::new().path()).await;
 }
 
 #[tokio::test]
 async fn a_kept_cycle_closed_by_its_owner_is_disposed_of() {
-    isolated(
-        "closed",
-        "blocks::dispose_campaign_work::boundary_tests::a_kept_cycle_closed_by_its_owner_is_disposed_of",
-    )
-    .await;
+    plain_now_then_a_close_disposes(MemoryDir::new().path()).await;
 }

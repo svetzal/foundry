@@ -12,49 +12,59 @@ use foundry_sdk::event::EventType;
 use foundry_sdk::sentinel::SentinelStore;
 use foundry_sdk::throttle::Throttle;
 
-use crate::daemon::{connect_daemon_required, status_to_anyhow};
+use crate::daemon::{DaemonTransport, connect_daemon_required, status_to_anyhow};
+use crate::proto::foundry_client::FoundryClient;
 use crate::proto::{
     Sentinel, SentinelDisableRequest, SentinelEnableRequest, SentinelListRequest,
     SentinelShowRequest,
 };
 use crate::render;
 
+/// `foundry sentinel list`.
 pub async fn list(sentinels_path: &Path, addr: &str, offline: bool) -> Result<()> {
-    if offline {
-        return list_offline(sentinels_path);
-    }
+    let output = if offline {
+        list_offline(sentinels_path)?
+    } else {
+        let hint = sentinel_offline_hint("list");
+        list_with(&mut connect_daemon_required(addr, &hint).await?).await?
+    };
+    print!("{output}");
+    Ok(())
+}
 
-    let mut client = connect_daemon_required(addr, &sentinel_offline_hint("list")).await?;
+/// The daemon's sentinels, as text.
+pub async fn list_with<T: DaemonTransport>(client: &mut FoundryClient<T>) -> Result<String> {
     let response = client
         .sentinel_list(SentinelListRequest {})
         .await
         .map_err(status_to_anyhow)?
         .into_inner();
     let entries = response.sentinels.iter().map(entry_from_proto).collect::<Result<Vec<_>>>()?;
-
-    render_sentinel_table(&entries);
-    Ok(())
+    Ok(sentinels_text(&entries))
 }
 
-fn list_offline(sentinels_path: &Path) -> Result<()> {
-    let store = SentinelStore::load(sentinels_path)?;
-
-    if store.sentinels.is_empty() {
-        println!("No sentinels configured.");
-        return Ok(());
-    }
-
-    print!("{}", render::sentinel::sentinel_table(&store.sentinels));
-    Ok(())
+/// The sentinels in the store file, as text.
+pub fn list_offline(sentinels_path: &Path) -> Result<String> {
+    Ok(sentinels_text(&SentinelStore::load(sentinels_path)?.sentinels))
 }
 
+/// `foundry sentinel show <name>`.
 pub async fn show(sentinels_path: &Path, addr: &str, offline: bool, name: &str) -> Result<()> {
-    if offline {
-        return show_offline(sentinels_path, name);
-    }
+    let output = if offline {
+        show_offline(sentinels_path, name)?
+    } else {
+        let hint = sentinel_offline_hint(&format!("show {name}"));
+        show_with(&mut connect_daemon_required(addr, &hint).await?, name).await?
+    };
+    print!("{output}");
+    Ok(())
+}
 
-    let mut client =
-        connect_daemon_required(addr, &sentinel_offline_hint(&format!("show {name}"))).await?;
+/// The daemon's sentinel `name`, as text.
+pub async fn show_with<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    name: &str,
+) -> Result<String> {
     let response = client
         .sentinel_show(SentinelShowRequest {
             name: name.to_string(),
@@ -65,84 +75,95 @@ pub async fn show(sentinels_path: &Path, addr: &str, offline: bool, name: &str) 
     let sentinel = response
         .sentinel
         .ok_or_else(|| anyhow::anyhow!("daemon returned no sentinel for '{name}'"))?;
-
-    print!("{}", render::sentinel::sentinel_detail(&entry_from_proto(&sentinel)?));
-    Ok(())
+    Ok(render::sentinel::sentinel_detail(&entry_from_proto(&sentinel)?))
 }
 
-fn show_offline(sentinels_path: &Path, name: &str) -> Result<()> {
+/// The sentinel `name` in the store file, as text.
+pub fn show_offline(sentinels_path: &Path, name: &str) -> Result<String> {
     let store = SentinelStore::load(sentinels_path)?;
     let Some(entry) = store.find_sentinel(name) else {
         bail!("Sentinel '{name}' not found");
     };
+    Ok(render::sentinel::sentinel_detail(entry))
+}
 
-    print!("{}", render::sentinel::sentinel_detail(entry));
+/// `foundry sentinel enable <name>`.
+pub async fn enable(sentinels_path: &Path, addr: &str, offline: bool, name: &str) -> Result<()> {
+    let output = if offline {
+        enable_offline(sentinels_path, name)?
+    } else {
+        let hint = sentinel_offline_hint(&format!("enable {name}"));
+        enable_with(&mut connect_daemon_required(addr, &hint).await?, name).await?
+    };
+    print!("{output}");
     Ok(())
 }
 
-pub async fn enable(sentinels_path: &Path, addr: &str, offline: bool, name: &str) -> Result<()> {
-    if offline {
-        enable_offline(sentinels_path, name)?;
-        println!("Enabled sentinel '{name}'.");
-        return Ok(());
-    }
-
-    let mut client =
-        connect_daemon_required(addr, &sentinel_offline_hint(&format!("enable {name}"))).await?;
+/// Ask the daemon to enable the sentinel `name`.
+pub async fn enable_with<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    name: &str,
+) -> Result<String> {
     client
         .sentinel_enable(SentinelEnableRequest {
             name: name.to_string(),
         })
         .await
         .map_err(status_to_anyhow)?;
-    println!("Enabled sentinel '{name}'.");
+    Ok(format!("Enabled sentinel '{name}'.\n"))
+}
+
+/// Enable the sentinel `name` in the store file.
+pub fn enable_offline(sentinels_path: &Path, name: &str) -> Result<String> {
+    let mut store = SentinelStore::load(sentinels_path)?;
+    store.enable(name).map_err(|e| anyhow::anyhow!("{e}"))?;
+    store.save(sentinels_path)?;
+    Ok(format!("Enabled sentinel '{name}'.\n"))
+}
+
+/// `foundry sentinel disable <name>`.
+pub async fn disable(sentinels_path: &Path, addr: &str, offline: bool, name: &str) -> Result<()> {
+    let output = if offline {
+        disable_offline(sentinels_path, name)?
+    } else {
+        let hint = sentinel_offline_hint(&format!("disable {name}"));
+        disable_with(&mut connect_daemon_required(addr, &hint).await?, name).await?
+    };
+    print!("{output}");
     Ok(())
 }
 
-pub async fn disable(sentinels_path: &Path, addr: &str, offline: bool, name: &str) -> Result<()> {
-    if offline {
-        disable_offline(sentinels_path, name)?;
-        println!("Disabled sentinel '{name}'.");
-        return Ok(());
-    }
-
-    let mut client =
-        connect_daemon_required(addr, &sentinel_offline_hint(&format!("disable {name}"))).await?;
+/// Ask the daemon to disable the sentinel `name`.
+pub async fn disable_with<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    name: &str,
+) -> Result<String> {
     client
         .sentinel_disable(SentinelDisableRequest {
             name: name.to_string(),
         })
         .await
         .map_err(status_to_anyhow)?;
-    println!("Disabled sentinel '{name}'.");
-    Ok(())
+    Ok(format!("Disabled sentinel '{name}'.\n"))
 }
 
-fn enable_offline(sentinels_path: &Path, name: &str) -> Result<()> {
-    let mut store = SentinelStore::load(sentinels_path)?;
-    store.enable(name).map_err(|e| anyhow::anyhow!("{e}"))?;
-    store.save(sentinels_path)?;
-    Ok(())
-}
-
-fn disable_offline(sentinels_path: &Path, name: &str) -> Result<()> {
+/// Disable the sentinel `name` in the store file.
+pub fn disable_offline(sentinels_path: &Path, name: &str) -> Result<String> {
     let mut store = SentinelStore::load(sentinels_path)?;
     store.disable(name).map_err(|e| anyhow::anyhow!("{e}"))?;
     store.save(sentinels_path)?;
-    Ok(())
+    Ok(format!("Disabled sentinel '{name}'.\n"))
 }
 
 fn sentinel_offline_hint(command_suffix: &str) -> String {
     format!("foundry sentinel {command_suffix} --offline")
 }
 
-fn render_sentinel_table(entries: &[foundry_sdk::sentinel::SentinelEntry]) {
+fn sentinels_text(entries: &[foundry_sdk::sentinel::SentinelEntry]) -> String {
     if entries.is_empty() {
-        println!("No sentinels configured.");
-        return;
+        return "No sentinels configured.\n".to_string();
     }
-
-    print!("{}", render::sentinel::sentinel_table(entries));
+    render::sentinel::sentinel_table(entries)
 }
 
 fn entry_from_proto(proto: &Sentinel) -> Result<foundry_sdk::sentinel::SentinelEntry> {

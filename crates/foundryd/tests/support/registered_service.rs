@@ -16,26 +16,45 @@ use serde_json::json;
 use tokio::sync::{Notify, broadcast};
 
 pub fn client(home: &std::path::Path) -> in_process::Client {
+    let (_ctx, service) =
+        service_over(home, sample_registry(home), SentinelStore::default_seed(), vec![]);
+    in_process::connect(in_process::serve(service))
+}
+
+/// The service over the stores in `home`, holding `registry` and `sentinels`
+/// and running `blocks`, and the runtime it shares with whatever else the test
+/// drives.
+pub fn service_over(
+    home: &std::path::Path,
+    registry: Registry,
+    sentinels: SentinelStore,
+    blocks: Vec<Box<dyn foundry_sdk::task_block::TaskBlock>>,
+) -> (RuntimeContext, FoundryService) {
     let (event_tx, _receiver) = broadcast::channel(64);
     let writer = Arc::new(TraceWriter::new(home.join("traces").to_str().unwrap()));
-    let registry = Arc::new(RwLock::new(sample_registry(home)));
+    let registry = Arc::new(RwLock::new(registry));
+    let pacing = foundry_sdk::pacing::PacingPaths {
+        limits: home.join("pacing.json"),
+        state: home.join("pacing-state.json"),
+    };
     let event_writer =
         Arc::new(foundry_engine::event_writer::EventWriter::new(home.join("events")));
     let admission = foundryd::work_admission::DurableWorkAdmission::new(
         home.join("work-items.json"),
         registry.clone(),
-        foundry_sdk::pacing::PacingPaths {
-            limits: home.join("pacing.json"),
-            state: home.join("pacing-state.json"),
-        },
+        pacing.clone(),
         event_tx.clone(),
         event_writer.clone(),
         writer.clone(),
     )
     .with_campaigns_path(home.join("campaigns.json"));
+    let mut engine = Engine::new();
+    for block in blocks {
+        engine.register(block);
+    }
     let ctx = RuntimeContext {
         engine: Arc::new(
-            Engine::new()
+            engine
                 .with_event_writer(event_writer)
                 .with_event_broadcaster(event_tx.clone())
                 .with_work_admission(Arc::new(admission)),
@@ -50,18 +69,19 @@ pub fn client(home: &std::path::Path) -> in_process::Client {
         registry,
     };
     let service = FoundryService::new(
-        ctx,
+        ctx.clone(),
         StoreConfig {
             campaigns_path: home.join("campaigns.json"),
             work_items_path: home.join("work-items.json"),
             events_dir: home.join("events"),
             registry_path: home.join("registry.json"),
-            sentinels: Arc::new(RwLock::new(SentinelStore::default_seed())),
+            sentinels: Arc::new(RwLock::new(sentinels)),
             sentinels_path: home.join("sentinels.json"),
             scheduler_reload: Arc::new(Notify::new()),
         },
-    );
-    in_process::connect(in_process::serve(service))
+    )
+    .with_pacing(pacing, Arc::new(Notify::new()));
+    (ctx, service)
 }
 
 /// The daemon's registry: one project, `sample`, checked out at the Foundry home.

@@ -1,16 +1,18 @@
-//! Real Git regressions. Child processes isolate global Git and Foundry path settings
-//! without changing the environment of parallel workspace tests.
+//! Reconciliation against Git in memory, and three integration tests of real
+//! Git under hostile configuration. Those run in child processes, which
+//! isolates global Git and Foundry path settings from parallel tests.
 use foundry_sdk::files::FileProbe as _;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 use tokio::process::Command;
 
 use anyhow::Result;
 use foundry_sdk::gateway::{CommandResult, ShellGateway};
 use foundry_sdk::payload::WorkReconcileCompletedPayload;
 use foundry_sdk::task_block::TaskBlock;
+use foundry_sdk::test_support::{MemoryDir, MemoryGit};
 
 use super::ReconcileWork;
 use crate::blocks::test_helpers::{make_trigger, registry_with_project};
@@ -372,12 +374,14 @@ async fn isolated(mode: &str, name: &str) {
 }
 
 #[tokio::test]
+#[ignore = "integration: real git under hostile configuration"]
 async fn reconciliation_preserves_fresh_startup() {
     isolated("fresh", "blocks::work_reconcile::tests::reconciliation_preserves_fresh_startup")
         .await;
 }
 
 #[tokio::test]
+#[ignore = "integration: real git under hostile configuration"]
 async fn reconciliation_preserves_remote_continuation() {
     isolated(
         "remote",
@@ -387,6 +391,7 @@ async fn reconciliation_preserves_remote_continuation() {
 }
 
 #[tokio::test]
+#[ignore = "integration: real git under hostile configuration"]
 async fn reconciliation_preserves_bundle_continuation() {
     isolated(
         "bundle",
@@ -395,45 +400,63 @@ async fn reconciliation_preserves_bundle_continuation() {
     .await;
 }
 
+/// Git in memory whose clock starts ten minutes ago: its commits are young,
+/// and older than an item started now.
+fn in_memory_git() -> Arc<MemoryGit> {
+    MemoryGit::starting_at(foundry_sdk::time::UtcDateTime::now().timestamp() - 600)
+}
+
+/// Inventory runs between a task's own fetch and its use of `FETCH_HEAD`, in a
+/// checkout whose configuration may prune or fetch tags. These flags are what
+/// leaves that task's evidence alone; the ignored startup tests above show
+/// real Git honouring them under hostile configuration.
+#[tokio::test]
+async fn the_inventory_fetch_writes_no_fetch_head_and_neither_prunes_nor_takes_tags() {
+    let root = MemoryDir::new();
+    let git = in_memory_git();
+    let (checkout, _, _) = trunk_fixture(&git, root.path(), false, false);
+
+    reconcile_unowned(&git, root.path(), &checkout, serde_json::json!({})).await;
+
+    let commands = git.invocations();
+    let fetches: Vec<_> = commands.iter().filter(|c| c.args[0] == "fetch").collect();
+    assert_eq!(fetches.len(), 1);
+    for flag in [
+        "--no-write-fetch-head",
+        "--no-prune",
+        "--no-prune-tags",
+        "--no-tags",
+    ] {
+        assert!(fetches[0].args.iter().any(|arg| arg == flag), "{flag}: {:?}", fetches[0].args);
+    }
+    // Observing a checkout must not refresh its index.
+    let no_locks = ("GIT_OPTIONAL_LOCKS".to_string(), "0".to_string());
+    let status = commands.iter().find(|c| c.args[0] == "status").unwrap();
+    assert!(status.env.contains(&no_locks));
+}
+
 async fn assert_supersession_uses_either_trunk(local_ahead: bool) {
-    use foundry_sdk::work_item::{
-        WorkDisposition, WorkItem, WorkItemKind, WorkItemSpec, WorkItemState, WorkItemStore,
-        WorkLane,
-    };
+    use foundry_sdk::work_item::{WorkItemState, WorkItemStore};
 
     for (patch_equivalent, missing_origin) in [(false, false), (true, false), (false, true)] {
-        let root = tempfile::tempdir().unwrap();
+        let root = MemoryDir::new();
+        let git = in_memory_git();
         let (checkout, base, current) =
-            trunk_fixture(root.path(), local_ahead, patch_equivalent).await;
+            trunk_fixture(&git, root.path(), local_ahead, patch_equivalent);
         if missing_origin {
             // Retain a stale tracking trunk that would falsely prove landing.
-            git(&checkout, &["fetch", "origin"]).await;
-            git(&checkout, &["update-ref", "refs/remotes/origin/main", &current]).await;
-            git(&root.path().join("remote.git"), &["update-ref", "-d", "refs/heads/main"]).await;
-            git(&checkout, &["config", "remote.origin.prune", "true"]).await;
+            git.git(&checkout, &["fetch", "origin"]);
+            git.git(&checkout, &["update-ref", "refs/remotes/origin/main", &current]);
+            git.git(&root.path().join("remote.git"), &["update-ref", "-d", "refs/heads/main"]);
+            git.git(&checkout, &["config", "remote.origin.prune", "true"]);
         }
         let ledger = root.path().join("ledger.json");
-        let mut item = WorkItem::submitted(
-            WorkItemSpec {
-                project: "regression".into(),
-                objective: "preserved deliverable".into(),
-                kind: WorkItemKind::Task,
-                lane: WorkLane::Interactive,
-                origin: "regression".into(),
-                trace_id: None,
-            },
+        let item = open_item(
+            "wi_preserved",
+            WorkItemState::Preserved,
             foundry_sdk::time::UtcDateTime::now(),
+            Some("foundry-task/preserved"),
         );
-        item.state = WorkItemState::Preserved;
-        item.disposition = Some(WorkDisposition {
-            task_branch: None,
-            branch_cleanup: Vec::new(),
-            preservation_ref: Some("foundry-task/preserved".into()),
-            verdict: None,
-            landed_commit: None,
-            worktree: None,
-            worktree_removed: None,
-        });
         WorkItemStore {
             version: 1,
             items: vec![item.clone()],
@@ -446,7 +469,8 @@ async fn assert_supersession_uses_either_trunk(local_ahead: bool) {
             root.path().join("worktrees"),
             root.path().join("events"),
             root.path().join("digest"),
-        );
+        )
+        .with_shell(git.clone());
         let result = block
             .execute(&make_trigger(
                 foundry_sdk::event::EventType::WorkReconcileStarted,
@@ -458,7 +482,7 @@ async fn assert_supersession_uses_either_trunk(local_ahead: bool) {
         let report: WorkReconcileCompletedPayload =
             result.events.last().unwrap().parse_payload().unwrap();
         if missing_origin {
-            assert_missing_origin(&report, &checkout, &ledger, &item, &current, local_ahead).await;
+            assert_missing_origin(&git, &report, &checkout, &ledger, &item, &current, local_ahead);
             continue;
         }
         assert!(report.success, "{:?}", report.errors);
@@ -492,7 +516,7 @@ async fn assert_supersession_uses_either_trunk(local_ahead: bool) {
             && f.detail.contains(&base)
             && f.detail.contains(&current)));
         assert_eq!(
-            git(&checkout, &["rev-parse", "main"]).await,
+            git.git(&checkout, &["rev-parse", "main"]),
             if local_ahead { current } else { base }
         );
     }
@@ -509,7 +533,8 @@ fn assert_remote_branch_deleted(item: &foundry_sdk::work_item::WorkItem) {
     );
 }
 
-async fn assert_missing_origin(
+fn assert_missing_origin(
+    git: &MemoryGit,
     report: &WorkReconcileCompletedPayload,
     checkout: &Path,
     ledger: &Path,
@@ -520,7 +545,7 @@ async fn assert_missing_origin(
     use foundry_sdk::work_item::{WorkItemState, WorkItemStore};
 
     assert!(report.errors.iter().any(|error| error.contains("not observed by this fetch")));
-    assert_eq!(git(checkout, &["rev-parse", "refs/remotes/origin/main"]).await, current);
+    assert_eq!(git.git(checkout, &["rev-parse", "refs/remotes/origin/main"]), current);
     let stored = WorkItemStore::load(ledger).unwrap();
     if local_ahead {
         assert_eq!(report.settled_ids, vec![item.id.clone()]);
@@ -541,19 +566,16 @@ async fn assert_missing_origin(
 
 #[tokio::test]
 async fn reconciliation_proves_supersession_with_stale_local_trunk() {
-    isolated_trunk(
-        false,
-        "blocks::work_reconcile::tests::reconciliation_proves_supersession_with_stale_local_trunk",
-    )
-    .await;
+    assert_supersession_uses_either_trunk(false).await;
 }
 
 #[tokio::test]
 async fn reconciliation_proves_supersession_with_local_trunk_ahead_of_origin() {
-    isolated_trunk(true, "blocks::work_reconcile::tests::reconciliation_proves_supersession_with_local_trunk_ahead_of_origin").await;
+    assert_supersession_uses_either_trunk(true).await;
 }
 
-async fn trunk_fixture(
+fn trunk_fixture(
+    git: &MemoryGit,
     root: &Path,
     local_ahead: bool,
     patch_equivalent: bool,
@@ -561,17 +583,17 @@ async fn trunk_fixture(
     let remote = root.join("remote.git");
     let producer = root.join("producer");
     let clone = root.join("clone");
-    git(root, &["init", "--bare", remote.to_str().unwrap()]).await;
-    git(root, &["init", "-b", "main", producer.to_str().unwrap()]).await;
-    git(&producer, &["config", "user.name", "Regression"]).await;
-    git(&producer, &["config", "user.email", "regression@example.test"]).await;
+    git.git(root, &["init", "--bare", remote.to_str().unwrap()]);
+    git.git(root, &["init", "-b", "main", producer.to_str().unwrap()]);
+    git.git(&producer, &["config", "user.name", "Regression"]);
+    git.git(&producer, &["config", "user.email", "regression@example.test"]);
     foundry_sdk::files::write(producer.join("base"), "base").unwrap();
-    git(&producer, &["add", "base"]).await;
-    git(&producer, &["commit", "-m", "base"]).await;
-    let base = git(&producer, &["rev-parse", "HEAD"]).await;
-    git(&producer, &["remote", "add", "origin", remote.to_str().unwrap()]).await;
-    git(&producer, &["push", "origin", "main"]).await;
-    git(
+    git.git(&producer, &["add", "base"]);
+    git.git(&producer, &["commit", "-m", "base"]);
+    let base = git.git(&producer, &["rev-parse", "HEAD"]);
+    git.git(&producer, &["remote", "add", "origin", remote.to_str().unwrap()]);
+    git.git(&producer, &["push", "origin", "main"]);
+    git.git(
         root,
         &[
             "clone",
@@ -580,26 +602,25 @@ async fn trunk_fixture(
             remote.to_str().unwrap(),
             clone.to_str().unwrap(),
         ],
-    )
-    .await;
-    git(&producer, &["checkout", "-b", "foundry-task/preserved"]).await;
+    );
+    git.git(&producer, &["checkout", "-b", "foundry-task/preserved"]);
     foundry_sdk::files::write(producer.join("work"), "deliverable").unwrap();
-    git(&producer, &["add", "work"]).await;
-    git(&producer, &["commit", "-m", "preserved work"]).await;
-    let preserved = git(&producer, &["rev-parse", "HEAD"]).await;
-    git(&producer, &["branch", "foundry-task/orphan"]).await;
-    git(&producer, &["checkout", "main"]).await;
+    git.git(&producer, &["add", "work"]);
+    git.git(&producer, &["commit", "-m", "preserved work"]);
+    let preserved = git.git(&producer, &["rev-parse", "HEAD"]);
+    git.git(&producer, &["branch", "foundry-task/orphan"]);
+    git.git(&producer, &["checkout", "main"]);
     if patch_equivalent {
-        git(&producer, &["cherry-pick", "--no-commit", &preserved]).await;
-        git(&producer, &["commit", "-m", "equivalent work"]).await;
+        git.git(&producer, &["cherry-pick", "--no-commit", &preserved]);
+        git.git(&producer, &["commit", "-m", "equivalent work"]);
     } else {
-        git(&producer, &["merge", "--ff-only", &preserved]).await;
+        git.git(&producer, &["merge", "--ff-only", &preserved]);
     }
-    let current = git(&producer, &["rev-parse", "main"]).await;
+    let current = git.git(&producer, &["rev-parse", "main"]);
     if patch_equivalent {
         assert_ne!(current, preserved);
     }
-    git(
+    git.git(
         &producer,
         &[
             "push",
@@ -607,78 +628,48 @@ async fn trunk_fixture(
             "foundry-task/preserved",
             "foundry-task/orphan",
         ],
-    )
-    .await;
+    );
     let checkout = if local_ahead {
         producer
     } else {
-        git(&producer, &["push", "origin", "main"]).await;
+        git.git(&producer, &["push", "origin", "main"]);
         clone
     };
     (checkout, base, current)
-}
-
-async fn isolated_trunk(local_ahead: bool, name: &str) {
-    if std::env::var_os("RECONCILE_TRUNK_CHILD").is_some() {
-        assert_supersession_uses_either_trunk(local_ahead).await;
-        return;
-    }
-    let root = tempfile::tempdir().unwrap();
-    let global = root.path().join("gitconfig");
-    foundry_sdk::files::write(&global, "").unwrap();
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture"])
-        .env("RECONCILE_TRUNK_CHILD", "1")
-        .env("GIT_CONFIG_GLOBAL", global)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .output()
-        .await
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
 }
 
 /// Preserved work on `foundry-task/preserved` (two commits) that reached
 /// trunk either by fast-forward or as one squashed commit, followed by an
 /// unrelated trunk commit. `foundry-task/no-commits` stays at the base, as a
 /// run that blocked or failed before committing leaves it.
-async fn open_items_fixture(root: &Path, squashed: bool) -> (PathBuf, String) {
+fn open_items_fixture(git: &MemoryGit, root: &Path, squashed: bool) -> (PathBuf, String) {
     let remote = root.join("remote.git");
     let checkout = root.join("checkout");
-    git(root, &["init", "--bare", remote.to_str().unwrap()]).await;
-    git(root, &["init", "-b", "main", checkout.to_str().unwrap()]).await;
-    git(&checkout, &["config", "user.name", "Regression"]).await;
-    git(&checkout, &["config", "user.email", "regression@example.test"]).await;
-    git(&checkout, &["remote", "add", "origin", remote.to_str().unwrap()]).await;
-    let commit = |files: &'static [(&'static str, &'static str)], message: &'static str| {
-        let checkout = checkout.clone();
-        async move {
-            for (name, content) in files {
-                foundry_sdk::files::write(checkout.join(name), content).unwrap();
-            }
-            git(&checkout, &["add", "--all"]).await;
-            git(&checkout, &["commit", "-m", message]).await;
+    git.git(root, &["init", "--bare", remote.to_str().unwrap()]);
+    git.git(root, &["init", "-b", "main", checkout.to_str().unwrap()]);
+    git.git(&checkout, &["config", "user.name", "Regression"]);
+    git.git(&checkout, &["config", "user.email", "regression@example.test"]);
+    git.git(&checkout, &["remote", "add", "origin", remote.to_str().unwrap()]);
+    let commit = |files: &[(&str, &str)], message: &str| {
+        for (name, content) in files {
+            foundry_sdk::files::write(checkout.join(name), content).unwrap();
         }
+        git.git(&checkout, &["add", "--all"]);
+        git.git(&checkout, &["commit", "-m", message]);
     };
-    commit(&[("app.txt", "one\ntwo\n")], "base").await;
-    git(&checkout, &["branch", "foundry-task/no-commits"]).await;
-    git(&checkout, &["checkout", "-b", "foundry-task/preserved"]).await;
-    commit(&[("app.txt", "ONE\ntwo\n")], "first half").await;
-    commit(&[("added.txt", "new\n")], "second half").await;
-    git(&checkout, &["checkout", "main"]).await;
+    commit(&[("app.txt", "one\ntwo\n")], "base");
+    git.git(&checkout, &["branch", "foundry-task/no-commits"]);
+    git.git(&checkout, &["checkout", "-b", "foundry-task/preserved"]);
+    commit(&[("app.txt", "ONE\ntwo\n")], "first half");
+    commit(&[("added.txt", "new\n")], "second half");
+    git.git(&checkout, &["checkout", "main"]);
     if squashed {
-        commit(&[("app.txt", "ONE\ntwo\n"), ("added.txt", "new\n")], "squashed").await;
+        commit(&[("app.txt", "ONE\ntwo\n"), ("added.txt", "new\n")], "squashed");
     } else {
-        git(&checkout, &["merge", "--ff-only", "foundry-task/preserved"]).await;
+        git.git(&checkout, &["merge", "--ff-only", "foundry-task/preserved"]);
     }
-    commit(&[("later.txt", "unrelated\n")], "later cycle").await;
-    git(
+    commit(&[("later.txt", "unrelated\n")], "later cycle");
+    git.git(
         &checkout,
         &[
             "push",
@@ -687,9 +678,8 @@ async fn open_items_fixture(root: &Path, squashed: bool) -> (PathBuf, String) {
             "foundry-task/preserved",
             "foundry-task/no-commits",
         ],
-    )
-    .await;
-    let trunk = git(&checkout, &["rev-parse", "main"]).await;
+    );
+    let trunk = git.git(&checkout, &["rev-parse", "main"]);
     (checkout, trunk)
 }
 
@@ -731,8 +721,9 @@ fn open_item(
 async fn assert_open_items_settle_when_superseded(squashed: bool) {
     use foundry_sdk::work_item::{WorkItemState, WorkItemStore};
 
-    let root = tempfile::tempdir().unwrap();
-    let (checkout, trunk) = open_items_fixture(root.path(), squashed).await;
+    let root = MemoryDir::new();
+    let git = in_memory_git();
+    let (checkout, trunk) = open_items_fixture(&git, root.path(), squashed);
     let earlier =
         foundry_sdk::time::UtcDateTime::now() - foundry_sdk::time::SignedDuration::from_hours(1);
     let now = foundry_sdk::time::UtcDateTime::now();
@@ -778,7 +769,8 @@ async fn assert_open_items_settle_when_superseded(squashed: bool) {
         root.path().join("worktrees"),
         root.path().join("events"),
         root.path().join("digest"),
-    );
+    )
+    .with_shell(git.clone());
 
     let result = block
         .execute(&make_trigger(
@@ -826,48 +818,14 @@ async fn assert_open_items_settle_when_superseded(squashed: bool) {
     assert_eq!(report.broken_items, 0);
 }
 
-async fn isolated_open_items(squashed: bool, name: &str) {
-    if std::env::var_os("RECONCILE_OPEN_ITEMS_CHILD").is_some() {
-        assert_open_items_settle_when_superseded(squashed).await;
-        return;
-    }
-    let root = tempfile::tempdir().unwrap();
-    let global = root.path().join("gitconfig");
-    foundry_sdk::files::write(&global, "").unwrap();
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture"])
-        .env("RECONCILE_OPEN_ITEMS_CHILD", "1")
-        .env("GIT_CONFIG_GLOBAL", global)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .output()
-        .await
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
 #[tokio::test]
 async fn reconciliation_settles_every_open_item_whose_work_reached_trunk() {
-    isolated_open_items(
-        false,
-        "blocks::work_reconcile::tests::reconciliation_settles_every_open_item_whose_work_reached_trunk",
-    )
-    .await;
+    assert_open_items_settle_when_superseded(false).await;
 }
 
 #[tokio::test]
 async fn reconciliation_settles_open_items_whose_work_was_squashed_into_trunk() {
-    isolated_open_items(
-        true,
-        "blocks::work_reconcile::tests::reconciliation_settles_open_items_whose_work_was_squashed_into_trunk",
-    )
-    .await;
+    assert_open_items_settle_when_superseded(true).await;
 }
 
 #[test]
@@ -994,6 +952,7 @@ fn a_superseded_follow_up_settles_the_items_it_continues() {
 
 /// Reconcile `checkout` against an empty ledger with the given started payload.
 async fn reconcile_unowned(
+    git: &Arc<MemoryGit>,
     root: &Path,
     checkout: &Path,
     payload: serde_json::Value,
@@ -1011,59 +970,54 @@ async fn reconcile_unowned(
         root.join("worktrees"),
         root.join("events"),
         root.join("digest"),
-    );
+    )
+    .with_shell(git.clone());
     let trigger =
         make_trigger(foundry_sdk::event::EventType::WorkReconcileStarted, "system", payload);
     let result = block.execute(&trigger).await.unwrap();
     result.events.last().unwrap().parse_payload().unwrap()
 }
 
-async fn on_origin(root: &Path, branch: &str) -> bool {
+fn on_origin(git: &MemoryGit, root: &Path, branch: &str) -> bool {
     let remote = root.join("remote.git");
-    !git(&remote, &["for-each-ref", &format!("refs/heads/{branch}")])
-        .await
-        .is_empty()
+    !git.git(&remote, &["for-each-ref", &format!("refs/heads/{branch}")]).is_empty()
 }
 
-async fn assert_prune_deletes_only_orphans_origin_contains() {
+#[tokio::test]
+async fn pruning_deletes_only_orphan_branches_origins_trunk_contains() {
     // A current checkout proves containment with its local trunk first; pruning
     // must still establish that origin's trunk holds the work.
     for (patch_equivalent, local_current) in [(false, false), (true, false), (false, true)] {
-        let root = tempfile::tempdir().unwrap();
+        let root = MemoryDir::new();
+        let git = in_memory_git();
         let root = root.path();
-        let (checkout, _, _) = trunk_fixture(root, false, patch_equivalent).await;
+        let (checkout, _, _) = trunk_fixture(&git, root, false, patch_equivalent);
         if local_current {
-            git(&checkout, &["pull", "-q", "--ff-only", "origin", "main"]).await;
+            git.git(&checkout, &["pull", "-q", "--ff-only", "origin", "main"]);
         }
         // Work origin's trunk never received, pushed from another clone.
         let producer = root.join("producer");
-        git(&producer, &["checkout", "-b", "foundry-task/unlanded", "main"]).await;
+        git.git(&producer, &["checkout", "-b", "foundry-task/unlanded", "main"]);
         foundry_sdk::files::write(producer.join("unlanded"), "not on trunk").unwrap();
-        git(&producer, &["add", "unlanded"]).await;
-        git(&producer, &["commit", "-m", "unlanded work"]).await;
-        git(&producer, &["push", "origin", "foundry-task/unlanded"]).await;
-        // A pre-push hook that runs the gate suite must not block a deletion.
-        foundry_sdk::test_support::write_executable(
-            &checkout.join(".git/hooks/pre-push"),
-            "#!/bin/sh\nexit 1\n",
-        )
-        .unwrap();
-
+        git.git(&producer, &["add", "unlanded"]);
+        git.git(&producer, &["commit", "-m", "unlanded work"]);
+        git.git(&producer, &["push", "origin", "foundry-task/unlanded"]);
         // Without the request, and on a scheduled run, orphans are only reported.
         for payload in [
             serde_json::json!({}),
             serde_json::json!({"prune_branches": false}),
         ] {
-            let report = reconcile_unowned(root, &checkout, payload).await;
+            let report = reconcile_unowned(&git, root, &checkout, payload).await;
             assert!(report.success, "{:?}", report.errors);
             assert!(report.findings.iter().all(|f| f.category != "pruned_branch"));
             for branch in ["foundry-task/orphan", "foundry-task/unlanded"] {
-                assert!(on_origin(root, branch).await, "{branch} kept without a request");
+                assert!(on_origin(&git, root, branch), "{branch} kept without a request");
             }
         }
 
         let report =
-            reconcile_unowned(root, &checkout, serde_json::json!({"prune_branches": true})).await;
+            reconcile_unowned(&git, root, &checkout, serde_json::json!({"prune_branches": true}))
+                .await;
         assert!(report.success, "{:?}", report.errors);
         let pruned: Vec<_> = report
             .findings
@@ -1080,9 +1034,9 @@ async fn assert_prune_deletes_only_orphans_origin_contains() {
             ],
             "patch_equivalent={patch_equivalent} local_current={local_current}"
         );
-        assert!(!on_origin(root, "foundry-task/orphan").await);
-        assert!(!on_origin(root, "foundry-task/preserved").await);
-        assert!(on_origin(root, "foundry-task/unlanded").await, "unlanded work is never pruned");
+        assert!(!on_origin(&git, root, "foundry-task/orphan"));
+        assert!(!on_origin(&git, root, "foundry-task/preserved"));
+        assert!(on_origin(&git, root, "foundry-task/unlanded"), "unlanded work is never pruned");
         assert!(report.findings.iter().any(|f| f.category == "orphan_branch"
             && f.identity == "refs/remotes/origin/foundry-task/unlanded"));
         assert_eq!(report.orphan_branches, 1);
@@ -1090,102 +1044,48 @@ async fn assert_prune_deletes_only_orphans_origin_contains() {
     }
 }
 
-#[tokio::test]
-async fn pruning_deletes_only_orphan_branches_origins_trunk_contains() {
-    if std::env::var_os("RECONCILE_PRUNE_CHILD").is_some() {
-        assert_prune_deletes_only_orphans_origin_contains().await;
-        return;
-    }
-    let root = tempfile::tempdir().unwrap();
-    let global = root.path().join("gitconfig");
-    foundry_sdk::files::write(&global, "").unwrap();
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "blocks::work_reconcile::tests::pruning_deletes_only_orphan_branches_origins_trunk_contains",
-            "--nocapture",
-        ])
-        .env("RECONCILE_PRUNE_CHILD", "1")
-        .env("GIT_CONFIG_GLOBAL", global)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .output()
-        .await
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-/// Run git in `path` as if at `date`, so commits and reflog entries are old.
-async fn git_at(path: &Path, date: &str, args: &[&str]) -> String {
-    let env = [
-        ("GIT_COMMITTER_DATE".to_owned(), date.to_owned()),
-        ("GIT_AUTHOR_DATE".to_owned(), date.to_owned()),
-    ];
-    let result = crate::shell::run(path, "git", args, Some(&env), None).await.unwrap();
-    assert!(result.success, "git {args:?}: {}", result.stderr);
-    result.stdout.trim_end().to_owned()
-}
-
-/// Set the modification time of `path` and its immediate entries to 2020.
-async fn age(path: &Path) {
-    let mut paths = vec![path.to_path_buf()];
-    paths.extend(foundry_sdk::files::read_dir(path).unwrap().map(|entry| entry.unwrap().path()));
-    for path in paths {
-        let status = Command::new("touch")
-            .args(["-h", "-t", "202001010000"])
-            .arg(&path)
-            .status()
-            .await
-            .unwrap();
-        assert!(status.success());
+/// Set the modification time of `path` and its immediate entries.
+fn stamp(path: &Path, modified: SystemTime) {
+    let entries = foundry_sdk::files::read_dir(path).unwrap().map(|entry| entry.unwrap().path());
+    for path in entries.collect::<Vec<_>>().into_iter().chain([path.to_path_buf()]) {
+        foundry_sdk::test_support::set_modified(&path, modified).unwrap();
     }
 }
 
-fn local_ref(checkout: &Path, reference: &str) -> bool {
-    std::process::Command::new("git")
-        .args(["rev-parse", "--verify", "--quiet", reference])
-        .current_dir(checkout)
-        .status()
-        .unwrap()
-        .success()
+fn has_ref(git: &MemoryGit, checkout: &Path, reference: &str) -> bool {
+    git.succeeds(checkout, &["rev-parse", "--verify", "--quiet", reference])
 }
 
 /// A checkout with aged, young, held and non-Foundry branches, an aged
 /// orphan worktree and a young one. Returns the checkout and both worktrees.
-async fn sweep_fixture(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+fn sweep_fixture(git: &MemoryGit, root: &Path) -> (PathBuf, PathBuf, PathBuf) {
     const OLD: &str = "2020-01-01T00:00:00Z";
     let remote = root.join("remote.git");
     let checkout = root.join("checkout");
-    git(root, &["init", "--bare", remote.to_str().unwrap()]).await;
-    git(root, &["init", "-b", "main", checkout.to_str().unwrap()]).await;
-    git(&checkout, &["config", "user.name", "Regression"]).await;
-    git(&checkout, &["config", "user.email", "regression@example.test"]).await;
-    git(&checkout, &["remote", "add", "origin", remote.to_str().unwrap()]).await;
+    git.git(root, &["init", "--bare", remote.to_str().unwrap()]);
+    git.git(root, &["init", "-b", "main", checkout.to_str().unwrap()]);
+    git.git(&checkout, &["config", "user.name", "Regression"]);
+    git.git(&checkout, &["config", "user.email", "regression@example.test"]);
+    git.git(&checkout, &["remote", "add", "origin", remote.to_str().unwrap()]);
     foundry_sdk::files::write(checkout.join("app.txt"), "base\n").unwrap();
-    git(&checkout, &["add", "app.txt"]).await;
-    git_at(&checkout, OLD, &["commit", "-m", "base"]).await;
+    git.git(&checkout, &["add", "app.txt"]);
+    git.git_at(&checkout, Some(OLD), &["commit", "-m", "base"]);
     // Unlanded work on each branch: the sweep needs no trunk proof.
     for branch in ["foundry-task/aged", "foundry-task/held", "feature/old"] {
-        git_at(&checkout, OLD, &["checkout", "-q", "-b", branch, "main"]).await;
+        git.git_at(&checkout, Some(OLD), &["checkout", "-q", "-b", branch, "main"]);
         foundry_sdk::files::write(checkout.join(branch.replace('/', "-")), branch).unwrap();
-        git(&checkout, &["add", "--all"]).await;
-        git_at(&checkout, OLD, &["commit", "-m", branch]).await;
-        git_at(&checkout, OLD, &["checkout", "-q", "main"]).await;
+        git.git(&checkout, &["add", "--all"]);
+        git.git_at(&checkout, Some(OLD), &["commit", "-m", branch]);
+        git.git_at(&checkout, Some(OLD), &["checkout", "-q", "main"]);
     }
-    git(&checkout, &["checkout", "-q", "-b", "foundry-task/young", "main"]).await;
+    git.git(&checkout, &["checkout", "-q", "-b", "foundry-task/young", "main"]);
     foundry_sdk::files::write(checkout.join("young"), "young").unwrap();
-    git(&checkout, &["add", "young"]).await;
-    git(&checkout, &["commit", "-m", "young"]).await;
-    git(&checkout, &["checkout", "-q", "main"]).await;
-    git_at(
+    git.git(&checkout, &["add", "young"]);
+    git.git(&checkout, &["commit", "-m", "young"]);
+    git.git(&checkout, &["checkout", "-q", "main"]);
+    git.git_at(
         &checkout,
-        OLD,
+        Some(OLD),
         &[
             "push",
             "-q",
@@ -1196,23 +1096,21 @@ async fn sweep_fixture(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
             "foundry-task/young",
             "feature/old",
         ],
-    )
-    .await;
+    );
     // A tracking ref whose origin branch was deleted long ago.
-    git_at(
+    git.git_at(
         &checkout,
-        OLD,
+        Some(OLD),
         &[
             "update-ref",
             "refs/remotes/origin/foundry-task/gone",
             "main",
         ],
-    )
-    .await;
+    );
     let worktrees = root.join("worktrees");
     let aged_tree = worktrees.join("regression").join("aged");
     foundry_sdk::files::create_dir_all(aged_tree.parent().unwrap()).unwrap();
-    git(
+    git.git(
         &checkout,
         &[
             "worktree",
@@ -1221,13 +1119,13 @@ async fn sweep_fixture(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
             aged_tree.to_str().unwrap(),
             "foundry-task/aged",
         ],
-    )
-    .await;
+    );
     foundry_sdk::files::write(aged_tree.join("scratch"), "left by a crashed run").unwrap();
-    age(&aged_tree).await;
+    stamp(&aged_tree, SystemTime::UNIX_EPOCH);
     let young_tree = worktrees.join("regression").join("young");
     foundry_sdk::files::create_dir_all(&young_tree).unwrap();
     foundry_sdk::files::write(young_tree.join("scratch"), "a run that just started").unwrap();
+    stamp(&young_tree, SystemTime::now());
 
     (checkout, aged_tree, young_tree)
 }
@@ -1242,6 +1140,7 @@ fn record(root: &Path, items: Vec<foundry_sdk::work_item::WorkItem>) {
 
 /// Reconcile `checkout` against the recorded ledger with this sweep age.
 async fn sweep(
+    git: &Arc<MemoryGit>,
     root: &Path,
     checkout: &Path,
     sweep_after: Option<Duration>,
@@ -1253,6 +1152,7 @@ async fn sweep(
         root.join("events"),
         root.join("digest"),
     )
+    .with_shell(git.clone())
     .with_sweep_after(sweep_after);
     let trigger = make_trigger(
         foundry_sdk::event::EventType::WorkReconcileStarted,
@@ -1278,6 +1178,7 @@ fn swept(report: &WorkReconcileCompletedPayload) -> Vec<String> {
 /// A running item with no recorded worktree always stands the sweep down.
 /// Only a kind that should have a worktree is a finding of its own.
 async fn assert_running_items_without_a_worktree_stand_the_sweep_down(
+    git: &Arc<MemoryGit>,
     root: &Path,
     checkout: &Path,
     queued: &foundry_sdk::work_item::WorkItem,
@@ -1302,7 +1203,7 @@ async fn assert_running_items_without_a_worktree_stand_the_sweep_down(
         running.settled_at = None;
         running.kind = kind;
         record(root, vec![queued.clone(), running]);
-        let report = sweep(root, checkout, SWEEP_AFTER).await;
+        let report = sweep(git, root, checkout, SWEEP_AFTER).await;
         assert!(swept(&report).is_empty(), "{kind:?}: {:?}", report.findings);
         assert_eq!(
             report.findings.iter().any(|f| f.identity == "wi_running"),
@@ -1313,10 +1214,12 @@ async fn assert_running_items_without_a_worktree_stand_the_sweep_down(
     }
 }
 
-async fn assert_sweep_removes_only_aged_unreferenced_orphans() {
-    let root = tempfile::tempdir().unwrap();
+#[tokio::test]
+async fn the_sweep_removes_only_aged_orphans_no_open_item_references() {
+    let root = MemoryDir::new();
+    let git = in_memory_git();
     let root = root.path();
-    let (checkout, aged_tree, young_tree) = sweep_fixture(root).await;
+    let (checkout, aged_tree, young_tree) = sweep_fixture(&git, root);
     // A queued item that starts from the held branch keeps it.
     let mut queued = open_item(
         "wi_queued",
@@ -1334,16 +1237,17 @@ async fn assert_sweep_removes_only_aged_unreferenced_orphans() {
     record(root, vec![queued.clone()]);
 
     // With the sweep off, aged orphans are only reported.
-    let report = sweep(root, &checkout, None).await;
+    let report = sweep(&git, root, &checkout, None).await;
     assert!(swept(&report).is_empty(), "{:?}", report.findings);
     assert!(aged_tree.present());
-    assert!(on_origin(root, "foundry-task/aged").await);
+    assert!(on_origin(&git, root, "foundry-task/aged"));
 
-    assert_running_items_without_a_worktree_stand_the_sweep_down(root, &checkout, &queued).await;
+    assert_running_items_without_a_worktree_stand_the_sweep_down(&git, root, &checkout, &queued)
+        .await;
     assert!(aged_tree.present());
     record(root, vec![queued]);
 
-    let report = sweep(root, &checkout, SWEEP_AFTER).await;
+    let report = sweep(&git, root, &checkout, SWEEP_AFTER).await;
     assert_eq!(
         swept(&report),
         vec![
@@ -1357,58 +1261,27 @@ async fn assert_sweep_removes_only_aged_unreferenced_orphans() {
     );
     assert!(report.markdown.contains("swept worktrees: 1; swept branches: 3"));
     assert!(!aged_tree.present());
-    assert!(!git(&checkout, &["worktree", "list"]).await.contains("aged"));
-    assert!(!local_ref(&checkout, "refs/heads/foundry-task/aged"));
-    assert!(!on_origin(root, "foundry-task/aged").await);
-    assert!(!local_ref(&checkout, "refs/remotes/origin/foundry-task/gone"));
+    assert!(!git.git(&checkout, &["worktree", "list"]).contains("aged"));
+    assert!(!has_ref(&git, &checkout, "refs/heads/foundry-task/aged"));
+    assert!(!on_origin(&git, root, "foundry-task/aged"));
+    assert!(!has_ref(&git, &checkout, "refs/remotes/origin/foundry-task/gone"));
     // Young orphans are reported and kept.
     assert!(young_tree.present());
-    assert!(local_ref(&checkout, "refs/heads/foundry-task/young"));
-    assert!(on_origin(root, "foundry-task/young").await);
+    assert!(has_ref(&git, &checkout, "refs/heads/foundry-task/young"));
+    assert!(on_origin(&git, root, "foundry-task/young"));
     assert!(report.findings.iter().any(|f| f.category == "orphan_branch"
         && f.identity == "refs/heads/foundry-task/young"));
     // A branch an open item references is not an orphan at all.
-    assert!(local_ref(&checkout, "refs/heads/foundry-task/held"));
-    assert!(on_origin(root, "foundry-task/held").await);
+    assert!(has_ref(&git, &checkout, "refs/heads/foundry-task/held"));
+    assert!(on_origin(&git, root, "foundry-task/held"));
     assert!(report.findings.iter().all(|f| !f.identity.contains("foundry-task/held")));
     // A branch outside foundry-task/ is never touched.
-    assert!(local_ref(&checkout, "refs/heads/feature/old"));
-    assert!(on_origin(root, "feature/old").await);
+    assert!(has_ref(&git, &checkout, "refs/heads/feature/old"));
+    assert!(on_origin(&git, root, "feature/old"));
 
     // The sweep is idempotent.
-    let report = sweep(root, &checkout, SWEEP_AFTER).await;
+    let report = sweep(&git, root, &checkout, SWEEP_AFTER).await;
     assert!(swept(&report).is_empty(), "{:?}", report.findings);
-}
-
-#[tokio::test]
-async fn the_sweep_removes_only_aged_orphans_no_open_item_references() {
-    if std::env::var_os("RECONCILE_SWEEP_CHILD").is_some() {
-        assert_sweep_removes_only_aged_unreferenced_orphans().await;
-        return;
-    }
-    let root = tempfile::tempdir().unwrap();
-    let global = root.path().join("gitconfig");
-    foundry_sdk::files::write(&global, "").unwrap();
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "blocks::work_reconcile::tests::the_sweep_removes_only_aged_orphans_no_open_item_references",
-            "--nocapture",
-        ])
-        .env("RECONCILE_SWEEP_CHILD", "1")
-        .env("GIT_CONFIG_GLOBAL", global)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .output()
-        .await
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
 }
 
 #[test]

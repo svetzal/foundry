@@ -7,6 +7,17 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- Most tests of the build suite that started processes, opened sockets or used
+  real directories now run in memory: every CLI command against the real
+  service in process, and task landing, disposal and reconciliation against
+  `MemoryGit`, an in-memory Git in `foundry_sdk::test_support`. What only a real
+  tool can show moved to the integration suite. 82 tests in `foundryd` still
+  need one; `AGENTS.md` names them and the command that finds them.
+- A CLI command that watches, emits and polls does so over one connection to the
+  daemon instead of opening one for each.
+
 ## [0.71.1] - 2026-12-27
 
 ### Fixed

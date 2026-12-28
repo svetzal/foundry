@@ -1,44 +1,38 @@
-//! Integration tests for `foundry registry` CLI behavior.
+//! The `foundry registry` commands against the real service, in process.
+//! `src/dispatch_tests.rs` covers how command-line arguments reach them.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt as _;
-use std::process::Command;
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+mod support;
 
-use foundry_blocks::trace_writer::TraceWriter;
-use foundry_cli::registry_commands;
-use foundry_engine::engine::Engine;
+use foundry_cli::registry_commands::{
+    self, EditArgs, SpecArgs, add_request_from_args, add_with, edit_request_from_args, edit_with,
+    init_offline, list_offline, list_with, remove_offline, remove_with, show_offline, show_with,
+};
 use foundry_sdk::registry::{
     ActionFlags, InstallConfig, ProjectEdits, ProjectEntry, ProjectSpec, Registry, Stack,
 };
 use foundry_sdk::sentinel::SentinelStore;
-use foundryd::{
-    proto::foundry_server::FoundryServer,
-    service::{FoundryService, RuntimeContext, StoreConfig},
-    trace_store::TraceStore,
-    workflow_tracker::WorkflowTracker,
-};
-use tempfile::{NamedTempFile, TempDir};
-use tokio::sync::{Notify, broadcast};
-use tokio_stream::wrappers::TcpListenerStream;
-use tonic::transport::Server;
+use foundry_sdk::test_support::MemoryFile;
+use support::{Daemon, NO_DAEMON, assert_unreachable_leaves_the_client_file_alone};
 
-/// Write an empty but valid registry JSON file and return the temp file handle.
-///
-/// An empty `NamedTempFile` contains zero bytes, which is not valid JSON.
-/// The offline path calls `Registry::load` on the path when the file exists,
-/// so we must initialise it first.
-fn init_registry() -> NamedTempFile {
-    let tmp = NamedTempFile::new().expect("tempfile");
-    let reg = Registry {
+/// An empty but valid registry file: the offline path loads the file when it
+/// exists, so it must hold valid JSON.
+fn init_registry() -> MemoryFile {
+    let file = MemoryFile::new();
+    registry_of(vec![]).save(file.path()).expect("save initial empty registry");
+    file
+}
+
+fn registry_of(projects: Vec<ProjectEntry>) -> Registry {
+    Registry {
         version: 2,
-        projects: vec![],
-    };
-    reg.save(tmp.path()).expect("save initial empty registry");
-    tmp
+        projects,
+    }
+}
+
+fn daemon(projects: Vec<ProjectEntry>) -> Daemon {
+    Daemon::new(registry_of(projects), SentinelStore::default_seed())
 }
 
 fn daemon_project(name: &str) -> ProjectEntry {
@@ -164,129 +158,63 @@ fn simple_spec(name: &str, path: &str, stack: Stack) -> ProjectSpec {
     }
 }
 
-// The addr string is passed to `FoundryClient::connect` only when `offline`
-// is false.  With `offline = true` the value is never used; we still pass
-// something realistic to keep the tests self-documenting.
-const DUMMY_ADDR: &str = "http://127.0.0.1:9";
-
-fn make_service_with_registry(
-    registry: Registry,
-    registry_path: std::path::PathBuf,
-) -> (FoundryService, TempDir) {
-    let (event_tx, _rx) = broadcast::channel(64);
-    let engine = Arc::new(Engine::new().with_event_broadcaster(event_tx.clone()));
-
-    let tmp_traces = tempfile::tempdir().expect("tempdir for traces");
-    let trace_writer =
-        Arc::new(TraceWriter::new(tmp_traces.path().to_str().expect("trace dir must be UTF-8")));
-    let trace_store = Arc::new(TraceStore::with_trace_writer(
-        Duration::from_secs(60),
-        Arc::clone(&trace_writer),
-    ));
-    let workflow_tracker = Arc::new(WorkflowTracker::new());
-    let registry = Arc::new(RwLock::new(registry));
-
-    let tmp_campaigns = NamedTempFile::new().expect("tempfile for campaigns");
-    let campaigns_path = tmp_campaigns.path().to_path_buf();
-    let sentinels = Arc::new(RwLock::new(SentinelStore::default_seed()));
-    let tmp_sentinels = NamedTempFile::new().expect("tempfile for sentinels");
-    let sentinels_path = tmp_sentinels.path().to_path_buf();
-    let scheduler_reload = Arc::new(Notify::new());
-
-    let ctx = RuntimeContext {
-        engine,
-        trace_store,
-        workflow_tracker,
-        trace_writer,
-        event_tx,
-        registry,
-    };
-    let stores = StoreConfig {
-        work_items_path: std::path::PathBuf::new(),
-        events_dir: std::path::PathBuf::new(),
-        campaigns_path,
-        registry_path,
-        sentinels,
-        sentinels_path,
-        scheduler_reload,
-    };
-
-    (FoundryService::new(ctx, stores), tmp_traces)
+/// `foundry registry add` with only its required arguments.
+fn add_args(name: &str, stack: &str) -> SpecArgs {
+    SpecArgs {
+        name: name.to_string(),
+        path: format!("/srv/{name}"),
+        stack: stack.to_string(),
+        agent: "claude".to_string(),
+        repo: format!("daemon/{name}"),
+        branch: "main".to_string(),
+        iterate: false,
+        maintain: false,
+        push: false,
+        audit: false,
+        release: false,
+        install_command: None,
+        install_brew: None,
+        notes: None,
+        timeout_secs: None,
+        update_policy: None,
+        installs_skill: None,
+    }
 }
 
-async fn start_server(service: FoundryService) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind ephemeral port");
-    let port = listener.local_addr().expect("local addr").port();
-    let incoming = TcpListenerStream::new(listener);
-
-    tokio::spawn(async move {
-        Server::builder()
-            .add_service(FoundryServer::new(service))
-            .serve_with_incoming(incoming)
-            .await
-            .expect("gRPC server error");
-    });
-    tokio::task::yield_now().await;
-
-    format!("http://127.0.0.1:{port}")
+/// `foundry registry edit` with no flag given.
+fn edit_args() -> EditArgs {
+    EditArgs {
+        path: None,
+        stack: None,
+        agent: None,
+        repo: None,
+        branch: None,
+        skip: None,
+        iterate: None,
+        maintain: None,
+        push: None,
+        audit: None,
+        release: None,
+        install_command: None,
+        install_brew: None,
+        clear_install: false,
+        notes: None,
+        timeout_secs: None,
+        update_policy: None,
+        installs_skill: None,
+    }
 }
 
-fn run_foundry(
-    home: &std::path::Path,
-    registry_path: &std::path::Path,
-    addr: &str,
-    args: &[&str],
-) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_foundry"))
-        .arg("--addr")
-        .arg(addr)
-        .args(args)
-        .env("HOME", home)
-        .env_remove("FOUNDRY_HOME")
-        .env("XDG_CONFIG_HOME", home.join(".config"))
-        .env("FOUNDRY_REGISTRY_PATH", registry_path)
-        .output()
-        .expect("run foundry binary")
+async fn add_online(daemon: &mut Daemon, args: SpecArgs) -> anyhow::Result<String> {
+    add_with(&mut daemon.client, add_request_from_args(args)?).await
 }
 
-fn seed_client_registry_trap(home: &std::path::Path) -> (std::path::PathBuf, Vec<u8>) {
-    let registry_path = home.join(".foundry/registry.json");
-    std::fs::create_dir_all(
-        registry_path.parent().expect("client registry path must have a parent"),
-    )
-    .expect("create client registry parent");
-    let bytes = br"not valid json and must stay untouched".to_vec();
-    std::fs::write(&registry_path, &bytes).expect("seed client registry trap bytes");
-    (registry_path, bytes)
+async fn edit_online(daemon: &mut Daemon, name: &str, args: EditArgs) -> anyhow::Result<String> {
+    edit_with(&mut daemon.client, edit_request_from_args(name, &args)?).await
 }
 
-fn missing_client_registry_path(home: &std::path::Path) -> std::path::PathBuf {
-    home.join(".foundry/registry.json")
-}
-
-fn stdout_string(output: &std::process::Output) -> String {
-    String::from_utf8(output.stdout.clone()).expect("stdout must be valid UTF-8")
-}
-
-fn stderr_string(output: &std::process::Output) -> String {
-    String::from_utf8(output.stderr.clone()).expect("stderr must be valid UTF-8")
-}
-
-fn assert_command_succeeded(output: &std::process::Output) {
-    assert!(
-        output.status.success(),
-        "stdout: {}\nstderr: {}",
-        stdout_string(output),
-        stderr_string(output)
-    );
-}
-
-fn seed_offline_registry(home: &std::path::Path) -> std::path::PathBuf {
-    let registry_path = home.join(".foundry/registry.json");
-    std::fs::create_dir_all(
-        registry_path.parent().expect("registry path should have a parent directory"),
-    )
-    .expect("create registry parent");
+fn seed_offline_registry() -> MemoryFile {
+    let file = MemoryFile::new();
     Registry {
         version: 2,
         projects: vec![ProjectEntry {
@@ -312,35 +240,9 @@ fn seed_offline_registry(home: &std::path::Path) -> std::path::PathBuf {
             update_policy: None,
         }],
     }
-    .save(&registry_path)
+    .save(file.path())
     .expect("save initial offline registry");
-    registry_path
-}
-
-#[cfg(unix)]
-fn make_persist_failure_registry_fixture(
-    registry: &Registry,
-) -> (TempDir, std::path::PathBuf, Vec<u8>) {
-    let tempdir = tempfile::tempdir().expect("tempdir");
-    let registry_path = tempdir.path().join("registry.json");
-    registry.save(&registry_path).expect("save seeded registry");
-    let before = std::fs::read(&registry_path).expect("read seeded registry");
-    let mut permissions = std::fs::metadata(tempdir.path())
-        .expect("stat registry directory")
-        .permissions();
-    permissions.set_mode(0o555);
-    std::fs::set_permissions(tempdir.path(), permissions).expect("set registry directory readonly");
-    (tempdir, registry_path, before)
-}
-
-#[cfg(unix)]
-fn restore_persist_failure_fixture_permissions(tempdir: &TempDir) {
-    let mut permissions = std::fs::metadata(tempdir.path())
-        .expect("stat registry directory")
-        .permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(tempdir.path(), permissions)
-        .expect("restore registry directory permissions");
+    file
 }
 
 fn assert_project_entry_matches_exact(actual: &ProjectEntry, expected: &ProjectEntry) {
@@ -369,153 +271,33 @@ fn assert_project_entry_matches_exact(actual: &ProjectEntry, expected: &ProjectE
     assert_eq!(actual.audit_exceptions, expected.audit_exceptions);
 }
 
-fn assert_registry_file_absent(path: &std::path::Path, context: &str) {
-    assert!(
-        !path.exists(),
-        "{context}: expected client registry file to remain absent at {}",
-        path.display()
-    );
-}
-
-fn assert_stdout_contains(output: &std::process::Output, needle: &str, context: &str) {
-    assert!(
-        stdout_string(output).contains(needle),
-        "{context}\nstdout: {}\nstderr: {}",
-        stdout_string(output),
-        stderr_string(output)
-    );
-}
-
-fn assert_daemon_error(
-    client_home: &std::path::Path,
-    client_registry: &std::path::Path,
-    addr: &str,
-    args: &[&str],
-    expected_stderr: &str,
-) {
-    let output = run_foundry(client_home, client_registry, addr, args);
-    assert_eq!(stderr_string(&output).trim(), expected_stderr);
-}
-
-fn assert_registry_add_and_show_errors(
-    client_home: &std::path::Path,
-    client_registry: &std::path::Path,
-    addr: &str,
-) {
-    assert_daemon_error(
-        client_home,
-        client_registry,
-        addr,
-        &[
-            "registry",
-            "add",
-            "--name",
-            "alpha",
-            "--path",
-            "/dup/alpha",
-            "--stack",
-            "rust",
-            "--agent",
-            "claude",
-            "--repo",
-            "dup/alpha",
-        ],
-        "Error: daemon error: Some entity that we attempted to create already exists — project 'alpha' already exists",
-    );
-    assert_daemon_error(
-        client_home,
-        client_registry,
-        addr,
-        &["registry", "show", "ghost"],
-        "Error: daemon error: Some requested entity was not found — project 'ghost' not found",
-    );
-    assert_daemon_error(
-        client_home,
-        client_registry,
-        addr,
-        &[
-            "registry",
-            "add",
-            "--name",
-            "beta",
-            "--path",
-            "/srv/beta",
-            "--stack",
-            "cobol",
-            "--agent",
-            "claude",
-            "--repo",
-            "daemon/beta",
-        ],
-        "Error: daemon error: Client specified an invalid argument — invalid stack 'cobol'",
-    );
-    assert_daemon_error(
-        client_home,
-        client_registry,
-        addr,
-        &[
-            "registry",
-            "add",
-            "--name",
-            "beta",
-            "--path",
-            "/srv/beta",
-            "--stack",
-            "rust",
-            "--agent",
-            "claude",
-            "--repo",
-            "daemon/beta",
-            "--install-command",
-            "./install.sh",
-            "--install-brew",
-            "foundry",
-        ],
-        "Error: daemon error: Client specified an invalid argument — provide at most one of install_command or install_brew",
-    );
-}
-
-fn assert_registry_edit_and_remove_errors(
-    client_home: &std::path::Path,
-    client_registry: &std::path::Path,
-    addr: &str,
-) {
-    assert_daemon_error(
-        client_home,
-        client_registry,
-        addr,
-        &["registry", "edit", "alpha", "--stack", "cobol"],
-        "Error: daemon error: Client specified an invalid argument — invalid stack 'cobol'",
-    );
-    assert_daemon_error(
-        client_home,
-        client_registry,
-        addr,
-        &[
-            "registry",
-            "edit",
-            "alpha",
-            "--install-command",
-            "./install.sh",
-            "--install-brew",
-            "foundry",
-        ],
-        "Error: daemon error: Client specified an invalid argument — provide at most one of install_command or install_brew",
-    );
-    assert_daemon_error(
-        client_home,
-        client_registry,
-        addr,
-        &["registry", "remove", "ghost"],
-        "Error: daemon error: Some requested entity was not found — project 'ghost' not found",
-    );
-    assert_daemon_error(
-        client_home,
-        client_registry,
-        addr,
-        &["registry", "edit", "ghost", "--branch", "develop"],
-        "Error: daemon error: Some requested entity was not found — project 'ghost' not found",
-    );
+fn assert_show_displays_exact_fields(shown: &str, expected: &ProjectEntry) {
+    assert!(shown.contains(&format!("Name:      {}", expected.name)));
+    assert!(shown.contains(&format!("Path:      {}", expected.path)));
+    assert!(shown.contains(&format!("Stack:     {}", expected.stack)));
+    assert!(shown.contains(&format!("Agent:     {}", expected.agent)));
+    assert!(shown.contains(&format!("Repo:      {}", expected.repo)));
+    assert!(shown.contains(&format!("Branch:    {}", expected.branch)));
+    match &expected.skip {
+        Some(skip) => assert!(shown.contains(&format!("Skip:      {skip}"))),
+        None => assert!(shown.contains("Skip:      no")),
+    }
+    if let Some(notes) = &expected.notes {
+        assert!(shown.contains(&format!("Notes:     {notes}")));
+    }
+    match &expected.install {
+        Some(InstallConfig::Command(command)) => {
+            assert!(shown.contains(&format!("Install:   command: {command}")));
+        }
+        Some(InstallConfig::Brew(formula)) => {
+            assert!(shown.contains(&format!("Install:   brew: {formula}")));
+        }
+        None => {}
+    }
+    match expected.timeout_secs {
+        Some(timeout_secs) => assert!(shown.contains(&format!("Timeout:   {timeout_secs}s"))),
+        None => assert!(shown.contains("Timeout:   3600s (default)")),
+    }
 }
 
 fn assert_daemon_project_fields(registry_path: &std::path::Path, expected: &ProjectEntry) {
@@ -528,206 +310,28 @@ fn assert_daemon_project_fields(registry_path: &std::path::Path, expected: &Proj
     assert_project_entry_matches_exact(project, expected);
 }
 
-fn run_online_registry_show(
-    client_home: &std::path::Path,
-    client_registry: &std::path::Path,
-    addr: &str,
-    name: &str,
-) -> std::process::Output {
-    run_foundry(client_home, client_registry, addr, &["registry", "show", name])
-}
-
-fn assert_show_displays_exact_fields(output: &std::process::Output, expected: &ProjectEntry) {
-    assert_command_succeeded(output);
-    let stdout = stdout_string(output);
-    assert!(stdout.contains(&format!("Name:      {}", expected.name)));
-    assert!(stdout.contains(&format!("Path:      {}", expected.path)));
-    assert!(stdout.contains(&format!("Stack:     {}", expected.stack)));
-    assert!(stdout.contains(&format!("Agent:     {}", expected.agent)));
-    assert!(stdout.contains(&format!("Repo:      {}", expected.repo)));
-    assert!(stdout.contains(&format!("Branch:    {}", expected.branch)));
-    match &expected.skip {
-        Some(skip) => assert!(stdout.contains(&format!("Skip:      {skip}"))),
-        None => assert!(stdout.contains("Skip:      no")),
-    }
-    if let Some(notes) = &expected.notes {
-        assert!(stdout.contains(&format!("Notes:     {notes}")));
-    }
-    match &expected.install {
-        Some(InstallConfig::Command(command)) => {
-            assert!(stdout.contains(&format!("Install:   command: {command}")));
-        }
-        Some(InstallConfig::Brew(formula)) => {
-            assert!(stdout.contains(&format!("Install:   brew: {formula}")));
-        }
-        None => {}
-    }
-    match expected.timeout_secs {
-        Some(timeout_secs) => assert!(stdout.contains(&format!("Timeout:   {timeout_secs}s"))),
-        None => assert!(stdout.contains("Timeout:   3600s (default)")),
-    }
-}
-
-fn assert_online_unreachable_keeps_client_registry_absent(
-    client_home: &std::path::Path,
-    args: &[&str],
-    expected_stderr: &str,
-    context: &str,
-) {
-    let client_registry = missing_client_registry_path(client_home);
-    assert_registry_file_absent(&client_registry, context);
-
-    let output = run_foundry(client_home, &client_registry, DUMMY_ADDR, args);
-
-    assert!(!output.status.success(), "{context}: command should fail");
-    assert_eq!(stderr_string(&output).trim(), expected_stderr);
-    assert_registry_file_absent(&client_registry, context);
-}
-
-fn assert_online_unreachable_keeps_client_registry_byte_identical(
-    client_home: &std::path::Path,
-    args: &[&str],
-    expected_stderr: &str,
-    context: &str,
-) {
-    let (client_registry, before) = seed_client_registry_trap(client_home);
-
-    let output = run_foundry(client_home, &client_registry, DUMMY_ADDR, args);
-
-    assert!(!output.status.success(), "{context}: command should fail");
-    assert_eq!(stderr_string(&output).trim(), expected_stderr);
-    assert_eq!(
-        std::fs::read(&client_registry).expect("read trap registry after failed online command"),
-        before,
-        "{context}: command must not read or mutate the client-side registry file"
-    );
-}
-
-fn run_online_registry_add(
-    client_home: &std::path::Path,
-    client_registry: &std::path::Path,
-    addr: &str,
-) -> std::process::Output {
-    run_foundry(
-        client_home,
-        client_registry,
-        addr,
-        &[
-            "registry",
-            "add",
-            "--name",
-            "alpha",
-            "--path",
-            "/srv/alpha",
-            "--stack",
-            "rust",
-            "--agent",
-            "codex",
-            "--repo",
-            "daemon/alpha",
-            "--branch",
-            "release",
-            "--iterate",
-            "--maintain",
-            "--push",
-            "--audit",
-            "--release",
-            "--install-command",
-            "./install.sh",
-            "--timeout-secs",
-            "75",
-            "--notes",
-            "daemon-owned add",
-        ],
-    )
-}
-
-fn run_online_registry_edit(
-    client_home: &std::path::Path,
-    client_registry: &std::path::Path,
-    addr: &str,
-) -> std::process::Output {
-    run_foundry(
-        client_home,
-        client_registry,
-        addr,
-        &[
-            "registry",
-            "edit",
-            "alpha",
-            "--path",
-            "/srv/alpha-edited",
-            "--repo",
-            "daemon/alpha-edited",
-            "--skip",
-            "Waiting for deploy",
-            "--push",
-            "false",
-            "--release",
-            "false",
-            "--install-brew",
-            "foundry",
-            "--timeout-secs",
-            "90",
-            "--notes",
-            "daemon-owned edit",
-        ],
-    )
-}
-
-fn run_online_registry_remove(
-    client_home: &std::path::Path,
-    client_registry: &std::path::Path,
-    addr: &str,
-) -> std::process::Output {
-    run_foundry(client_home, client_registry, addr, &["registry", "remove", "alpha"])
-}
-
 // ---------------------------------------------------------------------------
-// add
+// offline
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn add_offline_cli_accepts_swift_and_kotlin_stacks() {
-    let home = TempDir::new().expect("temp home");
-    let registry_path = seed_offline_registry(home.path());
+async fn add_offline_accepts_swift_and_kotlin_stacks() {
+    let file = seed_offline_registry();
 
     for (name, stack) in [("sw", "swift"), ("kt", "kotlin")] {
-        let path = format!("/tmp/{name}");
-        let output = run_foundry(
-            home.path(),
-            &registry_path,
-            DUMMY_ADDR,
-            &[
-                "--offline",
-                "registry",
-                "add",
-                "--name",
-                name,
-                "--path",
-                &path,
-                "--stack",
-                stack,
-                "--agent",
-                "claude",
-                "--repo",
-                "owner/repo",
-                "--audit",
-            ],
-        );
-        assert_command_succeeded(&output);
+        let args = SpecArgs {
+            audit: true,
+            ..add_args(name, stack)
+        };
+        registry_commands::add_from_args(file.path(), NO_DAEMON, true, args)
+            .await
+            .unwrap();
 
-        let show = run_foundry(
-            home.path(),
-            &registry_path,
-            DUMMY_ADDR,
-            &["--offline", "registry", "show", name],
-        );
-        assert_command_succeeded(&show);
-        assert_stdout_contains(&show, stack, "show renders the stack");
+        let shown = show_offline(file.path(), name).unwrap();
+        assert!(shown.contains(stack), "show renders the stack: {shown}");
     }
 
-    let registry = Registry::load(&registry_path).expect("registry must be readable");
+    let registry = Registry::load(file.path()).expect("registry must be readable");
     let stacks: Vec<_> = registry.projects.iter().map(|p| p.stack.clone()).collect();
     assert!(stacks.contains(&Stack::Swift) && stacks.contains(&Stack::Kotlin), "{stacks:?}");
 }
@@ -756,7 +360,7 @@ async fn add_offline_writes_project_to_file() {
         installs_skill: None,
     };
 
-    registry_commands::add(tmp.path(), DUMMY_ADDR, true, spec)
+    registry_commands::add(tmp.path(), NO_DAEMON, true, spec)
         .await
         .expect("add offline should succeed");
 
@@ -780,7 +384,7 @@ async fn add_offline_duplicate_returns_error() {
     let do_add = || {
         registry_commands::add(
             tmp.path(),
-            DUMMY_ADDR,
+            NO_DAEMON,
             true,
             simple_spec("alpha", "/tmp/alpha", Stack::Python),
         )
@@ -795,24 +399,20 @@ async fn add_offline_duplicate_returns_error() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// remove
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn remove_offline_deletes_project_from_file() {
     let tmp = init_registry();
 
     registry_commands::add(
         tmp.path(),
-        DUMMY_ADDR,
+        NO_DAEMON,
         true,
         simple_spec("to-remove", "/tmp/to-remove", Stack::Python),
     )
     .await
     .expect("add should succeed");
 
-    registry_commands::remove(tmp.path(), DUMMY_ADDR, true, "to-remove")
+    registry_commands::remove(tmp.path(), NO_DAEMON, true, "to-remove")
         .await
         .expect("remove offline should succeed");
 
@@ -824,7 +424,7 @@ async fn remove_offline_deletes_project_from_file() {
 async fn remove_offline_nonexistent_returns_error() {
     let tmp = init_registry();
 
-    let result = registry_commands::remove(tmp.path(), DUMMY_ADDR, true, "ghost").await;
+    let result = registry_commands::remove(tmp.path(), NO_DAEMON, true, "ghost").await;
     assert!(result.is_err(), "removing nonexistent project should fail");
     assert!(
         result.unwrap_err().to_string().contains("not found"),
@@ -832,17 +432,13 @@ async fn remove_offline_nonexistent_returns_error() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// edit
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn edit_offline_updates_branch() {
     let tmp = init_registry();
 
     registry_commands::add(
         tmp.path(),
-        DUMMY_ADDR,
+        NO_DAEMON,
         true,
         simple_spec("editable", "/tmp/editable", Stack::TypeScript),
     )
@@ -853,7 +449,7 @@ async fn edit_offline_updates_branch() {
         branch: Some("develop".to_string()),
         ..Default::default()
     };
-    registry_commands::edit(tmp.path(), DUMMY_ADDR, true, "editable", edits)
+    registry_commands::edit(tmp.path(), NO_DAEMON, true, "editable", edits)
         .await
         .expect("edit offline should succeed");
 
@@ -870,7 +466,7 @@ async fn edit_offline_nonexistent_returns_error() {
         branch: Some("develop".to_string()),
         ..Default::default()
     };
-    let result = registry_commands::edit(tmp.path(), DUMMY_ADDR, true, "ghost", edits).await;
+    let result = registry_commands::edit(tmp.path(), NO_DAEMON, true, "ghost", edits).await;
 
     assert!(result.is_err(), "editing nonexistent project should fail");
     assert!(
@@ -879,705 +475,295 @@ async fn edit_offline_nonexistent_returns_error() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn online_list_reads_daemon_registry_without_creating_client_registry_file() {
-    let daemon_registry = Registry {
-        version: 2,
-        projects: vec![daemon_project_with_actions("server-only")],
-    };
-    let daemon_registry_file = NamedTempFile::new().expect("daemon registry tempfile");
-    daemon_registry.save(daemon_registry_file.path()).expect("save daemon registry");
-    let (service, _tmp_traces) = make_service_with_registry(
-        daemon_registry.clone(),
-        daemon_registry_file.path().to_path_buf(),
-    );
-    let addr = start_server(service).await;
-
-    let client_home = tempfile::tempdir().expect("client home");
-    let client_registry = missing_client_registry_path(client_home.path());
-    let output = run_foundry(client_home.path(), &client_registry, &addr, &["registry", "list"]);
-
-    assert!(
-        output.status.success(),
-        "stdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("server-only"));
-    assert!(stdout.contains("iterate, maintain, audit"));
-    assert_registry_file_absent(
-        &client_registry,
-        "online registry list must not create a client-side registry file",
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn online_json_list_returns_registered_paths_without_reading_client_files() {
-    let registry = Registry {
-        version: 2,
-        projects: vec![fully_populated_project("integration-target")],
-    };
-    let file = NamedTempFile::new().unwrap();
-    registry.save(file.path()).unwrap();
-    let (service, _traces) = make_service_with_registry(registry.clone(), file.path().into());
-    let addr = start_server(service).await;
-    let home = tempfile::tempdir().unwrap();
-    let (client_path, original) = seed_client_registry_trap(home.path());
-    let output = run_foundry(home.path(), &client_path, &addr, &["registry", "list", "--json"]);
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    let entries: Vec<ProjectEntry> = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(
-        serde_json::to_value(entries).unwrap(),
-        serde_json::to_value(registry.projects).unwrap()
-    );
-    assert_eq!(std::fs::read(client_path).unwrap(), original);
-}
-
 #[test]
 fn offline_json_list_returns_empty_array_for_empty_registry() {
-    let home = tempfile::tempdir().unwrap();
-    let registry = init_registry();
-    let output = run_foundry(
-        home.path(),
-        registry.path(),
-        DUMMY_ADDR,
-        &["--offline", "registry", "list", "--json"],
-    );
-    assert!(output.status.success());
+    let listed = list_offline(init_registry().path(), true).unwrap();
     assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
+        serde_json::from_str::<serde_json::Value>(&listed).unwrap(),
         serde_json::json!([])
     );
 }
 
-/// `FOUNDRY_HOME` moves the whole Foundry home: with no per-path override, the
-/// offline registry is read from under it, and the `$HOME/.foundry` copy (here
-/// unreadable bytes) is never consulted.
 #[test]
-fn foundry_home_relocates_the_default_registry() {
-    let home = tempfile::tempdir().unwrap();
-    let (_trap, trap_bytes) = seed_client_registry_trap(home.path());
-    let data_disk = tempfile::tempdir().unwrap();
-    let relocated = seed_offline_registry(data_disk.path());
-    let foundry_home = relocated.parent().unwrap();
+fn offline_init_creates_recovery_registry_file() {
+    let file = MemoryFile::new();
+    let path = file.path().with_file_name("registry.json");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_foundry"))
-        .args(["--offline", "registry", "list", "--json"])
-        .env("HOME", home.path())
-        .env("XDG_CONFIG_HOME", home.path().join(".config"))
-        .env("FOUNDRY_HOME", foundry_home)
-        .env_remove("FOUNDRY_REGISTRY_PATH")
-        .output()
-        .expect("run foundry binary");
+    let output = init_offline(&path).unwrap();
 
-    assert_command_succeeded(&output);
-    let listed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(listed[0]["name"], "offline-seeded", "{listed}");
-    assert_eq!(std::fs::read(home.path().join(".foundry/registry.json")).unwrap(), trap_bytes);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn online_show_reads_exact_daemon_fields_without_client_registry_file() {
-    let expected = fully_populated_project("server-only");
-    let daemon_registry = Registry {
-        version: 2,
-        projects: vec![expected.clone()],
-    };
-    let daemon_registry_file = NamedTempFile::new().expect("daemon registry tempfile");
-    daemon_registry.save(daemon_registry_file.path()).expect("save daemon registry");
-    let (service, _tmp_traces) =
-        make_service_with_registry(daemon_registry, daemon_registry_file.path().to_path_buf());
-    let addr = start_server(service).await;
-
-    let client_home = tempfile::tempdir().expect("client home");
-    let client_registry = missing_client_registry_path(client_home.path());
-    let output = run_foundry(
-        client_home.path(),
-        &client_registry,
-        &addr,
-        &["registry", "show", "server-only"],
-    );
-
-    assert!(
-        output.status.success(),
-        "stdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_show_displays_exact_fields(&output, &expected);
-    assert!(stdout_string(&output).contains("Actions:   iterate, maintain, push, release"));
-    assert_registry_file_absent(
-        &client_registry,
-        "online registry show must not create a client-side registry file",
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn online_cli_mutations_target_daemon_registry_without_creating_client_registry_file() {
-    let daemon_registry_file = NamedTempFile::new().expect("daemon registry tempfile");
-    Registry {
-        version: 2,
-        projects: vec![],
-    }
-    .save(daemon_registry_file.path())
-    .expect("save empty daemon registry");
-    let (service, _tmp_traces) = make_service_with_registry(
-        Registry {
-            version: 2,
-            projects: vec![],
-        },
-        daemon_registry_file.path().to_path_buf(),
-    );
-    let addr = start_server(service).await;
-
-    let client_home = tempfile::tempdir().expect("client home");
-    let client_registry = missing_client_registry_path(client_home.path());
-
-    let add_output = run_online_registry_add(client_home.path(), &client_registry, &addr);
-    assert_command_succeeded(&add_output);
-    assert_stdout_contains(
-        &add_output,
-        "Added project 'alpha' to registry.",
-        "online add should confirm the daemon mutation",
-    );
-    assert_registry_file_absent(
-        &client_registry,
-        "online registry add must not create a client-side registry file",
-    );
-    assert_daemon_project_fields(daemon_registry_file.path(), &online_added_project());
-
-    let list_output =
-        run_foundry(client_home.path(), &client_registry, &addr, &["registry", "list"]);
-    assert_command_succeeded(&list_output);
-    assert_stdout_contains(
-        &list_output,
-        "alpha",
-        "online list should reflect daemon-owned registry state",
-    );
-    assert_registry_file_absent(
-        &client_registry,
-        "online registry list must not create a client-side registry file after add",
-    );
-
-    let show_output =
-        run_online_registry_show(client_home.path(), &client_registry, &addr, "alpha");
-    assert_show_displays_exact_fields(&show_output, &online_added_project());
-    assert!(
-        stdout_string(&show_output).contains("Actions:   iterate, maintain, push, audit, release")
-    );
-
-    let edit_output = run_online_registry_edit(client_home.path(), &client_registry, &addr);
-    assert_command_succeeded(&edit_output);
-    assert_stdout_contains(
-        &edit_output,
-        "Updated project 'alpha'.",
-        "online edit should confirm the daemon mutation",
-    );
-    assert_registry_file_absent(
-        &client_registry,
-        "online registry edit must not create a client-side registry file",
-    );
-    assert_daemon_project_fields(daemon_registry_file.path(), &online_edited_project());
-
-    let show_after_edit =
-        run_online_registry_show(client_home.path(), &client_registry, &addr, "alpha");
-    assert_show_displays_exact_fields(&show_after_edit, &online_edited_project());
-    assert!(stdout_string(&show_after_edit).contains("Actions:   iterate, maintain, audit"));
-
-    let remove_output = run_online_registry_remove(client_home.path(), &client_registry, &addr);
-    assert_command_succeeded(&remove_output);
-    assert_stdout_contains(
-        &remove_output,
-        "Removed project 'alpha' from registry.",
-        "online remove should confirm the daemon mutation",
-    );
-    assert_registry_file_absent(
-        &client_registry,
-        "online registry remove must not create a client-side registry file",
-    );
-
-    let daemon_registry =
-        Registry::load(daemon_registry_file.path()).expect("load daemon registry after remove");
-    assert!(daemon_registry.projects.is_empty());
-}
-
-#[tokio::test]
-async fn online_list_unreachable_daemon_leaves_client_registry_byte_identical() {
-    let client_home = tempfile::tempdir().expect("client home");
-    assert_online_unreachable_keeps_client_registry_byte_identical(
-        client_home.path(),
-        &["registry", "list"],
-        "Error: foundryd is not reachable at http://127.0.0.1:9; start the daemon or rerun with `foundry registry list --offline`",
-        "online registry list",
-    );
-}
-
-#[tokio::test]
-async fn online_list_unreachable_daemon_leaves_absent_client_registry_absent() {
-    let client_home = tempfile::tempdir().expect("client home");
-    assert_online_unreachable_keeps_client_registry_absent(
-        client_home.path(),
-        &["registry", "list"],
-        "Error: foundryd is not reachable at http://127.0.0.1:9; start the daemon or rerun with `foundry registry list --offline`",
-        "online registry list must leave an absent client-side registry file absent",
-    );
-}
-
-#[tokio::test]
-async fn online_show_unreachable_daemon_leaves_client_registry_byte_identical() {
-    let client_home = tempfile::tempdir().expect("client home");
-    assert_online_unreachable_keeps_client_registry_byte_identical(
-        client_home.path(),
-        &["registry", "show", "alpha"],
-        "Error: foundryd is not reachable at http://127.0.0.1:9; start the daemon or rerun with `foundry registry show alpha --offline`",
-        "online registry show",
-    );
-}
-
-#[tokio::test]
-async fn online_show_unreachable_daemon_leaves_absent_client_registry_absent() {
-    let client_home = tempfile::tempdir().expect("client home");
-    assert_online_unreachable_keeps_client_registry_absent(
-        client_home.path(),
-        &["registry", "show", "alpha"],
-        "Error: foundryd is not reachable at http://127.0.0.1:9; start the daemon or rerun with `foundry registry show alpha --offline`",
-        "online registry show must leave an absent client-side registry file absent",
-    );
-}
-
-#[tokio::test]
-async fn online_add_unreachable_daemon_leaves_client_registry_byte_identical() {
-    let client_home = tempfile::tempdir().expect("client home");
-    assert_online_unreachable_keeps_client_registry_byte_identical(
-        client_home.path(),
-        &[
-            "registry",
-            "add",
-            "--name",
-            "alpha",
-            "--path",
-            "/tmp/alpha",
-            "--stack",
-            "rust",
-            "--agent",
-            "claude",
-            "--repo",
-            "o/alpha",
-            "--branch",
-            "main",
-        ],
-        "Error: foundryd is not reachable at http://127.0.0.1:9; start the daemon or rerun with `foundry registry add --name alpha --offline`",
-        "online registry add",
-    );
-}
-
-#[tokio::test]
-async fn online_add_unreachable_daemon_leaves_absent_client_registry_absent() {
-    let client_home = tempfile::tempdir().expect("client home");
-    assert_online_unreachable_keeps_client_registry_absent(
-        client_home.path(),
-        &[
-            "registry",
-            "add",
-            "--name",
-            "alpha",
-            "--path",
-            "/tmp/alpha",
-            "--stack",
-            "rust",
-            "--agent",
-            "claude",
-            "--repo",
-            "o/alpha",
-            "--branch",
-            "main",
-        ],
-        "Error: foundryd is not reachable at http://127.0.0.1:9; start the daemon or rerun with `foundry registry add --name alpha --offline`",
-        "online registry add must leave an absent client-side registry file absent",
-    );
-}
-
-#[tokio::test]
-async fn online_remove_unreachable_daemon_leaves_client_registry_byte_identical() {
-    let client_home = tempfile::tempdir().expect("client home");
-    assert_online_unreachable_keeps_client_registry_byte_identical(
-        client_home.path(),
-        &["registry", "remove", "alpha"],
-        "Error: foundryd is not reachable at http://127.0.0.1:9; start the daemon or rerun with `foundry registry remove alpha --offline`",
-        "online registry remove",
-    );
-}
-
-#[tokio::test]
-async fn online_remove_unreachable_daemon_leaves_absent_client_registry_absent() {
-    let client_home = tempfile::tempdir().expect("client home");
-    assert_online_unreachable_keeps_client_registry_absent(
-        client_home.path(),
-        &["registry", "remove", "alpha"],
-        "Error: foundryd is not reachable at http://127.0.0.1:9; start the daemon or rerun with `foundry registry remove alpha --offline`",
-        "online registry remove must leave an absent client-side registry file absent",
-    );
-}
-
-#[tokio::test]
-async fn online_edit_unreachable_daemon_leaves_client_registry_byte_identical() {
-    let client_home = tempfile::tempdir().expect("client home");
-    assert_online_unreachable_keeps_client_registry_byte_identical(
-        client_home.path(),
-        &["registry", "edit", "alpha", "--branch", "develop"],
-        "Error: foundryd is not reachable at http://127.0.0.1:9; start the daemon or rerun with `foundry registry edit alpha --offline`",
-        "online registry edit",
-    );
-}
-
-#[test]
-fn online_edit_unreachable_daemon_leaves_absent_client_registry_absent() {
-    let client_home = tempfile::tempdir().expect("client home");
-    assert_online_unreachable_keeps_client_registry_absent(
-        client_home.path(),
-        &["registry", "edit", "alpha", "--branch", "develop"],
-        "Error: foundryd is not reachable at http://127.0.0.1:9; start the daemon or rerun with `foundry registry edit alpha --offline`",
-        "online registry edit must leave an absent client-side registry file absent",
-    );
-}
-
-#[test]
-fn online_init_without_offline_leaves_client_registry_byte_identical() {
-    let client_home = tempfile::tempdir().expect("client home");
-    assert_online_unreachable_keeps_client_registry_byte_identical(
-        client_home.path(),
-        &["registry", "init"],
-        "Error: `foundry registry init` is an offline recovery command; rerun with `--offline`",
-        "online registry init",
-    );
-}
-
-#[test]
-fn online_init_without_offline_leaves_absent_client_registry_absent() {
-    let client_home = tempfile::tempdir().expect("client home");
-    assert_online_unreachable_keeps_client_registry_absent(
-        client_home.path(),
-        &["registry", "init"],
-        "Error: `foundry registry init` is an offline recovery command; rerun with `--offline`",
-        "online registry init must leave an absent client-side registry file absent",
-    );
-}
-
-#[test]
-fn offline_init_creates_recovery_registry_file_via_cli() {
-    let client_home = tempfile::tempdir().expect("client home");
-    let registry_path = missing_client_registry_path(client_home.path());
-    assert_registry_file_absent(&registry_path, "offline init precondition");
-
-    let output = run_foundry(
-        client_home.path(),
-        &registry_path,
-        DUMMY_ADDR,
-        &["--offline", "registry", "init"],
-    );
-    assert_command_succeeded(&output);
-
-    let registry = Registry::load(&registry_path).expect("load created offline registry");
+    assert_eq!(output, format!("Created empty registry at {}\n", path.display()));
+    let registry = Registry::load(&path).expect("load created offline registry");
     assert_eq!(registry.version, 2);
     assert!(registry.projects.is_empty());
+    assert_eq!(
+        init_offline(&path).unwrap(),
+        format!("Registry already exists at {}\n", path.display())
+    );
 }
 
 #[test]
-fn offline_list_reads_direct_registry_file_via_cli() {
-    let client_home = tempfile::tempdir().expect("client home");
-    let registry_path = seed_offline_registry(client_home.path());
-
-    let output = run_foundry(
-        client_home.path(),
-        &registry_path,
-        DUMMY_ADDR,
-        &["--offline", "registry", "list"],
-    );
-    assert_command_succeeded(&output);
-    let stdout = stdout_string(&output);
-    assert!(stdout.contains("offline-seeded"));
-    assert!(stdout.contains("iterate, push, audit"));
+fn offline_list_reads_direct_registry_file() {
+    let listed = list_offline(seed_offline_registry().path(), false).unwrap();
+    assert!(listed.contains("offline-seeded"));
+    assert!(listed.contains("iterate, push, audit"));
 }
 
 #[test]
-fn offline_show_reads_exact_registry_fields_via_cli() {
-    let client_home = tempfile::tempdir().expect("client home");
-    let registry_path = seed_offline_registry(client_home.path());
-
-    let output = run_foundry(
-        client_home.path(),
-        &registry_path,
-        DUMMY_ADDR,
-        &["--offline", "registry", "show", "offline-seeded"],
-    );
+fn offline_show_reads_exact_registry_fields() {
+    let file = seed_offline_registry();
+    let shown = show_offline(file.path(), "offline-seeded").unwrap();
     assert_show_displays_exact_fields(
-        &output,
-        &Registry::load(&registry_path).expect("load seeded offline registry").projects[0],
+        &shown,
+        &Registry::load(file.path()).expect("load seeded offline registry").projects[0],
     );
-    assert!(stdout_string(&output).contains("Actions:   iterate, push, audit"));
+    assert!(shown.contains("Actions:   iterate, push, audit"));
 }
 
 #[test]
-fn offline_add_writes_exact_registry_fields_via_cli() {
-    let client_home = tempfile::tempdir().expect("client home");
-    let registry_path = seed_offline_registry(client_home.path());
+fn offline_remove_mutates_direct_registry_file() {
+    let file = seed_offline_registry();
 
-    let output = run_foundry(
-        client_home.path(),
-        &registry_path,
-        DUMMY_ADDR,
-        &[
-            "--offline",
-            "registry",
-            "add",
-            "--name",
-            "offline-added",
-            "--path",
-            "/offline/added",
-            "--stack",
-            "rust",
-            "--agent",
-            "claude",
-            "--repo",
-            "offline/added",
-            "--branch",
-            "main",
-            "--iterate",
-            "--maintain",
-            "--notes",
-            "added via offline cli",
-        ],
-    );
-    assert_command_succeeded(&output);
+    let output = remove_offline(file.path(), "offline-seeded").unwrap();
 
-    let registry = Registry::load(&registry_path).expect("load registry after offline add");
-    let project = registry
-        .projects
-        .iter()
-        .find(|project| project.name == "offline-added")
-        .expect("offline-added project must exist");
-    assert_project_entry_matches_exact(
-        project,
-        &ProjectEntry {
-            name: "offline-added".to_string(),
-            path: "/offline/added".to_string(),
-            stack: Stack::Rust,
-            agent: "claude".to_string(),
-            repo: "offline/added".to_string(),
-            branch: "main".to_string(),
-            skip: None,
-            actions: ActionFlags {
-                iterate: true,
-                maintain: true,
-                push: false,
-                audit: false,
-                release: false,
-            },
-            install: None,
-            installs_skill: None,
-            notes: Some("added via offline cli".to_string()),
-            timeout_secs: None,
-            audit_exceptions: vec![],
-            update_policy: None,
-        },
-    );
-}
-
-#[test]
-fn offline_edit_updates_exact_registry_fields_via_cli() {
-    let client_home = tempfile::tempdir().expect("client home");
-    let registry_path = seed_offline_registry(client_home.path());
-
-    let output = run_foundry(
-        client_home.path(),
-        &registry_path,
-        DUMMY_ADDR,
-        &[
-            "--offline",
-            "registry",
-            "edit",
-            "offline-seeded",
-            "--path",
-            "/offline/seeded-edited",
-            "--repo",
-            "offline/seeded-edited",
-            "--notes",
-            "edited via offline cli",
-            "--maintain",
-            "true",
-            "--release",
-            "true",
-        ],
-    );
-    assert_command_succeeded(&output);
-
-    let registry = Registry::load(&registry_path).expect("load registry after offline edit");
-    let project = registry
-        .projects
-        .iter()
-        .find(|project| project.name == "offline-seeded")
-        .expect("offline-seeded project must exist");
-    assert_project_entry_matches_exact(
-        project,
-        &ProjectEntry {
-            name: "offline-seeded".to_string(),
-            path: "/offline/seeded-edited".to_string(),
-            stack: Stack::Rust,
-            agent: "claude".to_string(),
-            repo: "offline/seeded-edited".to_string(),
-            branch: "main".to_string(),
-            skip: None,
-            actions: ActionFlags {
-                iterate: true,
-                maintain: true,
-                push: true,
-                audit: true,
-                release: true,
-            },
-            install: None,
-            installs_skill: None,
-            notes: Some("edited via offline cli".to_string()),
-            timeout_secs: Some(90),
-            audit_exceptions: vec![],
-            update_policy: None,
-        },
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn online_cli_surfaces_typed_registry_errors_and_preserves_daemon_state() {
-    let daemon_registry_file = NamedTempFile::new().expect("daemon registry tempfile");
-    let seeded = fully_populated_project("alpha");
-    Registry {
-        version: 2,
-        projects: vec![seeded.clone()],
-    }
-    .save(daemon_registry_file.path())
-    .expect("save daemon registry");
-    let (service, _tmp_traces) = make_service_with_registry(
-        Registry {
-            version: 2,
-            projects: vec![seeded.clone()],
-        },
-        daemon_registry_file.path().to_path_buf(),
-    );
-    let addr = start_server(service).await;
-
-    let client_home = tempfile::tempdir().expect("client home");
-    let client_registry = missing_client_registry_path(client_home.path());
-
-    assert_registry_add_and_show_errors(client_home.path(), &client_registry, &addr);
-    assert_registry_edit_and_remove_errors(client_home.path(), &client_registry, &addr);
-
-    assert_registry_file_absent(
-        &client_registry,
-        "typed online daemon errors must not create a client-side registry file",
-    );
-    assert_daemon_project_fields(daemon_registry_file.path(), &seeded);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn online_cli_persist_failures_surface_internal_error_and_leave_daemon_registry_byte_identical()
- {
-    let seeded = online_added_project();
-    let seeded_registry = Registry {
-        version: 2,
-        projects: vec![seeded.clone()],
-    };
-    let (tempdir, daemon_registry_path, registry_before) =
-        make_persist_failure_registry_fixture(&seeded_registry);
-    let (service, _tmp_traces) =
-        make_service_with_registry(seeded_registry, daemon_registry_path.clone());
-    let addr = start_server(service).await;
-
-    let client_home = tempfile::tempdir().expect("client home");
-    let client_registry = missing_client_registry_path(client_home.path());
-
-    let add_output = run_foundry(
-        client_home.path(),
-        &client_registry,
-        &addr,
-        &[
-            "registry",
-            "add",
-            "--name",
-            "beta",
-            "--path",
-            "/srv/beta",
-            "--stack",
-            "rust",
-            "--agent",
-            "claude",
-            "--repo",
-            "daemon/beta",
-        ],
-    );
-    assert_eq!(
-        stderr_string(&add_output).trim(),
-        "Error: daemon error: Internal error — failed to persist registry state"
-    );
-
-    let edit_output = run_foundry(
-        client_home.path(),
-        &client_registry,
-        &addr,
-        &["registry", "edit", "alpha", "--repo", "daemon/alpha-edited"],
-    );
-    assert_eq!(
-        stderr_string(&edit_output).trim(),
-        "Error: daemon error: Internal error — failed to persist registry state"
-    );
-
-    let remove_output =
-        run_foundry(client_home.path(), &client_registry, &addr, &["registry", "remove", "alpha"]);
-    assert_eq!(
-        stderr_string(&remove_output).trim(),
-        "Error: daemon error: Internal error — failed to persist registry state"
-    );
-
-    let show_output =
-        run_online_registry_show(client_home.path(), &client_registry, &addr, "alpha");
-    assert_show_displays_exact_fields(&show_output, &seeded);
-    let list_output =
-        run_foundry(client_home.path(), &client_registry, &addr, &["registry", "list"]);
-    assert_command_succeeded(&list_output);
-    assert_stdout_contains(
-        &list_output,
-        "alpha",
-        "daemon state must remain readable after persistence failures",
-    );
-
-    assert_registry_file_absent(
-        &client_registry,
-        "persistence failures must not create a client-side registry file",
-    );
-    assert_daemon_project_fields(&daemon_registry_path, &seeded);
-    assert_eq!(
-        std::fs::read(&daemon_registry_path).expect("read daemon registry after failed mutations"),
-        registry_before,
-        "failed online mutations must leave the daemon-owned registry bytes unchanged"
-    );
-    restore_persist_failure_fixture_permissions(&tempdir);
-    drop(tempdir);
-}
-
-#[test]
-fn offline_remove_mutates_direct_registry_file_via_cli() {
-    let client_home = tempfile::tempdir().expect("client home");
-    let registry_path = seed_offline_registry(client_home.path());
-
-    let output = run_foundry(
-        client_home.path(),
-        &registry_path,
-        DUMMY_ADDR,
-        &["--offline", "registry", "remove", "offline-seeded"],
-    );
-    assert_command_succeeded(&output);
-
-    let registry = Registry::load(&registry_path).expect("load registry after offline remove");
+    assert_eq!(output, "Removed project 'offline-seeded' from registry.\n");
+    let registry = Registry::load(file.path()).expect("load registry after offline remove");
     assert!(
         registry.projects.is_empty(),
         "offline remove must delete the exact project from the direct file store"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// online
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn online_list_reads_daemon_registry() {
+    let mut daemon = daemon(vec![daemon_project_with_actions("server-only")]);
+    let listed = list_with(&mut daemon.client, false).await.unwrap();
+    assert!(listed.contains("server-only"));
+    assert!(listed.contains("iterate, maintain, audit"));
+}
+
+#[tokio::test]
+async fn online_json_list_returns_registered_paths() {
+    let projects = vec![fully_populated_project("integration-target")];
+    let listed = list_with(&mut daemon(projects.clone()).client, true).await.unwrap();
+    let entries: Vec<ProjectEntry> = serde_json::from_str(&listed).unwrap();
+    assert_eq!(serde_json::to_value(entries).unwrap(), serde_json::to_value(projects).unwrap());
+}
+
+#[tokio::test]
+async fn online_show_reads_exact_daemon_fields() {
+    let expected = fully_populated_project("server-only");
+    let mut daemon = daemon(vec![expected.clone()]);
+    let shown = show_with(&mut daemon.client, "server-only").await.unwrap();
+    assert_show_displays_exact_fields(&shown, &expected);
+    assert!(shown.contains("Actions:   iterate, maintain, push, release"));
+}
+
+#[tokio::test]
+async fn online_mutations_target_daemon_registry() {
+    let mut daemon = daemon(vec![]);
+    let registry_path = daemon.path("registry.json");
+
+    let args = SpecArgs {
+        agent: "codex".to_string(),
+        branch: "release".to_string(),
+        iterate: true,
+        maintain: true,
+        push: true,
+        audit: true,
+        release: true,
+        install_command: Some("./install.sh".to_string()),
+        timeout_secs: Some(75),
+        notes: Some("daemon-owned add".to_string()),
+        ..add_args("alpha", "rust")
+    };
+    assert_eq!(
+        add_online(&mut daemon, args).await.unwrap(),
+        "Added project 'alpha' to registry.\n"
+    );
+    assert_daemon_project_fields(&registry_path, &online_added_project());
+    let listed = list_with(&mut daemon.client, false).await.unwrap();
+    assert!(listed.contains("alpha"), "list reflects daemon-owned registry state: {listed}");
+    let shown = show_with(&mut daemon.client, "alpha").await.unwrap();
+    assert_show_displays_exact_fields(&shown, &online_added_project());
+    assert!(shown.contains("Actions:   iterate, maintain, push, audit, release"));
+
+    let args = EditArgs {
+        path: Some("/srv/alpha-edited".to_string()),
+        repo: Some("daemon/alpha-edited".to_string()),
+        skip: Some("Waiting for deploy".to_string()),
+        push: Some(false),
+        release: Some(false),
+        install_brew: Some("foundry".to_string()),
+        timeout_secs: Some(90),
+        notes: Some("daemon-owned edit".to_string()),
+        ..edit_args()
+    };
+    assert_eq!(
+        edit_online(&mut daemon, "alpha", args).await.unwrap(),
+        "Updated project 'alpha'.\n"
+    );
+    assert_daemon_project_fields(&registry_path, &online_edited_project());
+    let shown = show_with(&mut daemon.client, "alpha").await.unwrap();
+    assert_show_displays_exact_fields(&shown, &online_edited_project());
+    assert!(shown.contains("Actions:   iterate, maintain, audit"));
+
+    assert_eq!(
+        remove_with(&mut daemon.client, "alpha").await.unwrap(),
+        "Removed project 'alpha' from registry.\n"
+    );
+    let registry = Registry::load(&registry_path).expect("load daemon registry after remove");
+    assert!(registry.projects.is_empty());
+}
+
+#[tokio::test]
+async fn online_commands_without_a_daemon_name_their_offline_form_and_leave_the_client_file_alone()
+{
+    assert_unreachable_leaves_the_client_file_alone(
+        "foundry registry list --offline",
+        async |path| registry_commands::list(path, NO_DAEMON, false, false).await,
+    )
+    .await;
+    assert_unreachable_leaves_the_client_file_alone(
+        "foundry registry show alpha --offline",
+        async |path| registry_commands::show(path, NO_DAEMON, false, "alpha").await,
+    )
+    .await;
+    assert_unreachable_leaves_the_client_file_alone(
+        "foundry registry add --name alpha --offline",
+        async |path| {
+            let args = add_args("alpha", "rust");
+            registry_commands::add_from_args(path, NO_DAEMON, false, args).await
+        },
+    )
+    .await;
+    assert_unreachable_leaves_the_client_file_alone(
+        "foundry registry remove alpha --offline",
+        async |path| registry_commands::remove(path, NO_DAEMON, false, "alpha").await,
+    )
+    .await;
+    assert_unreachable_leaves_the_client_file_alone(
+        "foundry registry edit alpha --offline",
+        async |path| {
+            let args = EditArgs {
+                branch: Some("develop".to_string()),
+                ..edit_args()
+            };
+            registry_commands::edit_from_args(path, NO_DAEMON, false, "alpha", args).await
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn online_errors_are_typed_and_preserve_daemon_state() {
+    let seeded = fully_populated_project("alpha");
+    let mut daemon = daemon(vec![seeded.clone()]);
+    let both_installs = "daemon error: Client specified an invalid argument — provide at most one of install_command or install_brew";
+    let bad_stack = "daemon error: Client specified an invalid argument — invalid stack 'cobol'";
+    let no_ghost = "daemon error: Some requested entity was not found — project 'ghost' not found";
+    let command = || Some("./install.sh".to_string());
+    let brew = || Some("foundry".to_string());
+
+    let results = [
+        (
+            add_online(&mut daemon, add_args("alpha", "rust")).await,
+            "daemon error: Some entity that we attempted to create already exists — project 'alpha' already exists",
+        ),
+        (show_with(&mut daemon.client, "ghost").await, no_ghost),
+        (add_online(&mut daemon, add_args("beta", "cobol")).await, bad_stack),
+        (
+            add_online(
+                &mut daemon,
+                SpecArgs {
+                    install_command: command(),
+                    install_brew: brew(),
+                    ..add_args("beta", "rust")
+                },
+            )
+            .await,
+            both_installs,
+        ),
+        (
+            edit_online(
+                &mut daemon,
+                "alpha",
+                EditArgs {
+                    stack: Some("cobol".to_string()),
+                    ..edit_args()
+                },
+            )
+            .await,
+            bad_stack,
+        ),
+        (
+            edit_online(
+                &mut daemon,
+                "alpha",
+                EditArgs {
+                    install_command: command(),
+                    install_brew: brew(),
+                    ..edit_args()
+                },
+            )
+            .await,
+            both_installs,
+        ),
+        (remove_with(&mut daemon.client, "ghost").await, no_ghost),
+        (
+            edit_online(
+                &mut daemon,
+                "ghost",
+                EditArgs {
+                    branch: Some("develop".to_string()),
+                    ..edit_args()
+                },
+            )
+            .await,
+            no_ghost,
+        ),
+    ];
+
+    for (result, expected) in results {
+        assert_eq!(result.expect_err(expected).to_string(), expected);
+    }
+    assert_daemon_project_fields(&daemon.path("registry.json"), &seeded);
+}
+
+#[tokio::test]
+async fn online_persist_failures_surface_internal_error_and_leave_daemon_registry_byte_identical() {
+    let seeded = online_added_project();
+    let mut daemon = daemon(vec![seeded.clone()]);
+    let registry_path = daemon.path("registry.json");
+    let before = foundry_sdk::files::read(&registry_path).expect("read seeded registry");
+    daemon.home.refuse_writes(daemon.home.path());
+
+    let edits = EditArgs {
+        repo: Some("daemon/alpha-edited".to_string()),
+        ..edit_args()
+    };
+    for result in [
+        add_online(&mut daemon, add_args("beta", "rust")).await,
+        edit_online(&mut daemon, "alpha", edits).await,
+        remove_with(&mut daemon.client, "alpha").await,
+    ] {
+        assert_eq!(
+            result.expect_err("the registry cannot be saved").to_string(),
+            "daemon error: Internal error — failed to persist registry state"
+        );
+    }
+
+    let shown = show_with(&mut daemon.client, "alpha").await.unwrap();
+    assert_show_displays_exact_fields(&shown, &seeded);
+    let listed = list_with(&mut daemon.client, false).await.unwrap();
+    assert!(listed.contains("alpha"), "daemon state must remain readable: {listed}");
+    assert_daemon_project_fields(&registry_path, &seeded);
+    assert_eq!(
+        foundry_sdk::files::read(&registry_path).expect("read registry after failed mutations"),
+        before,
+        "failed online mutations must leave the daemon-owned registry bytes unchanged"
     );
 }

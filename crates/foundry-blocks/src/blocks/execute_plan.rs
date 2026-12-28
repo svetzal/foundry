@@ -542,17 +542,20 @@ fn build_execution_prompt(
 #[cfg(test)]
 mod tests {
     use foundry_sdk::files::FileProbe as _;
-    use std::sync::{Arc, RwLock};
+    use std::fmt::Write as _;
+    use std::path::Path;
+    use std::sync::{Arc, Mutex, RwLock};
 
     use foundry_sdk::event::{Event, EventType};
     use foundry_sdk::registry::Registry;
     use foundry_sdk::task_block::TaskBlock;
+    use foundry_sdk::test_support::MemoryDir;
     use foundry_sdk::throttle::Throttle;
 
-    use crate::gateway::fakes::FakeAgentGateway;
+    use crate::gateway::fakes::{FakeAgentGateway, FakeShellGateway, exited, printed};
     use crate::gateway::{AgentAccess, ModelTier, ReasoningEffort};
 
-    use super::super::test_helpers;
+    use super::super::{FinalizeTask, test_helpers};
     use super::ExecutePlan;
 
     assert_block_meta!(
@@ -566,7 +569,6 @@ mod tests {
 
     #[tokio::test]
     async fn executes_plan_successfully() {
-        use crate::gateway::fakes::FakeShellGateway;
         use crate::shell::CommandResult;
 
         let dir = foundry_sdk::test_support::MemoryDir::new();
@@ -611,7 +613,7 @@ mod tests {
         let agent = FakeAgentGateway::failure("compilation error");
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());
-        let block = ExecutePlan::new(agent, registry);
+        let block = ExecutePlan::with_gateways(agent, registry, not_a_git_checkout());
         let trigger = test_event!(EventType::PlanCompleted, "my-project", {
             "project": "my-project",
             "plan": "1. Extract helper\n2. Update callers",
@@ -628,7 +630,7 @@ mod tests {
         let agent = FakeAgentGateway::success();
         let registry =
             test_helpers::registry_with_project("my-project", dir.path().to_str().unwrap());
-        let block = ExecutePlan::new(agent, registry);
+        let block = ExecutePlan::with_gateways(agent, registry, not_a_git_checkout());
         let trigger = Event::new(
             EventType::PlanCompleted,
             "my-project".to_string(),
@@ -702,38 +704,186 @@ mod tests {
         assert_eq!(events[0].payload["workflow"], "iterate");
     }
 
-    /// A conflict starts one adaptation session on trunk. Finalization lands
-    /// the adapted behavior without rewriting the original preserved branch.
-    #[tokio::test]
-    async fn a_conflicting_continuation_gets_one_session_on_trunk_and_retains_source() {
-        use crate::blocks::test_helpers::git_repo::{CleanProcessShellGateway, commit, git, repo};
+    /// A project directory that is no Git checkout: every command fails.
+    fn not_a_git_checkout() -> Arc<FakeShellGateway> {
+        FakeShellGateway::failure("fatal: not a git repository")
+    }
 
-        let fixture = repo();
-        git(&fixture.work, &["checkout", "-q", "-b", "foundry-task/refused"]);
-        commit(&fixture.work, "README.md", "preserved edit", "preserved slice");
-        git(&fixture.work, &["checkout", "-q", "main"]);
-        commit(&fixture.work, "README.md", "trunk edit", "trunk moved on");
-        git(&fixture.work, &["push", "-q", "origin", "main"]);
+    /// Git through one whole task of project `p`, from preparing its worktree
+    /// to landing it on an unmoved trunk (`trunk1`) that is not pushed.
+    /// `foundry-task/refused` (`preserved1`) is one commit behind trunk and
+    /// conflicts with it in `README.md`. Any command a task does not issue
+    /// fails the test.
+    #[allow(
+        clippy::too_many_lines,
+        clippy::match_same_arms,
+        reason = "the arms follow the order a task sends its commands in"
+    )]
+    fn task_git(checkout: &Path) -> Arc<FakeShellGateway> {
+        let checkout = checkout.to_path_buf();
+        // The commits the worktree and the checkout's `main` are on.
+        let heads = Mutex::new((String::new(), "trunk1".to_string()));
+        FakeShellGateway::answering(move |call| {
+            assert_eq!(call.command, "git");
+            let mut heads = heads.lock().unwrap();
+            let tree = Path::new(&call.working_dir);
+            let args = call.args();
+            Ok(match (tree != checkout, args.as_slice()) {
+                // Prepare the workspace.
+                (false, ["rev-parse", "--verify", "--quiet", "foundry-task/refused"]) => {
+                    printed("preserved1\n")
+                }
+                (false, ["rev-parse", "--verify", "foundry-task/refused^{commit}"]) => {
+                    printed("preserved1\n")
+                }
+                (false, ["fetch", "origin", "main"] | ["fetch", "--no-tags", "origin", "main"]) => {
+                    printed("")
+                }
+                (false, ["rev-parse", "--verify", "FETCH_HEAD^{commit}"]) => printed("trunk1\n"),
+                (false, ["worktree", "add", "-b", _, path, commit]) => {
+                    foundry_sdk::files::create_dir_all(path)?;
+                    heads.0 = (*commit).to_string();
+                    printed("")
+                }
+                (true, ["rev-parse", "--show-toplevel"]) => {
+                    printed(format!("{}\n", call.working_dir))
+                }
+                (false, ["merge-base", "--is-ancestor", "trunk1", "preserved1"]) => exited(1, ""),
+                (true, ["rev-list", "--count", "preserved1..trunk1"]) => printed("1\n"),
+                (true, ["rebase", "trunk1"]) => {
+                    exited(1, "error: could not apply preserved1... preserved slice\n")
+                }
+                (true, ["diff", "--name-only", "--diff-filter=U"]) => printed("README.md\n"),
+                (true, ["rebase", "--abort"]) | (false, ["branch", "-D", _]) => printed(""),
+                (true, ["rev-parse", "--verify", "HEAD^{commit}"] | ["rev-parse", "HEAD"]) => {
+                    printed(format!("{}\n", heads.0))
+                }
+                // Guard the agent, which leaves everything uncommitted.
+                (true, ["rev-parse", "--verify", "-q", "refs/remotes/origin/main"]) => {
+                    printed("trunk1\n")
+                }
+                (true, ["fetch", "-q", "origin", "main"]) => printed(""),
+                (true, ["merge-base", "--is-ancestor", "trunk1", "HEAD"]) => printed(""),
+                (true, ["merge-base", "trunk1", "trunk1"]) => printed("trunk1\n"),
+                (
+                    true,
+                    ["diff", "-U0", "--no-color", "trunk1"]
+                    | ["ls-files", "--others", "--exclude-standard", "-z"]
+                    | ["diff", "--name-only", "trunk1"],
+                ) => printed(""),
+                // Commit, land and clean up.
+                (true, ["status", "--porcelain"]) => {
+                    let mut status = String::new();
+                    for file in foundry_sdk::files::read_dir(tree)? {
+                        writeln!(status, "?? {}", file?.file_name().to_string_lossy())?;
+                    }
+                    printed(status)
+                }
+                (
+                    true,
+                    ["add", "-A", "--", "."]
+                    | ["reset", "-q", "HEAD", "--", ".foundry"]
+                    | ["diff", "--name-only", "-z", .., ".foundry"],
+                ) => printed(""),
+                (true, ["diff", "--cached", "--quiet"]) => exited(1, ""),
+                (true, ["commit", "-m", _]) => {
+                    heads.0 = "task1".to_string();
+                    printed("")
+                }
+                (false, ["rev-list", "--count", range]) if range.starts_with("main..") => {
+                    printed(if heads.0 == "trunk1" { "0\n" } else { "1\n" })
+                }
+                (true, ["ls-files", "--others", "-z", "--", ".foundry"]) => {
+                    printed(if tree.join(".foundry").present() {
+                        ".foundry/logs/1.stdout.log\0"
+                    } else {
+                        ""
+                    })
+                }
+                (true, ["clean", "-fdx", "--", ".foundry"]) => {
+                    if tree.join(".foundry").present() {
+                        foundry_sdk::files::remove_dir_all(tree.join(".foundry"))?;
+                    }
+                    printed("")
+                }
+                (false, ["status", "--porcelain"]) => printed(""),
+                (false, ["branch", "--show-current"]) => printed("main\n"),
+                (false, ["merge-base", "--is-ancestor", "main", _]) => printed(""),
+                (false, ["merge", "--ff-only", _]) => {
+                    heads.1 = heads.0.clone();
+                    printed("")
+                }
+                (false, ["rev-parse", "HEAD"]) => printed(format!("{}\n", heads.1)),
+                (false, ["worktree", "remove", "--force", path]) => {
+                    foundry_sdk::files::remove_dir_all(path)?;
+                    printed("")
+                }
+                (false, ["worktree", "remove", path]) => {
+                    if Path::new(path).join(".foundry").present() {
+                        exited(128, "fatal: contains modified or untracked files\n")
+                    } else {
+                        foundry_sdk::files::remove_dir_all(path)?;
+                        printed("")
+                    }
+                }
+                other => panic!("unexpected git {other:?}"),
+            })
+        })
+    }
 
-        let agent = FakeAgentGateway::success();
-        let registry = test_helpers::registry_with_project(
-            "execute-plan-refusal",
-            fixture.work.to_str().unwrap(),
-        );
-        let block =
-            ExecutePlan::with_gateways(agent.clone(), registry, Arc::new(CleanProcessShellGateway))
-                .with_worktrees(fixture.worktrees());
-        let trigger = test_event!(EventType::PlanCompleted, "execute-plan-refusal", {
-            "project": "execute-plan-refusal",
-            "plan": "continue the preserved work",
+    /// The planned task for `project` that starts an execution, with `extra`
+    /// fields.
+    fn task(project: &str, extra: &serde_json::Value) -> Event {
+        let mut event = test_event!(EventType::PlanCompleted, project, {
+            "project": project,
+            "plan": "make the change",
             "principle": "",
             "category": "",
             "workflow": "task",
             "correction_needed": true,
-            "base_ref": "foundry-task/refused",
         });
+        for (key, value) in extra.as_object().unwrap() {
+            event.payload[key] = value.clone();
+        }
+        event
+    }
 
-        let result = block.execute(&trigger).await.unwrap();
+    /// A reviewer's `complete` for the run that reported `executed`.
+    fn reviewed_complete(project: &str, executed: &serde_json::Value) -> Event {
+        use foundry_sdk::payload::{LoopContext, TaskReviewedPayload, TaskVerdict};
+        Event::new(
+            EventType::TaskReviewed,
+            project.into(),
+            Throttle::Full,
+            Event::serialize_payload(&TaskReviewedPayload {
+                project: project.into(),
+                objective: "continue the preserved work".into(),
+                review: "adapted preserved behavior while retaining trunk".into(),
+                gate_results: vec![],
+                verdict: TaskVerdict::Complete,
+                context: LoopContext::extract_from(executed),
+                failure: foundry_sdk::gateway::AgentFailureMetadata::default(),
+            })
+            .unwrap(),
+        )
+    }
+
+    /// A conflict starts one adaptation session on trunk. Finalization lands
+    /// the adapted behavior without rewriting the original preserved branch.
+    #[tokio::test]
+    async fn a_conflicting_continuation_gets_one_session_on_trunk_and_retains_source() {
+        let dir = MemoryDir::new();
+        let checkout = dir.path().join("checkout");
+        let registry = || test_helpers::registry_with_project("p", checkout.to_str().unwrap());
+        let shell = task_git(&checkout);
+        let agent = FakeAgentGateway::success();
+        let block = ExecutePlan::with_gateways(agent.clone(), registry(), shell.clone())
+            .with_worktrees(dir.path().join("worktrees"));
+
+        let result = block
+            .execute(&task("p", &serde_json::json!({"base_ref": "foundry-task/refused"})))
+            .await
+            .unwrap();
 
         let invocations = agent.invocations();
         assert_eq!(invocations.len(), 1);
@@ -742,57 +892,37 @@ mod tests {
         let payload = &result.events[0].payload;
         assert_eq!(result.events[0].event_type, EventType::ExecutionCompleted);
         assert_eq!(payload["reconciliation"]["source_ref"], "foundry-task/refused");
+        assert_eq!(payload["reconciliation"]["preserved"], "preserved1");
         assert_eq!(payload["reconciliation"]["files"], serde_json::json!(["README.md"]));
-        let path = std::path::Path::new(payload["task_worktree"].as_str().unwrap());
-        let trunk = git(&fixture.work, &["rev-parse", "main"]);
-        assert_eq!(git(path, &["rev-parse", "HEAD"]), trunk);
-        assert_eq!(
-            foundry_sdk::files::read_to_string(path.join("README.md")).unwrap(),
-            "trunk edit"
-        );
-        let preserved = git(&fixture.work, &["show", "foundry-task/refused:README.md"]);
-        assert_eq!(preserved, "preserved edit");
-        assert_eq!(git(&fixture.work, &["status", "--porcelain"]), "");
-        // Model the coding gateway's adaptation, then exercise the real finalizer.
-        foundry_sdk::files::write(
-            path.join("README.md"),
-            "trunk edit\npreserved behavior adapted\n",
-        )
-        .unwrap();
-        let review = Event::new(
-            EventType::TaskReviewed,
-            "execute-plan-refusal".into(),
-            foundry_sdk::throttle::Throttle::Full,
-            Event::serialize_payload(&foundry_sdk::payload::TaskReviewedPayload {
-                project: "execute-plan-refusal".into(),
-                objective: "continue the preserved work".into(),
-                review: "adapted preserved behavior while retaining trunk".into(),
-                gate_results: vec![],
-                verdict: foundry_sdk::payload::TaskVerdict::Complete,
-                context: foundry_sdk::payload::LoopContext::extract_from(payload),
-                failure: foundry_sdk::gateway::AgentFailureMetadata::default(),
-            })
-            .unwrap(),
-        );
-        let finalizer = super::super::FinalizeTask::with_gateways(
-            test_helpers::registry_with_project(
-                "execute-plan-refusal",
-                fixture.work.to_str().unwrap(),
-            ),
-            Arc::new(CleanProcessShellGateway),
-        );
-        let landed = finalizer.execute(&review).await.unwrap();
-        assert_eq!(landed.events[0].payload["landed"], true);
-        assert_eq!(landed.events[0].payload["reconciliation"], payload["reconciliation"]);
-        assert_eq!(
-            git(&fixture.work, &["show", "main:README.md"]),
-            "trunk edit\npreserved behavior adapted"
-        );
-        assert_eq!(
-            git(&fixture.work, &["show", "foundry-task/refused:README.md"]),
-            "preserved edit"
-        );
+        assert_eq!(payload["workspace_base"]["commit"], "trunk1", "the session starts on trunk");
+        let path = Path::new(payload["task_worktree"].as_str().unwrap());
+        assert_eq!(invocations[0].working_dir, path.to_string_lossy());
+
+        // Model the coding gateway's adaptation, then finalize it.
+        foundry_sdk::files::write(path.join("README.md"), "preserved behavior adapted\n").unwrap();
+        let landed = FinalizeTask::with_gateways(registry(), shell.clone())
+            .execute(&reviewed_complete("p", payload))
+            .await
+            .unwrap();
+
+        let landed = &landed.events[0].payload;
+        assert_eq!(landed["landed"], true, "{landed}");
+        assert_eq!(landed["preservation_ref"], "task1");
+        assert_eq!(landed["reconciliation"], payload["reconciliation"]);
         assert!(!path.present());
+        assert_eq!(
+            shell
+                .invocations()
+                .iter()
+                .map(|call| call.args.join(" "))
+                .filter(|sent| sent.contains("foundry-task/refused"))
+                .collect::<Vec<_>>(),
+            [
+                "rev-parse --verify --quiet foundry-task/refused",
+                "rev-parse --verify foundry-task/refused^{commit}",
+            ],
+            "the preserved branch is only read"
+        );
     }
 
     /// A campaign cycle through the whole task chain. The executor is given a
@@ -803,33 +933,23 @@ mod tests {
     /// same work gets a fresh scratch directory.
     #[tokio::test]
     async fn a_campaign_task_writes_and_reads_its_proof_in_the_scratch_directory() {
-        use crate::blocks::test_helpers::git_repo::{CleanProcessShellGateway, git, repo};
-        use foundry_sdk::task_block::TaskBlock as _;
-
-        let fixture = repo();
-        let project = "execute-plan-scratch";
-        let registry =
-            || test_helpers::registry_with_project(project, fixture.work.to_str().unwrap());
+        let dir = MemoryDir::new();
+        let checkout = dir.path().join("checkout");
+        let registry = || test_helpers::registry_with_project("p", checkout.to_str().unwrap());
+        let shell = task_git(&checkout);
         let agent = FakeAgentGateway::success();
-        let block = ExecutePlan::with_gateways(
-            agent.clone(),
-            registry(),
-            Arc::new(CleanProcessShellGateway),
-        )
-        .with_worktrees(fixture.worktrees());
-        let trigger = test_event!(EventType::PlanCompleted, project, {
-            "project": project,
-            "plan": "document the slice",
-            "principle": "",
-            "category": "",
-            "workflow": "task",
-            "correction_needed": true,
-            "prompt": "document the slice",
-            "campaign": "scratch-campaign",
-            "campaign_cycle": 1,
-            "campaign_limits": {},
-            "scratch_dir": "/inherited/from/an/earlier/run",
-        });
+        let block = ExecutePlan::with_gateways(agent.clone(), registry(), shell.clone())
+            .with_worktrees(dir.path().join("worktrees"));
+        let trigger = task(
+            "p",
+            &serde_json::json!({
+                "prompt": "document the slice",
+                "campaign": "scratch-campaign",
+                "campaign_cycle": 1,
+                "campaign_limits": {},
+                "scratch_dir": "/inherited/from/an/earlier/run",
+            }),
+        );
 
         let executed = block.execute(&trigger).await.unwrap();
 
@@ -838,7 +958,7 @@ mod tests {
         let scratch = std::path::PathBuf::from(payload["scratch_dir"].as_str().unwrap());
         assert_ne!(scratch, std::path::Path::new("/inherited/from/an/earlier/run"));
         assert!(scratch.starts_with(crate::run_home::evidence_dir()), "{}", scratch.display());
-        assert!(!scratch.starts_with(&worktree) && !scratch.starts_with(&fixture.work));
+        assert!(!scratch.starts_with(&worktree) && !scratch.starts_with(&checkout));
         assert!(scratch.join("logs").is_present_dir());
         let invocation = &agent.invocations()[0];
         assert!(
@@ -864,11 +984,10 @@ mod tests {
         foundry_sdk::files::create_dir_all(worktree.join(".foundry/logs")).unwrap();
         foundry_sdk::files::write(worktree.join(".foundry/logs/1.stdout.log"), "stray").unwrap();
 
-        let verified =
-            super::super::RunVerifyGates::new(Arc::new(CleanProcessShellGateway), registry())
-                .execute(&executed.events[0])
-                .await
-                .unwrap();
+        let verified = super::super::RunVerifyGates::new(shell.clone(), registry())
+            .execute(&executed.events[0])
+            .await
+            .unwrap();
         let review_agent =
             FakeAgentGateway::success_with("```json\n{\"verdict\":\"complete\"}\n```");
         let reviewed = super::super::ReviewTask::new(review_agent.clone(), registry())
@@ -881,62 +1000,117 @@ mod tests {
                 .prompt
                 .contains(&format!("Inspect the executor's proof at {}", proof_path.display()))
         );
-        let finalized = super::super::FinalizeTask::with_gateways(
-            registry(),
-            Arc::new(CleanProcessShellGateway),
-        )
-        .execute(&reviewed.events[0])
-        .await
-        .unwrap();
+        let finalized = FinalizeTask::with_gateways(registry(), shell.clone())
+            .execute(&reviewed.events[0])
+            .await
+            .unwrap();
 
         let result = &finalized.events[0].payload;
         assert_eq!(result["landed"], true, "{result}");
         assert_eq!(result["proof_evidence"], scratch.to_string_lossy().as_ref());
         assert_eq!(foundry_sdk::files::read_to_string(&proof_path).unwrap(), proof.to_string());
-        assert_eq!(
-            git(&fixture.work, &["ls-tree", "-r", "--name-only", "main", "--", ".foundry"]),
-            "",
-            "nothing under .foundry reaches trunk"
-        );
-        assert_eq!(git(&fixture.work, &["show", "main:NOTES.md"]), "documented");
+        // Nothing under .foundry reaches trunk: it is taken out of the index
+        // before the commit and out of the worktree after it.
+        let sent: Vec<String> =
+            shell.invocations().iter().map(|call| call.args.join(" ")).collect();
+        let at = |command: &str| sent.iter().position(|sent| sent == command).expect(command);
+        assert!(at("reset -q HEAD -- .foundry") < at("commit -m feat(p): automated task"));
+        assert!(at("commit -m feat(p): automated task") < at("clean -fdx -- .foundry"));
         assert!(!worktree.present());
-        // Test fixture owns the scratch directory it caused to be created.
-        foundry_sdk::files::remove_dir_all(&scratch).unwrap();
     }
 
     /// The start preparation recorded travels with the run, so finalize can
     /// tell a trunk that moved during the run from a stale start.
     #[tokio::test]
     async fn a_task_execution_carries_where_its_workspace_started() {
-        use crate::blocks::test_helpers::git_repo::{CleanProcessShellGateway, git, repo};
+        let dir = MemoryDir::new();
+        let checkout = dir.path().join("checkout");
+        let worktrees = dir.path().join("worktrees");
+        let agent = FakeAgentGateway::success();
+        let registry = test_helpers::registry_with_project("p", checkout.to_str().unwrap());
+        let block = ExecutePlan::with_gateways(agent.clone(), registry, task_git(&checkout))
+            .with_worktrees(worktrees.clone());
+
+        let result = block.execute(&task("p", &serde_json::json!({}))).await.unwrap();
+
+        assert_eq!(agent.invocations().len(), 1);
+        let payload = &result.events[0].payload;
+        assert_eq!(payload["workspace_base"]["trunk"], "trunk1");
+        assert_eq!(payload["workspace_base"]["commit"], "trunk1");
+        let worktree = std::path::PathBuf::from(payload["task_worktree"].as_str().unwrap());
+        assert!(worktree.starts_with(&worktrees));
+    }
+
+    /// The conflicting continuation against real repositories: the session's
+    /// worktree holds trunk's content, the adaptation lands on it, and the
+    /// preserved branch keeps its own.
+    #[tokio::test]
+    #[ignore = "integration: real git"]
+    async fn real_git_adapts_a_conflicting_continuation_on_trunk_and_keeps_the_source() {
+        use crate::blocks::test_helpers::git_repo::{CleanProcessShellGateway, commit, git, repo};
 
         let fixture = repo();
-        let trunk = git(&fixture.work, &["rev-parse", "HEAD"]);
+        git(&fixture.work, &["checkout", "-q", "-b", "foundry-task/refused"]);
+        commit(&fixture.work, "README.md", "preserved edit", "preserved slice");
+        git(&fixture.work, &["checkout", "-q", "main"]);
+        commit(&fixture.work, "README.md", "trunk edit", "trunk moved on");
+        git(&fixture.work, &["push", "-q", "origin", "main"]);
+
         let agent = FakeAgentGateway::success();
         let registry = test_helpers::registry_with_project(
-            "execute-plan-start",
+            "execute-plan-refusal",
             fixture.work.to_str().unwrap(),
         );
         let block =
             ExecutePlan::with_gateways(agent.clone(), registry, Arc::new(CleanProcessShellGateway))
                 .with_worktrees(fixture.worktrees());
-        let trigger = test_event!(EventType::PlanCompleted, "execute-plan-start", {
-            "project": "execute-plan-start",
-            "plan": "make a change",
-            "principle": "",
-            "category": "",
-            "workflow": "task",
-            "correction_needed": true,
-        });
-
-        let result = block.execute(&trigger).await.unwrap();
-
+        let result = block
+            .execute(&task(
+                "execute-plan-refusal",
+                &serde_json::json!({
+                    "base_ref": "foundry-task/refused",
+                }),
+            ))
+            .await
+            .unwrap();
         assert_eq!(agent.invocations().len(), 1);
         let payload = &result.events[0].payload;
-        assert_eq!(payload["workspace_base"]["trunk"], trunk);
-        assert_eq!(payload["workspace_base"]["commit"], trunk);
-        let worktree = std::path::PathBuf::from(payload["task_worktree"].as_str().unwrap());
-        assert!(worktree.starts_with(fixture.worktrees()));
+        assert_eq!(payload["reconciliation"]["files"], serde_json::json!(["README.md"]));
+        let path = std::path::Path::new(payload["task_worktree"].as_str().unwrap());
+        let trunk = git(&fixture.work, &["rev-parse", "main"]);
+        assert_eq!(git(path, &["rev-parse", "HEAD"]), trunk);
+        assert_eq!(
+            foundry_sdk::files::read_to_string(path.join("README.md")).unwrap(),
+            "trunk edit"
+        );
+        let preserved = git(&fixture.work, &["show", "foundry-task/refused:README.md"]);
+        assert_eq!(preserved, "preserved edit");
+        assert_eq!(git(&fixture.work, &["status", "--porcelain"]), "");
+        // Model the coding gateway's adaptation, then exercise the real finalizer.
+        foundry_sdk::files::write(
+            path.join("README.md"),
+            "trunk edit\npreserved behavior adapted\n",
+        )
+        .unwrap();
+        let review = reviewed_complete("execute-plan-refusal", payload);
+        let finalizer = FinalizeTask::with_gateways(
+            test_helpers::registry_with_project(
+                "execute-plan-refusal",
+                fixture.work.to_str().unwrap(),
+            ),
+            Arc::new(CleanProcessShellGateway),
+        );
+        let landed = finalizer.execute(&review).await.unwrap();
+        assert_eq!(landed.events[0].payload["landed"], true);
+        assert_eq!(
+            git(&fixture.work, &["show", "main:README.md"]),
+            "trunk edit\npreserved behavior adapted"
+        );
+        assert_eq!(
+            git(&fixture.work, &["show", "foundry-task/refused:README.md"]),
+            "preserved edit"
+        );
+        assert!(!path.present());
     }
 
     #[tokio::test]
@@ -953,7 +1127,6 @@ mod tests {
 
     #[tokio::test]
     async fn detects_changes_when_tree_dirty() {
-        use crate::gateway::fakes::FakeShellGateway;
         use crate::shell::CommandResult;
 
         let dir = foundry_sdk::test_support::MemoryDir::new();
@@ -995,8 +1168,6 @@ mod tests {
 
     #[tokio::test]
     async fn reports_no_changes_when_tree_clean() {
-        use crate::gateway::fakes::FakeShellGateway;
-
         let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success();
         let registry =
@@ -1016,8 +1187,6 @@ mod tests {
 
     #[tokio::test]
     async fn iterate_clean_tree_overrides_to_failure() {
-        use crate::gateway::fakes::FakeShellGateway;
-
         let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success();
         let registry =
@@ -1045,8 +1214,6 @@ mod tests {
 
     #[tokio::test]
     async fn iterate_clean_tree_no_correction_needed_succeeds() {
-        use crate::gateway::fakes::FakeShellGateway;
-
         let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success_with("THIS SHOULD NEVER RUN");
         let registry =
@@ -1082,8 +1249,6 @@ mod tests {
 
     #[tokio::test]
     async fn iterate_no_correction_needed_emits_reason_in_execution_output() {
-        use crate::gateway::fakes::FakeShellGateway;
-
         let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success_with("THIS SHOULD NEVER RUN");
         let registry =
@@ -1116,7 +1281,6 @@ mod tests {
 
     #[tokio::test]
     async fn iterate_aux_only_changes_treated_as_clean() {
-        use crate::gateway::fakes::FakeShellGateway;
         use crate::shell::CommandResult;
 
         let dir = foundry_sdk::test_support::MemoryDir::new();
@@ -1157,8 +1321,6 @@ mod tests {
 
     #[tokio::test]
     async fn tolerates_git_status_failure() {
-        use crate::gateway::fakes::FakeShellGateway;
-
         let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success_with("Changes applied");
         let registry =

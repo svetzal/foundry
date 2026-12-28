@@ -7,6 +7,10 @@ use std::time::SystemTime;
 
 use crate::files::memory;
 
+pub mod memory_git;
+
+pub use memory_git::MemoryGit;
+
 /// A directory that exists only in memory, for the lifetime of this value.
 ///
 /// Everything that reaches files through [`crate::files`] works below

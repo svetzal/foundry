@@ -172,12 +172,29 @@ a release, since the release contract covers dependencies and the book.
 Read and write files through `foundry_sdk::files`, so tests can use
 `foundry_sdk::test_support::MemoryDir` instead of the disk. Tests that run real
 Git or a shell still need a real directory and an unpaused Tokio clock; see
-"Files in memory" in `book/src/guide/writing-task-blocks.md`. About 345 test
-runs in the gate still need a process, a socket or a real directory, most of
-them in `foundry-cli/tests`, the `foundryd` chain tests and the Git blocks of
-`foundry-blocks`. Move one to the integration suite
-(`#[ignore = "integration: <what it needs>"]`) only after proving its decision
-without I/O.
+"Files in memory" in `book/src/guide/writing-task-blocks.md`. A test that needs
+Git's state runs on `foundry_sdk::test_support::MemoryGit`. A CLI command is
+tested in process: its `*_with` function takes a client of the real
+`FoundryService`, with no socket.
+
+No new gate test may need a process, a socket or a real directory. This check
+runs the gate's tests where neither a temporary directory nor a program on
+`PATH` exists, so those that need one fail:
+
+```bash
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='env TMPDIR=/nonexistent PATH=/nonexistent' \
+  cargo test --workspace --lib --bins --tests --no-fail-fast
+```
+
+It does not see sockets, absolute paths such as `/bin/sh`, or use of the real
+clock. On 2026-12-28 it named 82 tests, all in `foundryd`: the work-ledger and
+prompt chain tests, `engine_remediation_tests`, `instance_lock`,
+`initiative_completion`, one `work_admission` test, the `claim_instance_*` tests
+of `main.rs`, and the `single_instance`, `initiative_grpc`,
+`campaign_cancel_terminates_now` and `control_plane_listen_addr` files. The
+other crates have none; keep them so. Move one of the 82 to the integration
+suite (`#[ignore = "integration: <what it needs>"]`) only after proving its
+decision without I/O.
 
 The integration suite is not a gate. Run it on purpose, for example before a
 release:

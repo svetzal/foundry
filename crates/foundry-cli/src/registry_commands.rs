@@ -7,7 +7,8 @@ use foundry_sdk::registry::{
     parse_installs_skill, parse_stack,
 };
 
-use crate::daemon::{connect_daemon_required, status_to_anyhow};
+use crate::daemon::{DaemonTransport, connect_daemon_required, status_to_anyhow};
+use crate::proto::foundry_client::FoundryClient;
 use crate::proto::{
     Project, RegistryAddRequest, RegistryEditRequest, RegistryListRequest, RegistryRemoveRequest,
     RegistryShowRequest,
@@ -62,14 +63,19 @@ pub struct EditArgs {
     pub installs_skill: Option<String>,
 }
 
+/// `foundry registry init`: a recovery command, so it needs `--offline`.
 pub fn init(registry_path: &Path, offline: bool) -> Result<()> {
     if !offline {
         bail!("`foundry registry init` is an offline recovery command; rerun with `--offline`");
     }
+    print!("{}", init_offline(registry_path)?);
+    Ok(())
+}
 
+/// Create an empty registry file, or leave the existing one alone.
+pub fn init_offline(registry_path: &Path) -> Result<String> {
     if registry_path.present() {
-        println!("Registry already exists at {}", registry_path.display());
-        return Ok(());
+        return Ok(format!("Registry already exists at {}\n", registry_path.display()));
     }
 
     let registry = Registry {
@@ -77,48 +83,57 @@ pub fn init(registry_path: &Path, offline: bool) -> Result<()> {
         projects: vec![],
     };
     registry.save(registry_path)?;
-    println!("Created empty registry at {}", registry_path.display());
+    Ok(format!("Created empty registry at {}\n", registry_path.display()))
+}
+
+/// `foundry registry list`.
+pub async fn list(registry_path: &Path, addr: &str, offline: bool, json: bool) -> Result<()> {
+    let output = if offline {
+        list_offline(registry_path, json)?
+    } else {
+        let hint = registry_offline_hint("list");
+        list_with(&mut connect_daemon_required(addr, &hint).await?, json).await?
+    };
+    print!("{output}");
     Ok(())
 }
 
-pub async fn list(registry_path: &Path, addr: &str, offline: bool, json: bool) -> Result<()> {
-    if offline {
-        return list_offline(registry_path, json);
-    }
-
-    let mut client = connect_daemon_required(addr, &registry_offline_hint("list")).await?;
+/// The daemon's projects, as text.
+pub async fn list_with<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    json: bool,
+) -> Result<String> {
     let response = client
         .registry_list(RegistryListRequest {})
         .await
         .map_err(status_to_anyhow)?
         .into_inner();
-
-    render_project_table(&response.projects, json)
+    let entries = response.projects.iter().map(project_from_proto).collect::<Result<Vec<_>>>()?;
+    projects_text(&entries, json)
 }
 
-fn list_offline(registry_path: &Path, json: bool) -> Result<()> {
-    let registry = Registry::load(registry_path)?;
+/// The projects in the registry file, as text.
+pub fn list_offline(registry_path: &Path, json: bool) -> Result<String> {
+    projects_text(&Registry::load(registry_path)?.projects, json)
+}
 
-    if json {
-        print!("{}", render::registry::project_json(&registry.projects)?);
-        return Ok(());
-    }
-    if registry.projects.is_empty() {
-        println!("No projects in registry.");
-        return Ok(());
-    }
-
-    print!("{}", render::registry::project_table(&registry.projects));
+/// `foundry registry show <name>`.
+pub async fn show(registry_path: &Path, addr: &str, offline: bool, name: &str) -> Result<()> {
+    let output = if offline {
+        show_offline(registry_path, name)?
+    } else {
+        let hint = registry_offline_hint(&format!("show {name}"));
+        show_with(&mut connect_daemon_required(addr, &hint).await?, name).await?
+    };
+    print!("{output}");
     Ok(())
 }
 
-pub async fn show(registry_path: &Path, addr: &str, offline: bool, name: &str) -> Result<()> {
-    if offline {
-        return show_offline(registry_path, name);
-    }
-
-    let mut client =
-        connect_daemon_required(addr, &registry_offline_hint(&format!("show {name}"))).await?;
+/// The daemon's project `name`, as text.
+pub async fn show_with<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    name: &str,
+) -> Result<String> {
     let response = client
         .registry_show(RegistryShowRequest {
             name: name.to_string(),
@@ -129,23 +144,19 @@ pub async fn show(registry_path: &Path, addr: &str, offline: bool, name: &str) -
     let project = response
         .project
         .ok_or_else(|| anyhow::anyhow!("daemon returned no project for '{name}'"))?;
-
-    print!("{}", render::registry::project_detail(&project_from_proto(&project)?));
-    Ok(())
+    Ok(render::registry::project_detail(&project_from_proto(&project)?))
 }
 
-fn show_offline(registry_path: &Path, name: &str) -> Result<()> {
+/// The project `name` in the registry file, as text.
+pub fn show_offline(registry_path: &Path, name: &str) -> Result<String> {
     let registry = Registry::load(registry_path)?;
-
     let Some(project) = registry.projects.iter().find(|p| p.name == name) else {
         bail!("Project '{name}' not found in registry");
     };
-
-    print!("{}", render::registry::project_detail(project));
-
-    Ok(())
+    Ok(render::registry::project_detail(project))
 }
 
+/// `foundry registry add`, from its command-line arguments.
 pub async fn add_from_args(
     registry_path: &Path,
     addr: &str,
@@ -155,51 +166,151 @@ pub async fn add_from_args(
     if offline {
         return add(registry_path, addr, true, spec_from_args(args)?).await;
     }
+    add_online(addr, add_request_from_args(args)?).await
+}
 
-    let update_policy = parse_update_policy(args.update_policy.as_deref())?;
-    let installs_skill = parse_installs_skill_arg(args.installs_skill.as_deref())?;
-    let name = args.name.clone();
-    let mut client =
-        connect_daemon_required(addr, &registry_offline_hint(&format!("add --name {name}")))
-            .await?;
-    client
-        .registry_add(RegistryAddRequest {
-            name: args.name,
-            path: args.path,
-            stack: args.stack,
-            agent: args.agent,
-            repo: args.repo,
-            branch: args.branch,
-            iterate: args.iterate,
-            maintain: args.maintain,
-            push: args.push,
-            audit: args.audit,
-            release: args.release,
-            install_command: args.install_command.unwrap_or_default(),
-            install_brew: args.install_brew.unwrap_or_default(),
-            notes: args.notes.unwrap_or_default(),
-            timeout_secs: args.timeout_secs.unwrap_or(0),
-            update_policy: policy_wire(update_policy),
-            installs_skill: installs_skill_wire(installs_skill.as_ref()),
-        })
-        .await
-        .map_err(status_to_anyhow)?;
-    println!("Added project '{name}' to registry.");
+/// Add the project `spec` describes.
+pub async fn add(registry_path: &Path, addr: &str, offline: bool, spec: ProjectSpec) -> Result<()> {
+    if offline {
+        print!("{}", add_offline(registry_path, spec)?);
+        return Ok(());
+    }
+    add_online(addr, add_request(spec)).await
+}
+
+async fn add_online(addr: &str, request: RegistryAddRequest) -> Result<()> {
+    let hint = registry_offline_hint(&format!("add --name {}", request.name));
+    let output = add_with(&mut connect_daemon_required(addr, &hint).await?, request).await?;
+    print!("{output}");
     Ok(())
 }
 
-pub async fn add(registry_path: &Path, addr: &str, offline: bool, spec: ProjectSpec) -> Result<()> {
+/// Ask the daemon to add a project.
+pub async fn add_with<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    request: RegistryAddRequest,
+) -> Result<String> {
+    let name = request.name.clone();
+    client.registry_add(request).await.map_err(status_to_anyhow)?;
+    Ok(added_text(&name))
+}
+
+/// Add a project to the registry file, creating the file if there is none.
+pub fn add_offline(registry_path: &Path, spec: ProjectSpec) -> Result<String> {
     let name = spec.name.clone();
+    let mut registry = load_or_init(registry_path)?;
+    registry.add_project(spec).map_err(|e| anyhow::anyhow!("{e}"))?;
+    registry.save(registry_path)?;
+    Ok(added_text(&name))
+}
+
+fn added_text(name: &str) -> String {
+    format!("Added project '{name}' to registry.\n")
+}
+
+/// `foundry registry remove <name>`.
+pub async fn remove(registry_path: &Path, addr: &str, offline: bool, name: &str) -> Result<()> {
+    let output = if offline {
+        remove_offline(registry_path, name)?
+    } else {
+        let hint = registry_offline_hint(&format!("remove {name}"));
+        remove_with(&mut connect_daemon_required(addr, &hint).await?, name).await?
+    };
+    print!("{output}");
+    Ok(())
+}
+
+/// Ask the daemon to remove the project `name`.
+pub async fn remove_with<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    name: &str,
+) -> Result<String> {
+    client
+        .registry_remove(RegistryRemoveRequest {
+            name: name.to_string(),
+        })
+        .await
+        .map_err(status_to_anyhow)?;
+    Ok(removed_text(name))
+}
+
+/// Remove the project `name` from the registry file.
+pub fn remove_offline(registry_path: &Path, name: &str) -> Result<String> {
+    let mut registry = Registry::load(registry_path)?;
+    let before = registry.projects.len();
+    registry.projects.retain(|p| p.name != name);
+    if registry.projects.len() == before {
+        bail!("Project '{name}' not found in registry");
+    }
+    registry.save(registry_path)?;
+    Ok(removed_text(name))
+}
+
+fn removed_text(name: &str) -> String {
+    format!("Removed project '{name}' from registry.\n")
+}
+
+/// `foundry registry edit <name>`, from its command-line arguments.
+pub async fn edit_from_args(
+    registry_path: &Path,
+    addr: &str,
+    offline: bool,
+    name: &str,
+    args: EditArgs,
+) -> Result<()> {
     if offline {
-        add_offline(registry_path, spec)?;
-        println!("Added project '{name}' to registry.");
+        return edit(registry_path, addr, true, name, edits_from_args(args)?).await;
+    }
+    edit_online(addr, edit_request_from_args(name, &args)?).await
+}
+
+/// Apply `edits` to the project `name`.
+pub async fn edit(
+    registry_path: &Path,
+    addr: &str,
+    offline: bool,
+    name: &str,
+    edits: ProjectEdits,
+) -> Result<()> {
+    if offline {
+        print!("{}", edit_offline(registry_path, name, edits)?);
         return Ok(());
     }
+    edit_online(addr, edit_request(name, &edits)).await
+}
 
-    let mut client =
-        connect_daemon_required(addr, &registry_offline_hint(&format!("add --name {name}")))
-            .await?;
-    let req = RegistryAddRequest {
+async fn edit_online(addr: &str, request: RegistryEditRequest) -> Result<()> {
+    let hint = registry_offline_hint(&format!("edit {}", request.name));
+    let output = edit_with(&mut connect_daemon_required(addr, &hint).await?, request).await?;
+    print!("{output}");
+    Ok(())
+}
+
+/// Ask the daemon to edit a project.
+pub async fn edit_with<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    request: RegistryEditRequest,
+) -> Result<String> {
+    let name = request.name.clone();
+    client.registry_edit(request).await.map_err(status_to_anyhow)?;
+    Ok(updated_text(&name))
+}
+
+/// Edit the project `name` in the registry file.
+pub fn edit_offline(registry_path: &Path, name: &str, edits: ProjectEdits) -> Result<String> {
+    let mut registry = Registry::load(registry_path)?;
+    registry.edit_project(name, edits).map_err(|e| anyhow::anyhow!("{e}"))?;
+    registry.save(registry_path)?;
+    Ok(updated_text(name))
+}
+
+fn updated_text(name: &str) -> String {
+    format!("Updated project '{name}'.\n")
+}
+
+/// Build a `RegistryAddRequest` from a parsed project spec.
+fn add_request(spec: ProjectSpec) -> RegistryAddRequest {
+    RegistryAddRequest {
         name: spec.name,
         path: spec.path,
         stack: spec.stack.to_string(),
@@ -217,85 +328,33 @@ pub async fn add(registry_path: &Path, addr: &str, offline: bool, spec: ProjectS
         timeout_secs: spec.timeout_secs.unwrap_or(0),
         update_policy: policy_wire(spec.update_policy),
         installs_skill: installs_skill_wire(spec.installs_skill.as_ref()),
-    };
-    client.registry_add(req).await.map_err(status_to_anyhow)?;
-    println!("Added project '{name}' to registry.");
-    Ok(())
-}
-
-fn add_offline(registry_path: &Path, spec: ProjectSpec) -> Result<()> {
-    let mut registry = load_or_init(registry_path)?;
-    registry.add_project(spec).map_err(|e| anyhow::anyhow!("{e}"))?;
-    registry.save(registry_path)?;
-    Ok(())
-}
-
-pub async fn remove(registry_path: &Path, addr: &str, offline: bool, name: &str) -> Result<()> {
-    if offline {
-        remove_offline(registry_path, name)?;
-        println!("Removed project '{name}' from registry.");
-        return Ok(());
     }
-
-    let mut client =
-        connect_daemon_required(addr, &registry_offline_hint(&format!("remove {name}"))).await?;
-    let req = RegistryRemoveRequest {
-        name: name.to_string(),
-    };
-    client.registry_remove(req).await.map_err(status_to_anyhow)?;
-    println!("Removed project '{name}' from registry.");
-    Ok(())
 }
 
-fn remove_offline(registry_path: &Path, name: &str) -> Result<()> {
-    let mut registry = Registry::load(registry_path)?;
-    let before = registry.projects.len();
-    registry.projects.retain(|p| p.name != name);
-    if registry.projects.len() == before {
-        bail!("Project '{name}' not found in registry");
-    }
-    registry.save(registry_path)?;
-    Ok(())
-}
-
-pub async fn edit_from_args(
-    registry_path: &Path,
-    addr: &str,
-    offline: bool,
-    name: &str,
-    args: EditArgs,
-) -> Result<()> {
-    if offline {
-        return edit(registry_path, addr, true, name, edits_from_args(args)?).await;
-    }
-
-    let req = edit_request_from_args(name, &args)?;
-    let mut client =
-        connect_daemon_required(addr, &registry_offline_hint(&format!("edit {name}"))).await?;
-    client.registry_edit(req).await.map_err(status_to_anyhow)?;
-    println!("Updated project '{name}'.");
-    Ok(())
-}
-
-pub async fn edit(
-    registry_path: &Path,
-    addr: &str,
-    offline: bool,
-    name: &str,
-    edits: ProjectEdits,
-) -> Result<()> {
-    let req = edit_request(name, &edits);
-    if offline {
-        edit_offline(registry_path, name, edits)?;
-        println!("Updated project '{name}'.");
-        return Ok(());
-    }
-
-    let mut client =
-        connect_daemon_required(addr, &registry_offline_hint(&format!("edit {name}"))).await?;
-    client.registry_edit(req).await.map_err(status_to_anyhow)?;
-    println!("Updated project '{name}'.");
-    Ok(())
+/// Build a `RegistryAddRequest` from command-line arguments. The daemon
+/// judges the stack; a malformed policy or skill value is refused here.
+pub fn add_request_from_args(args: SpecArgs) -> Result<RegistryAddRequest> {
+    let update_policy = parse_update_policy(args.update_policy.as_deref())?;
+    let installs_skill = parse_installs_skill_arg(args.installs_skill.as_deref())?;
+    Ok(RegistryAddRequest {
+        name: args.name,
+        path: args.path,
+        stack: args.stack,
+        agent: args.agent,
+        repo: args.repo,
+        branch: args.branch,
+        iterate: args.iterate,
+        maintain: args.maintain,
+        push: args.push,
+        audit: args.audit,
+        release: args.release,
+        install_command: args.install_command.unwrap_or_default(),
+        install_brew: args.install_brew.unwrap_or_default(),
+        notes: args.notes.unwrap_or_default(),
+        timeout_secs: args.timeout_secs.unwrap_or(0),
+        update_policy: policy_wire(update_policy),
+        installs_skill: installs_skill_wire(installs_skill.as_ref()),
+    })
 }
 
 /// Build a `RegistryEditRequest` from a project name and its edit set.
@@ -338,7 +397,8 @@ fn edit_request(name: &str, edits: &ProjectEdits) -> RegistryEditRequest {
     }
 }
 
-fn edit_request_from_args(name: &str, args: &EditArgs) -> Result<RegistryEditRequest> {
+/// Build a `RegistryEditRequest` from command-line arguments.
+pub fn edit_request_from_args(name: &str, args: &EditArgs) -> Result<RegistryEditRequest> {
     let update_policy = parse_update_policy(args.update_policy.as_deref())?;
     let installs_skill = parse_installs_skill_arg(args.installs_skill.as_deref())?;
     let (skip_str, clear_skip) = match &args.skip {
@@ -407,13 +467,6 @@ fn installs_skill_wire(installs_skill: Option<&InstallsSkill>) -> String {
         Some(InstallsSkill::Default(enabled)) => enabled.to_string(),
         Some(InstallsSkill::Custom { command }) => command.clone(),
     }
-}
-
-fn edit_offline(registry_path: &Path, name: &str, edits: ProjectEdits) -> Result<()> {
-    let mut registry = Registry::load(registry_path)?;
-    registry.edit_project(name, edits).map_err(|e| anyhow::anyhow!("{e}"))?;
-    registry.save(registry_path)?;
-    Ok(())
 }
 
 /// Build a `ProjectSpec` from clap-parsed arguments.
@@ -488,19 +541,14 @@ fn registry_offline_hint(command_suffix: &str) -> String {
     format!("foundry registry {command_suffix} --offline")
 }
 
-fn render_project_table(projects: &[Project], json: bool) -> Result<()> {
-    let entries = projects.iter().map(project_from_proto).collect::<Result<Vec<_>>>()?;
+fn projects_text(entries: &[ProjectEntry], json: bool) -> Result<String> {
     if json {
-        print!("{}", render::registry::project_json(&entries)?);
-        return Ok(());
+        return Ok(render::registry::project_json(entries)?);
     }
-    if projects.is_empty() {
-        println!("No projects in registry.");
-        return Ok(());
+    if entries.is_empty() {
+        return Ok("No projects in registry.\n".to_string());
     }
-
-    print!("{}", render::registry::project_table(&entries));
-    Ok(())
+    Ok(render::registry::project_table(entries))
 }
 
 fn project_from_proto(project: &Project) -> Result<ProjectEntry> {

@@ -317,429 +317,235 @@ async fn discard_refused_workspace(
 #[cfg(test)]
 mod tests {
     use foundry_sdk::files::FileProbe as _;
-    use std::path::Path;
-    use std::pin::Pin;
-    use std::process::Command;
-    use std::time::Duration;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
 
     use anyhow::Result;
-    use foundry_sdk::gateway::{CommandResult, ShellGateway};
-    use foundry_sdk::registry::{ActionFlags, ProjectEntry, Stack};
+    use foundry_sdk::test_support::MemoryDir;
 
-    use super::prepare_task_workspace;
-    use crate::blocks::finalize_task::FinalizeTask;
-    use crate::gateway::fakes::FakeShellGateway;
-    use foundry_sdk::event::Event;
-    use foundry_sdk::payload::{LoopContext, TaskReviewedPayload, TaskVerdict};
-    use foundry_sdk::task_block::TaskBlock;
-    use foundry_sdk::throttle::Throttle;
+    use super::{ContinuationConflict, TaskWorkspace, prepare_task_workspace};
+    use crate::blocks::test_helpers::git_repo::{self, CleanProcessShellGateway, commit, git};
+    use crate::blocks::test_helpers::project_entry;
+    use crate::gateway::fakes::{FakeShellGateway, exited, printed};
 
-    fn clean_git_env(command: &mut Command) {
-        command.env("GIT_CONFIG_GLOBAL", "/dev/null");
-        command.env_remove("GIT_CONFIG_COUNT");
-        command.env_remove("GIT_CONFIG_PARAMETERS");
-        for index in 0..8 {
-            command.env_remove(format!("GIT_CONFIG_KEY_{index}"));
-            command.env_remove(format!("GIT_CONFIG_VALUE_{index}"));
+    /// The commit a continuation preserved, and the branch it is on.
+    const PRESERVED: &str = "preserved1";
+    const PRESERVED_BRANCH: &str = "foundry-task/preserved";
+    const BUNDLE: &str = "/preserved/p/foundry-task-preserved.bundle";
+    const TRUNK: &str = "trunk1";
+    /// What preparation names the workspace of run `next` of project `p`.
+    const WORKSPACE_BRANCH: &str = "foundry-task/p-next";
+
+    /// What Git knows when a workspace is prepared. The default has the
+    /// preserved branch locally, containing trunk, and an origin that answers.
+    #[derive(Clone, Copy, Default)]
+    struct Repository {
+        /// The preserved branch or commit is not in the checkout.
+        only_on_origin: bool,
+        origin_down: bool,
+        /// What `git bundle list-heads` prints for [`BUNDLE`].
+        bundle_heads: &'static str,
+        /// The preserved commit lacks one trunk commit.
+        behind_trunk: bool,
+        /// Replaying the preserved commit onto trunk conflicts in these files.
+        conflicts_in: &'static str,
+    }
+
+    struct Prepared {
+        workspace: Result<TaskWorkspace>,
+        /// Each Git command as one line, with whether it ran in the workspace.
+        sent: Vec<(bool, String)>,
+        path: PathBuf,
+        _dir: MemoryDir,
+    }
+
+    impl Prepared {
+        fn sent(&self, prefix: &str) -> bool {
+            self.sent.iter().any(|(_, command)| command.starts_with(prefix))
+        }
+
+        fn workspace(self) -> TaskWorkspace {
+            self.workspace.unwrap()
         }
     }
 
-    struct CleanProcessShellGateway;
-
-    impl ShellGateway for CleanProcessShellGateway {
-        fn run<'a>(
-            &'a self,
-            working_dir: &'a Path,
-            command: &'a str,
-            args: &'a [&'a str],
-            env: Option<&'a [(String, String)]>,
-            _timeout: Option<Duration>,
-        ) -> Pin<Box<dyn std::future::Future<Output = Result<CommandResult>> + Send + 'a>> {
-            Box::pin(async move {
-                let mut child = Command::new(command);
-                child.current_dir(working_dir).args(args);
-                clean_git_env(&mut child);
-                if let Some(env) = env {
-                    child.envs(env.iter().map(|(k, v)| (k, v)));
+    /// Prepare run `next` of project `p` from `base_ref`, answering only the
+    /// Git commands preparation issues.
+    async fn prepare(repository: Repository, base_ref: Option<&str>) -> Prepared {
+        let dir = MemoryDir::new();
+        let checkout = dir.path().join("checkout");
+        let worktrees = dir.path().join("worktrees");
+        let path = worktrees.join("p/next");
+        // `FETCH_HEAD`, and the workspace's `HEAD`.
+        let heads = Mutex::new((String::new(), String::new()));
+        let workspace_dir = path.clone();
+        let shell = FakeShellGateway::answering(move |call| {
+            let in_workspace = Path::new(&call.working_dir) == workspace_dir;
+            let mut heads = heads.lock().unwrap();
+            let args = call.args();
+            Ok(match (in_workspace, args.as_slice()) {
+                (false, ["bundle", "list-heads", BUNDLE]) => printed(repository.bundle_heads),
+                (
+                    false,
+                    ["fetch", BUNDLE, "refs/heads/foundry-task/preserved"]
+                    | ["fetch", "origin", PRESERVED_BRANCH],
+                ) => {
+                    heads.0 = PRESERVED.to_string();
+                    printed("")
                 }
-                let output = child.output()?;
-                Ok(CommandResult {
-                    stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-                    stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-                    exit_code: output.status.code().unwrap_or(1),
-                    success: output.status.success(),
-                })
+                (false, ["fetch", "--no-tags", "origin", "main"]) if repository.origin_down => {
+                    exited(128, "fatal: Could not read from remote repository.\n")
+                }
+                (false, ["fetch", "--no-tags", "origin", "main"] | ["fetch", "origin", "main"]) => {
+                    heads.0 = TRUNK.to_string();
+                    printed("")
+                }
+                (false, ["rev-parse", "--verify", "--quiet", _]) => {
+                    exited(i32::from(repository.only_on_origin), "")
+                }
+                (false, ["rev-parse", "--verify", "FETCH_HEAD^{commit}"]) => {
+                    printed(format!("{}\n", heads.0))
+                }
+                (
+                    false,
+                    [
+                        "rev-parse",
+                        "--verify",
+                        "foundry-task/preserved^{commit}" | "preserved1^{commit}",
+                    ],
+                ) => printed(format!("{PRESERVED}\n")),
+                (false, ["rev-parse", "--verify", "refs/heads/main^{commit}"]) => {
+                    printed(format!("{TRUNK}\n"))
+                }
+                (false, ["worktree", "add", "-b", WORKSPACE_BRANCH, path, commit]) => {
+                    assert_eq!(Path::new(path), workspace_dir);
+                    foundry_sdk::files::create_dir_all(path)?;
+                    heads.1 = (*commit).to_string();
+                    printed("")
+                }
+                (true, ["rev-parse", "--show-toplevel"]) => {
+                    printed(format!("{}\n", call.working_dir))
+                }
+                (false, ["merge-base", "--is-ancestor", TRUNK, PRESERVED]) => {
+                    exited(i32::from(repository.behind_trunk), "")
+                }
+                (true, ["rev-list", "--count", "preserved1..trunk1"]) => printed("1\n"),
+                (true, ["rebase", TRUNK]) if !repository.conflicts_in.is_empty() => {
+                    exited(1, "error: could not apply preserved1... preserved slice\n")
+                }
+                (true, ["rebase", TRUNK]) => {
+                    heads.1 = format!("{TRUNK}+{PRESERVED}");
+                    printed("")
+                }
+                (true, ["diff", "--name-only", "--diff-filter=U"]) => {
+                    printed(repository.conflicts_in)
+                }
+                (true, ["rebase", "--abort"]) | (false, ["branch", "-D", WORKSPACE_BRANCH]) => {
+                    printed("")
+                }
+                (false, ["worktree", "remove", "--force", path]) => {
+                    foundry_sdk::files::remove_dir_all(path)?;
+                    printed("")
+                }
+                (true, ["rev-parse", "--verify", "HEAD^{commit}"]) => {
+                    printed(format!("{}\n", heads.1))
+                }
+                other => panic!("unexpected git {other:?}"),
             })
+        });
+        let entry = project_entry("p", checkout.to_str().unwrap());
+        let workspace = prepare_task_workspace(&*shell, &worktrees, &entry, "next", base_ref).await;
+        Prepared {
+            workspace,
+            sent: sent(&shell, &path),
+            path,
+            _dir: dir,
         }
     }
 
-    fn git(cwd: &Path, args: &[&str]) -> String {
-        let mut command = Command::new("git");
-        command.args(args).current_dir(cwd);
-        clean_git_env(&mut command);
-        let output = command.output().unwrap();
-        assert!(
-            output.status.success(),
-            "git {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
-    }
-
-    fn test_entry(name: &str, path: &Path) -> ProjectEntry {
-        ProjectEntry {
-            name: name.to_string(),
-            path: path.display().to_string(),
-            stack: Stack::Rust,
-            agent: "claude".to_string(),
-            repo: String::new(),
-            branch: "main".to_string(),
-            skip: None,
-            notes: None,
-            actions: ActionFlags::default(),
-            install: None,
-            installs_skill: None,
-            timeout_secs: None,
-            audit_exceptions: vec![],
-            update_policy: None,
-        }
-    }
-
-    fn task_trigger(project: &str, worktree: &Path, branch: &str, verdict: TaskVerdict) -> Event {
-        Event::new(
-            foundry_sdk::event::EventType::TaskReviewed,
-            project.to_string(),
-            Throttle::Full,
-            Event::serialize_payload(&TaskReviewedPayload {
-                project: project.to_string(),
-                objective: "ship change".to_string(),
-                review: "ok".to_string(),
-                gate_results: vec![],
-                verdict,
-                context: LoopContext {
-                    task_worktree: Some(worktree.display().to_string()),
-                    task_branch: Some(branch.to_string()),
-                    ..LoopContext::default()
-                },
-                failure: foundry_sdk::gateway::AgentFailureMetadata::default(),
-            })
-            .unwrap(),
-        )
+    fn sent(shell: &Arc<FakeShellGateway>, workspace: &Path) -> Vec<(bool, String)> {
+        shell
+            .invocations()
+            .iter()
+            .map(|call| (Path::new(&call.working_dir) == workspace, call.args.join(" ")))
+            .collect()
     }
 
     #[tokio::test]
+    async fn a_task_that_continues_nothing_starts_on_freshly_fetched_trunk() {
+        let prepared = prepare(Repository::default(), None).await;
+        assert!(prepared.sent("fetch origin main"));
+
+        let workspace = prepared.workspace();
+        assert_eq!(workspace.base.commit, TRUNK);
+        assert_eq!(workspace.base.trunk, TRUNK);
+        assert_eq!(workspace.branch, WORKSPACE_BRANCH);
+    }
+
+    /// A landing pushes trunk only, so its task branch never reached origin.
+    /// What it reports as preserved is the landed commit, which the checkout
+    /// holds, so the next task starts there without asking origin for a branch.
+    #[tokio::test]
     async fn prepare_task_workspace_uses_landed_commit_without_remote_branch() {
-        let dir = tempfile::tempdir().unwrap();
-        let remote = dir.path().join("remote.git");
-        let remote_url = format!("file://{}", remote.display());
-        let checkout = dir.path().join("checkout");
-        let worktree = dir.path().join("worktree");
+        let prepared = prepare(Repository::default(), Some(PRESERVED)).await;
+        assert!(!prepared.sent("fetch origin"), "{:?}", prepared.sent);
 
-        git(dir.path(), &["init", "--bare", remote.to_str().unwrap()]);
-        git(dir.path(), &["init", "-b", "main", checkout.to_str().unwrap()]);
-        git(&checkout, &["config", "user.email", "foundry-test@example.com"]);
-        git(&checkout, &["config", "user.name", "Foundry Test"]);
-        foundry_sdk::files::write(checkout.join("README.md"), "base\n").unwrap();
-        git(&checkout, &["add", "README.md"]);
-        git(&checkout, &["commit", "-m", "initial"]);
-        git(&checkout, &["remote", "add", "origin", &remote_url]);
-        let _ = Command::new("git")
-            .current_dir(&checkout)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .args(["config", "--unset-all", "remote.origin.pushurl"])
-            .status();
-        git(&checkout, &["remote", "set-url", "--push", "origin", &remote_url]);
-        git(&checkout, &["push", "-u", "origin", "main"]);
-        git(
-            &checkout,
-            &[
-                "worktree",
-                "add",
-                "-b",
-                "foundry-task/landed-cycle",
-                worktree.to_str().unwrap(),
-                "main",
-            ],
-        );
-        foundry_sdk::files::write(worktree.join("README.md"), "base\nlanded change\n").unwrap();
-        git(&worktree, &["add", "README.md"]);
-        git(&worktree, &["commit", "-m", "branch commit"]);
-        let expected_commit = git(&worktree, &["rev-parse", "HEAD"]);
-
-        let registry =
-            super::super::test_helpers::registry_with_entry(test_entry("foundry", &checkout));
-        let finalize =
-            FinalizeTask::with_gateways(registry, std::sync::Arc::new(CleanProcessShellGateway))
-                .with_preserved(dir.path().join("preserved"));
-        let finalized = finalize
-            .execute(&task_trigger(
-                "foundry",
-                &worktree,
-                "foundry-task/landed-cycle",
-                TaskVerdict::Complete,
-            ))
-            .await
-            .unwrap();
-        let landed_ref =
-            finalized.events[0].payload["preservation_ref"].as_str().unwrap().to_string();
-        assert_eq!(landed_ref, expected_commit);
-        // A landing pushes trunk only, so the task branch never reached
-        // origin. Continuation starts from the landed commit.
-        assert!(
-            git(
-                &checkout,
-                &[
-                    "ls-remote",
-                    "--heads",
-                    "origin",
-                    "foundry-task/landed-cycle"
-                ]
-            )
-            .is_empty(),
-            "a landed task branch never reaches origin"
-        );
-
-        let next = prepare_task_workspace(
-            &CleanProcessShellGateway,
-            &dir.path().join("worktrees"),
-            &test_entry("foundry", &checkout),
-            "evt_123456789abc",
-            Some(&landed_ref),
-        )
-        .await
-        .unwrap();
-        assert_eq!(git(&next.path, &["rev-parse", "HEAD"]), expected_commit);
-        assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), expected_commit);
-        // Test fixture owns the worktree it created.
-        git(&checkout, &["worktree", "remove", next.path.to_str().unwrap()]);
-        git(&checkout, &["branch", "-d", &next.branch]);
+        assert_eq!(prepared.workspace().base.commit, PRESERVED);
     }
 
     #[tokio::test]
     async fn prepare_task_workspace_fetches_non_landed_preservation_branch() {
-        let shell = FakeShellGateway::sequence(vec![
-            crate::shell::CommandResult {
-                stdout: String::new(),
-                stderr: String::new(),
-                exit_code: 1,
-                success: false,
-            },
-            crate::shell::CommandResult {
-                stdout: String::new(),
-                stderr: String::new(),
-                exit_code: 0,
-                success: true,
-            },
-            crate::shell::CommandResult {
-                stdout: String::new(),
-                stderr: String::new(),
-                exit_code: 0,
-                success: true,
-            },
-            crate::shell::CommandResult {
-                stdout: std::env::temp_dir().display().to_string(),
-                stderr: String::new(),
-                exit_code: 0,
-                success: true,
-            },
-        ]);
-        let dir = foundry_sdk::test_support::MemoryDir::new();
-        let entry = test_entry("foundry", dir.path());
-        let _ = prepare_task_workspace(
-            &*shell,
-            &dir.path().join("worktrees"),
-            &entry,
-            "evt_abcdef123456",
-            Some("foundry-task/preserved"),
-        )
-        .await;
-        let invocations = shell.invocations();
-        assert_eq!(
-            invocations[0].args,
-            vec!["rev-parse", "--verify", "--quiet", "foundry-task/preserved"]
-        );
-        assert_eq!(invocations[1].args, vec!["fetch", "origin", "foundry-task/preserved"]);
-    }
+        let repository = Repository {
+            only_on_origin: true,
+            ..Repository::default()
+        };
 
-    /// Build a checkout whose `origin` does not exist on disk, so every push
-    /// fails and `preserve` is forced down the bundle fallback, plus a task
-    /// worktree carrying one commit worth preserving.
-    fn repo_with_unpushable_task_branch(
-        dir: &Path,
-        branch: &str,
-    ) -> (std::path::PathBuf, std::path::PathBuf, String) {
-        let checkout = dir.join("checkout");
-        let worktree = dir.join("worktree");
-        let absent_remote = format!("file://{}", dir.join("absent.git").display());
-        git(dir, &["init", "-b", "main", checkout.to_str().unwrap()]);
-        git(&checkout, &["config", "user.email", "foundry-test@example.com"]);
-        git(&checkout, &["config", "user.name", "Foundry Test"]);
-        foundry_sdk::files::write(checkout.join("README.md"), "base\n").unwrap();
-        git(&checkout, &["add", "README.md"]);
-        git(&checkout, &["commit", "-m", "initial"]);
-        git(&checkout, &["remote", "add", "origin", &absent_remote]);
-        git(
-            &checkout,
-            &[
-                "worktree",
-                "add",
-                "-b",
-                branch,
-                worktree.to_str().unwrap(),
-                "main",
-            ],
+        let prepared = prepare(repository, Some(PRESERVED_BRANCH)).await;
+
+        assert_eq!(
+            prepared.sent[..2],
+            [
+                (false, "rev-parse --verify --quiet foundry-task/preserved".to_string()),
+                (false, "fetch origin foundry-task/preserved".to_string()),
+            ]
         );
-        foundry_sdk::files::write(worktree.join("README.md"), "base\npreserved slice\n").unwrap();
-        git(&worktree, &["add", "README.md"]);
-        git(&worktree, &["commit", "-m", "preserved slice"]);
-        let head = git(&worktree, &["rev-parse", "HEAD"]);
-        (checkout, worktree, head)
+        assert_eq!(prepared.workspace().base.commit, PRESERVED);
     }
 
     /// The whole point of the bundle fallback is that the next cycle can carry
     /// the work forward. Bundles that recorded only the task branch advertised
     /// no HEAD, so the resume fetch died with "couldn't find remote ref HEAD"
-    /// and escalated two client campaigns as `runner_error`.
+    /// and escalated two client campaigns as `runner_error`. Resume names the
+    /// branch the bundle carries, and measures against local trunk when origin,
+    /// whose absence is why bundles are written, is still down.
     #[tokio::test]
     async fn work_preserved_to_a_bundle_resumes_into_the_next_task_workspace() {
-        let project = "foundry-bundle-resume";
-        let branch = "foundry-task/bundle-resume";
-        let dir = tempfile::tempdir().unwrap();
-        let (checkout, worktree, preserved_commit) =
-            repo_with_unpushable_task_branch(dir.path(), branch);
+        let repository = Repository {
+            origin_down: true,
+            bundle_heads: "preserved1 HEAD\npreserved1 refs/heads/foundry-task/preserved\n",
+            ..Repository::default()
+        };
 
-        let registry =
-            super::super::test_helpers::registry_with_entry(test_entry(project, &checkout));
-        let finalize =
-            FinalizeTask::with_gateways(registry, std::sync::Arc::new(CleanProcessShellGateway))
-                .with_preserved(dir.path().join("preserved"));
-        let finalized = finalize
-            .execute(&task_trigger(
-                project,
-                &worktree,
-                branch,
-                TaskVerdict::Remainder {
-                    gaps: vec!["unfinished".to_string()],
-                },
-            ))
-            .await
-            .unwrap();
+        let prepared = prepare(repository, Some(&format!("bundle:{BUNDLE}"))).await;
 
-        let preservation_ref =
-            finalized.events[0].payload["preservation_ref"].as_str().unwrap().to_string();
-        let bundle =
-            preservation_ref.strip_prefix("bundle:").expect("push failed, expected bundle");
-        assert!(Path::new(bundle).present(), "preservation bundle was not written");
-        assert!(
-            git(&checkout, &["bundle", "list-heads", bundle]).contains(" HEAD"),
-            "bundle must advertise HEAD so it can also be cloned or fetched by hand"
-        );
-
-        let next = prepare_task_workspace(
-            &CleanProcessShellGateway,
-            &dir.path().join("worktrees"),
-            &test_entry(project, &checkout),
-            "evt_bundleresume",
-            Some(&preservation_ref),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(git(&next.path, &["rev-parse", "HEAD"]), preserved_commit);
-        assert!(
-            foundry_sdk::files::read_to_string(next.path.join("README.md"))
-                .unwrap()
-                .contains("preserved slice"),
-            "preserved work did not reach the next cycle's worktree"
-        );
-
-        // Test fixture owns the worktree it created.
-        git(&checkout, &["worktree", "remove", next.path.to_str().unwrap()]);
-        git(&checkout, &["branch", "-D", &next.branch]);
-        let _ = foundry_sdk::files::remove_dir(next.path.parent().unwrap());
+        assert!(prepared.sent("rev-parse --verify refs/heads/main^{commit}"));
+        let workspace = prepared.workspace();
+        assert_eq!(workspace.base.commit, PRESERVED);
+        assert_eq!(workspace.base.trunk, TRUNK);
     }
 
     /// Bundles already sitting in `~/.foundry/preserved` hold real client work
     /// and predate the HEAD fix, so resume must not depend on their format.
     #[tokio::test]
     async fn legacy_bundle_without_head_still_resumes() {
-        let branch = "foundry-task/legacy-bundle";
-        let dir = tempfile::tempdir().unwrap();
-        let (checkout, worktree, preserved_commit) =
-            repo_with_unpushable_task_branch(dir.path(), branch);
-        let bundle = dir.path().join("legacy.bundle");
-        let bundle_text = bundle.display().to_string();
-        git(&worktree, &["bundle", "create", &bundle_text, branch]);
-        assert!(
-            !git(&checkout, &["bundle", "list-heads", &bundle_text]).contains(" HEAD"),
-            "fixture must reproduce the HEAD-less bundles already on disk"
-        );
+        let repository = Repository {
+            bundle_heads: "preserved1 refs/heads/foundry-task/preserved\n",
+            ..Repository::default()
+        };
 
-        let next = prepare_task_workspace(
-            &CleanProcessShellGateway,
-            &dir.path().join("worktrees"),
-            &test_entry("foundry-legacy-bundle", &checkout),
-            "evt_legacybundle",
-            Some(&format!("bundle:{bundle_text}")),
-        )
-        .await
-        .unwrap();
+        let prepared = prepare(repository, Some(&format!("bundle:{BUNDLE}"))).await;
 
-        assert_eq!(git(&next.path, &["rev-parse", "HEAD"]), preserved_commit);
-
-        // Test fixture owns the worktree it created.
-        git(&checkout, &["worktree", "remove", next.path.to_str().unwrap()]);
-        git(&checkout, &["branch", "-D", &next.branch]);
-        let _ = foundry_sdk::files::remove_dir(next.path.parent().unwrap());
-    }
-
-    use crate::blocks::test_helpers::git_repo;
-
-    /// A registered checkout whose trunk moved after a task branch was
-    /// preserved from it. `preserved_change` and `trunk_change` are
-    /// `(file, contents)` pairs; the same file makes them conflict.
-    struct MovedTrunk {
-        repo: git_repo::Repo,
-        preserved_branch: String,
-        preserved: String,
-        trunk: String,
-    }
-
-    fn moved_trunk(
-        branch: &str,
-        preserved_change: (&str, &str),
-        trunk_change: (&str, &str),
-    ) -> MovedTrunk {
-        let repo = git_repo::repo();
-        git_repo::git(&repo.work, &["checkout", "-q", "-b", branch]);
-        git_repo::commit(&repo.work, preserved_change.0, preserved_change.1, "preserved slice");
-        let preserved = git_repo::git(&repo.work, &["rev-parse", "HEAD"]);
-        git_repo::git(&repo.work, &["checkout", "-q", "main"]);
-        git_repo::commit(&repo.work, trunk_change.0, trunk_change.1, "trunk moved on");
-        git_repo::git(&repo.work, &["push", "-q", "origin", "main"]);
-        let trunk = git_repo::git(&repo.work, &["rev-parse", "HEAD"]);
-        MovedTrunk {
-            repo,
-            preserved_branch: branch.to_string(),
-            preserved,
-            trunk,
-        }
-    }
-
-    /// Test fixture owns the worktree and branch it created.
-    fn remove_fixture_workspace(checkout: &Path, workspace: &super::TaskWorkspace) {
-        git_repo::git(
-            checkout,
-            &[
-                "worktree",
-                "remove",
-                "--force",
-                workspace.path.to_str().unwrap(),
-            ],
-        );
-        git_repo::git(checkout, &["branch", "-D", &workspace.branch]);
-        let _ = foundry_sdk::files::remove_dir(workspace.path.parent().unwrap());
+        assert_eq!(prepared.workspace().base.commit, PRESERVED);
     }
 
     /// The mojentic-sw cycle 15 case, resolved at the start: trunk moved after
@@ -747,66 +553,41 @@ mod tests {
     /// work, and the preservation ref is left exactly where it was.
     #[tokio::test]
     async fn a_continuation_behind_trunk_starts_from_trunk_plus_its_preserved_work() {
-        let fixture = moved_trunk(
-            "foundry-task/rebase-clean",
-            ("feature.txt", "preserved work\n"),
-            ("trunk.txt", "trunk work\n"),
+        let repository = Repository {
+            behind_trunk: true,
+            ..Repository::default()
+        };
+
+        let prepared = prepare(repository, Some(PRESERVED_BRANCH)).await;
+
+        assert!(
+            prepared.sent.contains(&(true, "rebase trunk1".to_string())),
+            "only the workspace's own branch is rebased: {:?}",
+            prepared.sent
         );
-        let checkout = &fixture.repo.work;
-
-        let workspace = prepare_task_workspace(
-            &CleanProcessShellGateway,
-            &fixture.repo.worktrees(),
-            &test_entry("foundry-continuation-clean", checkout),
-            "evt_contclean01",
-            Some(&fixture.preserved_branch),
-        )
-        .await
-        .unwrap();
-
-        let head = git(&workspace.path, &["rev-parse", "HEAD"]);
-        assert_eq!(git(&workspace.path, &["rev-parse", "HEAD^"]), fixture.trunk);
-        assert_eq!(git(&workspace.path, &["log", "-1", "--format=%s"]), "preserved slice");
-        assert!(workspace.path.join("feature.txt").present(), "preserved work carried");
-        assert!(workspace.path.join("trunk.txt").present(), "trunk work present");
-        assert_eq!(
-            git(checkout, &["rev-parse", &fixture.preserved_branch]),
-            fixture.preserved,
-            "the preservation ref must not be rewritten"
+        assert!(
+            !prepared.sent.iter().any(|(_, sent)| sent.starts_with("branch")
+                || sent.starts_with("push")
+                || sent.starts_with("update-ref")),
+            "the preservation ref must not be rewritten: {:?}",
+            prepared.sent
         );
-        assert_eq!(workspace.base.commit, head);
-        assert_eq!(workspace.base.trunk, fixture.trunk);
-
-        remove_fixture_workspace(checkout, &workspace);
+        assert!(prepared.path.present());
+        let workspace = prepared.workspace();
+        assert_eq!(workspace.base.commit, "trunk1+preserved1");
+        assert_eq!(workspace.base.trunk, TRUNK);
     }
 
     /// A continuation that already contains trunk starts exactly where it was
     /// preserved, as it always did.
     #[tokio::test]
     async fn an_up_to_date_continuation_starts_exactly_on_its_preserved_commit() {
-        let repo = git_repo::repo();
-        let checkout = &repo.work;
-        let trunk = git(checkout, &["rev-parse", "HEAD"]);
-        git(checkout, &["checkout", "-q", "-b", "foundry-task/current"]);
-        git_repo::commit(checkout, "feature.txt", "preserved\n", "preserved slice");
-        let preserved = git(checkout, &["rev-parse", "HEAD"]);
-        git(checkout, &["checkout", "-q", "main"]);
+        let prepared = prepare(Repository::default(), Some(PRESERVED_BRANCH)).await;
+        assert!(!prepared.sent("rebase"), "{:?}", prepared.sent);
 
-        let workspace = prepare_task_workspace(
-            &CleanProcessShellGateway,
-            &repo.worktrees(),
-            &test_entry("foundry-continuation-current", checkout),
-            "evt_contcurrent",
-            Some("foundry-task/current"),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(git(&workspace.path, &["rev-parse", "HEAD"]), preserved);
-        assert_eq!(workspace.base.commit, preserved);
-        assert_eq!(workspace.base.trunk, trunk);
-
-        remove_fixture_workspace(checkout, &workspace);
+        let workspace = prepared.workspace();
+        assert_eq!(workspace.base.commit, PRESERVED);
+        assert_eq!(workspace.base.trunk, TRUNK);
     }
 
     /// Preserved work that conflicts with trunk cannot be carried by an agent
@@ -814,38 +595,41 @@ mod tests {
     /// naming the files, with nothing left behind and the preserved ref intact.
     #[tokio::test]
     async fn a_conflicting_continuation_is_refused_before_any_session_and_leaves_nothing_behind() {
-        let fixture = moved_trunk(
-            "foundry-task/rebase-conflict",
-            ("README.md", "preserved edit\n"),
-            ("README.md", "trunk edit\n"),
-        );
-        let checkout = &fixture.repo.work;
-        let entry = test_entry("foundry-continuation-conflict", checkout);
-        let worktrees = fixture.repo.worktrees();
-        let (path, branch) =
-            crate::workspace::task_workspace_paths(&worktrees, &entry.name, "evt_contconflict");
-
-        let Err(error) = prepare_task_workspace(
-            &CleanProcessShellGateway,
-            &worktrees,
-            &entry,
-            "evt_contconflict",
-            Some(&fixture.preserved_branch),
-        )
-        .await
-        else {
-            panic!("a conflicting continuation must be refused");
+        let repository = Repository {
+            behind_trunk: true,
+            conflicts_in: "README.md\n",
+            ..Repository::default()
         };
 
-        let refusal = error
-            .downcast_ref::<super::ContinuationConflict>()
-            .expect("the refusal is typed");
+        let prepared = prepare(repository, Some(PRESERVED_BRANCH)).await;
+
+        let refused: Vec<&str> = prepared
+            .sent
+            .iter()
+            .map(|(_, command)| command.as_str())
+            .skip_while(|command| *command != "rebase trunk1")
+            .collect();
         assert_eq!(
-            refusal,
-            &super::ContinuationConflict {
-                base_ref: fixture.preserved_branch.clone(),
-                preserved: fixture.preserved.clone(),
-                trunk: fixture.trunk.clone(),
+            refused,
+            [
+                "rebase trunk1",
+                "diff --name-only --diff-filter=U",
+                "rebase --abort",
+                &format!("worktree remove --force {}", prepared.path.display()),
+                "branch -D foundry-task/p-next",
+            ],
+            "the workspace and its branch go; no command names the preservation ref"
+        );
+        assert!(!prepared.path.present(), "the refused worktree must be removed");
+        let Err(error) = prepared.workspace else {
+            panic!("a conflicting continuation must be refused");
+        };
+        assert_eq!(
+            error.downcast_ref::<ContinuationConflict>().expect("the refusal is typed"),
+            &ContinuationConflict {
+                base_ref: PRESERVED_BRANCH.to_string(),
+                preserved: PRESERVED.to_string(),
+                trunk: TRUNK.to_string(),
                 behind: 1,
                 files: vec!["README.md".to_string()],
             }
@@ -853,25 +637,107 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("before any agent session"), "{message}");
         assert!(message.contains("README.md"), "{message}");
-        assert!(!path.present(), "the refused worktree must be removed");
-        assert!(
-            git(checkout, &["branch", "--list", &branch]).is_empty(),
-            "the refused workspace branch must be deleted"
-        );
-        assert_eq!(
-            git(checkout, &["rev-parse", &fixture.preserved_branch]),
-            fixture.preserved,
-            "the preservation ref must be untouched"
-        );
-        assert_eq!(git(checkout, &["status", "--porcelain"]), "");
-        let _ = foundry_sdk::files::remove_dir(path.parent().unwrap());
+    }
+
+    // --- real Git: bundles and rebases ----------------------------------------
+
+    /// A checkout with one commit on [`PRESERVED_BRANCH`], and that commit.
+    fn preserving(file: &str, contents: &str) -> (git_repo::Repo, String) {
+        let repo = git_repo::repo();
+        git(&repo.work, &["checkout", "-q", "-b", PRESERVED_BRANCH]);
+        commit(&repo.work, file, contents, "preserved slice");
+        let preserved = git(&repo.work, &["rev-parse", "HEAD"]);
+        git(&repo.work, &["checkout", "-q", "main"]);
+        (repo, preserved)
+    }
+
+    async fn prepare_real(
+        repo: &git_repo::Repo,
+        id: &str,
+        base_ref: &str,
+    ) -> Result<TaskWorkspace> {
+        let entry = project_entry("p", repo.work.to_str().unwrap());
+        prepare_task_workspace(
+            &CleanProcessShellGateway,
+            &repo.worktrees(),
+            &entry,
+            id,
+            Some(base_ref),
+        )
+        .await
+    }
+
+    /// A bundle `preserve` wrote and one from before it recorded `HEAD` both
+    /// resume once the branch they carry is gone and origin is unreachable.
+    #[tokio::test]
+    #[ignore = "integration: real git"]
+    async fn real_git_resumes_from_bundles_with_and_without_head() {
+        let (repo, preserved) = preserving("feature.txt", "preserved slice\n");
+        let absent = repo.work.with_file_name("absent.git");
+        git(&repo.work, &["remote", "set-url", "origin", absent.to_str().unwrap()]);
+        git(&repo.work, &["checkout", "-q", PRESERVED_BRANCH]);
+        let current = crate::workspace::preserve(
+            &CleanProcessShellGateway,
+            &repo.work.with_file_name("preserved"),
+            &repo.work,
+            "p",
+            PRESERVED_BRANCH,
+        )
+        .await
+        .unwrap();
+        assert!(current.starts_with("bundle:"), "{current}");
+        let legacy = repo.work.with_file_name("legacy.bundle");
+        let legacy = legacy.to_str().unwrap();
+        git(&repo.work, &["bundle", "create", legacy, PRESERVED_BRANCH]);
+        assert!(!git(&repo.work, &["bundle", "list-heads", legacy]).contains(" HEAD"));
+        git(&repo.work, &["checkout", "-q", "main"]);
+        git(&repo.work, &["branch", "-D", PRESERVED_BRANCH]);
+
+        for (id, bundle) in [("current", current), ("legacy", format!("bundle:{legacy}"))] {
+            let next = prepare_real(&repo, id, &bundle).await.unwrap();
+            assert_eq!(git(&next.path, &["rev-parse", "HEAD"]), preserved, "{id}");
+            assert!(next.path.join("feature.txt").present(), "{id}");
+        }
+    }
+
+    /// A clean replay carries both histories; a conflicting one is named and
+    /// leaves the checkout as it was. The preservation ref never moves.
+    #[tokio::test]
+    #[ignore = "integration: real git"]
+    async fn real_git_replays_preserved_work_onto_trunk_or_names_the_conflict() {
+        let (repo, preserved) = preserving("feature.txt", "preserved work\n");
+        commit(&repo.work, "trunk.txt", "trunk work\n", "trunk moved on");
+        git(&repo.work, &["push", "-q", "origin", "main"]);
+        let trunk = git(&repo.work, &["rev-parse", "HEAD"]);
+        let next = prepare_real(&repo, "clean", PRESERVED_BRANCH).await.unwrap();
+        assert_eq!(git(&next.path, &["rev-parse", "HEAD^"]), trunk);
+        assert_eq!(git(&next.path, &["log", "-1", "--format=%s"]), "preserved slice");
+        assert!(next.path.join("feature.txt").present() && next.path.join("trunk.txt").present());
+        assert_eq!(next.base.commit, git(&next.path, &["rev-parse", "HEAD"]));
+        assert_eq!(next.base.trunk, trunk);
+        assert_eq!(git(&repo.work, &["rev-parse", PRESERVED_BRANCH]), preserved);
+
+        let (repo, preserved) = preserving("README.md", "preserved edit\n");
+        commit(&repo.work, "README.md", "trunk edit\n", "trunk moved on");
+        git(&repo.work, &["push", "-q", "origin", "main"]);
+        let Err(error) = prepare_real(&repo, "conflict", PRESERVED_BRANCH).await else {
+            panic!("a conflicting continuation must be refused");
+        };
+        let conflict = error.downcast_ref::<ContinuationConflict>().expect("typed");
+        assert_eq!(conflict.files, ["README.md"]);
+        assert_eq!(conflict.behind, 1);
+        assert_eq!(conflict.preserved, preserved);
+        assert!(!repo.worktrees().join("p/conflict").present());
+        assert_eq!(git(&repo.work, &["branch", "--list", "foundry-task/p-conflict"]), "");
+        assert_eq!(git(&repo.work, &["rev-parse", PRESERVED_BRANCH]), preserved);
+        assert_eq!(git(&repo.work, &["status", "--porcelain"]), "");
     }
 
     #[test]
     fn a_low_disk_refuses_the_worktree_before_anything_is_written() {
         use foundry_sdk::disk::DiskThreshold;
-        let dir = foundry_sdk::test_support::MemoryDir::new();
-        let entry = crate::blocks::test_helpers::project_entry("p", dir.path().to_str().unwrap());
+        let dir = MemoryDir::new();
+        let entry = project_entry("p", dir.path().to_str().unwrap());
         let worktree = dir.path().join("worktrees/p/abc");
         let off = DiskThreshold {
             min_free_bytes: 0,

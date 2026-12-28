@@ -5,17 +5,22 @@ use anyhow::Result;
 use foundry_sdk::event::PayloadExt;
 
 use crate::commands::parse_throttle;
-use crate::proto::{EmitRequest, WatchRequest, WatchResponse};
+use crate::daemon::DaemonTransport;
+use crate::proto::foundry_client::FoundryClient;
+use crate::proto::{EmitRequest, WatchRequest, WatchResponse, WorkSource};
 use crate::render;
 
-/// Connect, emit, and stream watch events until `is_terminal` returns true.
+/// Emit an event and stream watch events until `is_terminal` returns true,
+/// giving `out` each piece of text as it arrives.
 ///
 /// Only events on the emitted root's own trace are printed and offered to
 /// `is_terminal`: the stream carries every workflow on the project, and a
 /// paced task may wait while another one on the same project finishes.
-pub(crate) struct WorkflowRunner {
-    addr: String,
+struct WorkflowRunner<T, O> {
+    client: FoundryClient<T>,
     project: String,
+    source: WorkSource,
+    out: O,
 }
 
 /// What a watched run produced: the root's id, every event on its trace, and
@@ -42,38 +47,44 @@ impl WatchedRun {
     }
 }
 
-impl WorkflowRunner {
-    pub(crate) fn new(addr: &str, project: &str) -> Self {
-        Self {
-            addr: addr.to_string(),
-            project: project.to_string(),
-        }
-    }
+/// A runner for `project` that prints what it streams.
+async fn connect_runner(
+    addr: &str,
+    project: &str,
+) -> Result<WorkflowRunner<tonic::transport::Channel, impl FnMut(&str)>> {
+    Ok(WorkflowRunner {
+        client: crate::daemon::connect(addr).await?,
+        project: project.to_string(),
+        source: crate::origin::operator_source(),
+        out: |text: &str| print!("{text}"),
+    })
+}
 
+impl<T: DaemonTransport, O: FnMut(&str)> WorkflowRunner<T, O> {
     /// Subscribe to the watch stream, emit `event_type` with `payload`, then
     /// stream events until `is_terminal` returns `true`.
-    pub(crate) async fn run_workflow(
-        &self,
+    async fn run_workflow(
+        &mut self,
         event_type: &str,
         payload: serde_json::Value,
         is_terminal: impl Fn(&str, &str) -> bool,
     ) -> Result<(String, Vec<WatchResponse>)> {
         // Subscribe before emitting so we don't miss events.
-        let mut watch_client = crate::daemon::connect(&self.addr).await?;
-        let mut stream = watch_client
+        let mut stream = self
+            .client
             .watch(WatchRequest {
                 project: self.project.clone(),
             })
             .await?
             .into_inner();
 
-        let mut emit_client = crate::daemon::connect(&self.addr).await?;
         let payload_json = if payload.is_null() {
             String::new()
         } else {
             payload.to_string()
         };
-        let response = emit_client
+        let response = self
+            .client
             .emit(EmitRequest {
                 event_type: event_type.to_string(),
                 project: self.project.clone(),
@@ -82,12 +93,11 @@ impl WorkflowRunner {
                 trace_id: String::new(),
                 span_id: String::new(),
                 parent_span_id: String::new(),
-                source: Some(crate::origin::operator_source()),
+                source: Some(self.source.clone()),
             })
             .await?
             .into_inner();
-        println!("Event: {}", response.event_id);
-        println!();
+        (self.out)(&format!("Event: {}\n\n", response.event_id));
 
         let mut events = Vec::new();
         let mut own_trace: Option<String> = None;
@@ -102,7 +112,7 @@ impl WorkflowRunner {
                 anyhow::bail!("workflow stopped: {}", event.payload_json);
             }
             let done = is_terminal(&event.event_type, &event.payload_json);
-            print!("{}", render::workflow::watch_event_line(&event));
+            (self.out)(&render::workflow::watch_event_line(&event));
             events.push(event);
             if done {
                 break;
@@ -112,30 +122,50 @@ impl WorkflowRunner {
         Ok((response.event_id, events))
     }
 
-    /// Fetch and render the trace for `event_id` after a 1-second delay.
-    pub(crate) async fn show_trace(&self, event_id: &str) -> Result<()> {
-        let mut trace_client = crate::daemon::connect(&self.addr).await?;
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        let trace_resp = trace_client
-            .trace(crate::proto::TraceRequest {
-                event_id: event_id.to_string(),
-            })
-            .await?
-            .into_inner();
-        if trace_resp.found {
-            crate::event_commands::render_trace(&trace_resp, false);
-            println!("---");
-        }
-        Ok(())
+    async fn show_trace(&mut self, event_id: &str) -> Result<()> {
+        show_trace(&mut self.client, event_id, &mut self.out).await
     }
 }
 
+/// Fetch and render the trace for `event_id` after a 1-second delay.
+pub(crate) async fn show_trace<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    event_id: &str,
+    out: &mut dyn FnMut(&str),
+) -> Result<()> {
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let trace = client
+        .trace(crate::proto::TraceRequest {
+            event_id: event_id.to_string(),
+        })
+        .await?
+        .into_inner();
+    if trace.found {
+        out(&render::event::flat_trace(&trace, false));
+        out("---\n");
+    }
+    Ok(())
+}
+
 pub async fn run(addr: &str, project: Option<String>, throttle: &str) -> Result<()> {
+    let mut client = crate::daemon::connect(addr).await?;
+    let source = crate::origin::operator_source();
+    run_with(&mut client, project, throttle, source, &mut |text| print!("{text}")).await
+}
+
+/// Run maintenance through the daemon behind `client` and give `out` each
+/// event of the run as it arrives, until the run is complete.
+pub async fn run_with<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    project: Option<String>,
+    throttle: &str,
+    source: WorkSource,
+    out: &mut dyn FnMut(&str),
+) -> Result<()> {
     let project_name = project.unwrap_or_else(|| "system".to_string());
     let is_system_run = project_name == "system";
 
     // Subscribe to the watch stream before emitting so we don't miss events.
-    let mut watch_client = crate::daemon::connect(addr).await?;
     let watch_request = WatchRequest {
         project: if is_system_run {
             String::new()
@@ -143,10 +173,8 @@ pub async fn run(addr: &str, project: Option<String>, throttle: &str) -> Result<
             project_name.clone()
         },
     };
-    let mut stream = watch_client.watch(watch_request).await?.into_inner();
+    let mut stream = client.watch(watch_request).await?.into_inner();
 
-    // Now emit the maintenance run event using a separate connection.
-    let mut emit_client = crate::daemon::connect(addr).await?;
     let opener_event_type = if is_system_run {
         "maintenance_cycle_started"
     } else {
@@ -160,13 +188,14 @@ pub async fn run(addr: &str, project: Option<String>, throttle: &str) -> Result<
         trace_id: String::new(),
         span_id: String::new(),
         parent_span_id: String::new(),
-        source: Some(crate::origin::operator_source()),
+        source: Some(source),
     };
 
-    let response = emit_client.emit(request).await?.into_inner();
-    println!("Triggered maintenance run for {project_name}");
-    println!("Event: {}", response.event_id);
-    println!();
+    let response = client.emit(request).await?.into_inner();
+    out(&format!(
+        "Triggered maintenance run for {project_name}\nEvent: {}\n\n",
+        response.event_id
+    ));
 
     // A queued run can overlap unrelated completions on the same project.
     let mut own_trace = None;
@@ -177,7 +206,7 @@ pub async fn run(addr: &str, project: Option<String>, throttle: &str) -> Result<
         if !on_run_event(own_trace.as_deref(), &response.event_id, &event, is_system_run) {
             continue;
         }
-        print!("{}", render::workflow::watch_event_line(&event));
+        out(&render::workflow::watch_event_line(&event));
 
         if event.event_type == "work_item_cancelled" || event.event_type == "workflow_refused" {
             anyhow::bail!("maintenance stopped: {}", event.payload_json);
@@ -265,8 +294,8 @@ pub async fn iterate(addr: &str, project: &str, agent: Option<&str>) -> Result<(
     if let Some(p) = &agent_provider {
         payload["agent_provider"] = serde_json::json!(p);
     }
-    let runner = WorkflowRunner::new(addr, project);
     println!("Iterating {project}...");
+    let mut runner = connect_runner(addr, project).await?;
     let (event_id, _events) = runner
         .run_workflow("project_iteration_requested", payload, |t, _| {
             t == "project_iteration_completed"
@@ -343,8 +372,8 @@ pub async fn task(
         },
         options.continues,
     );
-    let runner = WorkflowRunner::new(addr, project);
     println!("Running task for {project}...");
+    let mut runner = connect_runner(addr, project).await?;
     let (event_id, events) = runner
         .run_workflow("execution_requested", payload, |t, _| t == "task_run_completed")
         .await?;
@@ -362,12 +391,12 @@ struct TaskSchedule<'a> {
 }
 
 pub async fn release(addr: &str, project: &str, bump: Option<String>) -> Result<()> {
-    let runner = WorkflowRunner::new(addr, project);
     let payload = match &bump {
         Some(b) => serde_json::json!({ "bump": b }),
         None => serde_json::json!({}),
     };
     println!("Releasing {project}...");
+    let mut runner = connect_runner(addr, project).await?;
     let (event_id, _events) = runner
         .run_workflow("release_requested", payload, |t, p| {
             t == "local_install_completed"
@@ -392,8 +421,8 @@ pub async fn deps(addr: &str, project: &str, policy: Option<&str>) -> Result<()>
         }
         None => serde_json::Value::Null,
     };
-    let runner = WorkflowRunner::new(addr, project);
     println!("Classifying dependency updates for {project}...");
+    let mut runner = connect_runner(addr, project).await?;
     let (_event_id, events) = runner
         .run_workflow("dependency_review_requested", payload, |t, p| {
             t == "major_upgrades_planned" || review_block_failed(t, p)
@@ -448,8 +477,8 @@ pub async fn scout(addr: &str, project: &str, agent: Option<&str>) -> Result<()>
         Some(p) => serde_json::json!({ "agent_provider": p }),
         None => serde_json::Value::Null,
     };
-    let runner = WorkflowRunner::new(addr, project);
     println!("Scouting {project} for intent drift...");
+    let mut runner = connect_runner(addr, project).await?;
     let (event_id, events) = runner
         .run_workflow("drift_assessment_requested", payload, |t, _| {
             t == "drift_assessment_completed"
@@ -470,8 +499,8 @@ pub async fn pipeline(addr: &str, project: &str, agent: Option<&str>) -> Result<
         Some(p) => serde_json::json!({ "agent_provider": p }),
         None => serde_json::Value::Null,
     };
-    let runner = WorkflowRunner::new(addr, project);
     println!("Checking pipeline for {project}...");
+    let mut runner = connect_runner(addr, project).await?;
     let (event_id, _events) = runner
         .run_workflow("pipeline_check_requested", payload, |t, p| {
             (t == "pipeline_checked"
@@ -509,7 +538,7 @@ pub async fn validate(
 
     for project_name in &project_names {
         println!("Validating {project_name}...");
-        let runner = WorkflowRunner::new(addr, project_name);
+        let mut runner = connect_runner(addr, project_name).await?;
         let (event_id, events) = runner
             .run_workflow("validation_requested", serde_json::Value::Null, |t, _| {
                 t == "validation_completed"

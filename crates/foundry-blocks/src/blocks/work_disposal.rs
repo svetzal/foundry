@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use anyhow::{Result, ensure};
+use foundry_sdk::gateway::ShellGateway;
 use foundry_sdk::registry::{ProjectEntry, Registry};
 use foundry_sdk::work_item::{
     BranchCleanup, WorkItem, WorkItemState, WorkItemStore, ledger_write_gate,
@@ -61,15 +62,10 @@ impl Disposal {
     }
 }
 
-async fn git(path: &Path, args: &[&str]) -> Result<String> {
-    let result = crate::shell::run(
-        path,
-        "git",
-        args,
-        Some(&[("GIT_NO_REPLACE_OBJECTS".into(), "1".into())]),
-        None,
-    )
-    .await?;
+async fn git(shell: &dyn ShellGateway, path: &Path, args: &[&str]) -> Result<String> {
+    let result = shell
+        .run(path, "git", args, Some(&[("GIT_NO_REPLACE_OBJECTS".into(), "1".into())]), None)
+        .await?;
     ensure!(result.success, "git {}: {}", args[0], result.stderr.trim());
     Ok(result.stdout.trim().to_owned())
 }
@@ -132,8 +128,12 @@ pub(super) fn holds_refs(item: &WorkItem) -> bool {
 }
 
 /// The commit of `reference` on origin, `None` when origin has no such ref.
-async fn remote_commit(path: &Path, reference: &str) -> Result<Option<String>> {
-    let rows = git(path, &["ls-remote", "--heads", "origin", reference]).await?;
+async fn remote_commit(
+    shell: &dyn ShellGateway,
+    path: &Path,
+    reference: &str,
+) -> Result<Option<String>> {
+    let rows = git(shell, path, &["ls-remote", "--heads", "origin", reference]).await?;
     if rows.is_empty() {
         return Ok(None);
     }
@@ -148,38 +148,47 @@ async fn remote_commit(path: &Path, reference: &str) -> Result<Option<String>> {
 }
 
 /// The commit of the local `reference`, `None` when the ref does not exist.
-async fn local_commit(path: &Path, reference: &str) -> Result<Option<String>> {
-    let result = crate::shell::run(
-        path,
-        "git",
-        &["show-ref", "--verify", "--quiet", reference],
-        Some(&[("GIT_NO_REPLACE_OBJECTS".into(), "1".into())]),
-        None,
-    )
-    .await?;
+async fn local_commit(
+    shell: &dyn ShellGateway,
+    path: &Path,
+    reference: &str,
+) -> Result<Option<String>> {
+    let result = shell
+        .run(
+            path,
+            "git",
+            &["show-ref", "--verify", "--quiet", reference],
+            Some(&[("GIT_NO_REPLACE_OBJECTS".into(), "1".into())]),
+            None,
+        )
+        .await?;
     match result.exit_code {
-        0 => Ok(Some(verified_commit(path, reference).await?)),
+        0 => Ok(Some(verified_commit(shell, path, reference).await?)),
         1 => Ok(None),
         code => anyhow::bail!("git show-ref ({code}): {}", result.stderr.trim()),
     }
 }
 
 /// Prove that the registered trunk, locally or on origin, contains `commit`.
-async fn prove_on_trunk(project: &ProjectEntry, commit: &str) -> Result<()> {
+async fn prove_on_trunk(
+    shell: &dyn ShellGateway,
+    project: &ProjectEntry,
+    commit: &str,
+) -> Result<()> {
     let path = Path::new(&project.path);
     let trunk_ref = format!("refs/heads/{}", project.branch);
     // Best-effort: a failed local proof may still be proved by the live origin trunk.
-    match verified_commit(path, &trunk_ref).await {
-        Ok(trunk) => match prove_commit_supersession(path, &trunk, commit).await {
+    match verified_commit(shell, path, &trunk_ref).await {
+        Ok(trunk) => match prove_commit_supersession(shell, path, &trunk, commit).await {
             Ok(_) => return Ok(()),
             Err(error) => tracing::warn!(%error, "local trunk did not prove branch cleanup"),
         },
         Err(error) => tracing::warn!(%error, "local cleanup trunk unavailable"),
     }
-    let trunk = remote_commit(path, &trunk_ref)
+    let trunk = remote_commit(shell, path, &trunk_ref)
         .await?
         .ok_or_else(|| anyhow::anyhow!("origin has no {trunk_ref}"))?;
-    prove_commit_supersession(path, &trunk, commit).await?;
+    prove_commit_supersession(shell, path, &trunk, commit).await?;
     Ok(())
 }
 
@@ -191,6 +200,7 @@ async fn prove_on_trunk(project: &ProjectEntry, commit: &str) -> Result<()> {
 /// pushes where it fetches; and the deletion leases the commit observed here,
 /// so a ref that moved meanwhile is refused.
 async fn delete(
+    shell: &dyn ShellGateway,
     project: &ProjectEntry,
     evidence: &mut BranchCleanup,
     proof_required: bool,
@@ -200,11 +210,11 @@ async fn delete(
         evidence.reference.starts_with(TASK_REF_PREFIX),
         "only foundry-task branches are deleted"
     );
-    git(path, &["check-ref-format", &evidence.reference]).await?;
+    git(shell, path, &["check-ref-format", &evidence.reference]).await?;
     let observed = if evidence.remote {
-        remote_commit(path, &evidence.reference).await?
+        remote_commit(shell, path, &evidence.reference).await?
     } else {
-        local_commit(path, &evidence.reference).await?
+        local_commit(shell, path, &evidence.reference).await?
     };
     let Some(commit) = observed else {
         return Ok(false);
@@ -213,17 +223,18 @@ async fn delete(
     let trunk_ref = format!("refs/heads/{}", project.branch);
     ensure!(evidence.reference != trunk_ref, "registered trunk cannot be deleted");
     if proof_required {
-        verified_commit(path, &commit).await?;
-        prove_on_trunk(project, &commit).await?;
+        verified_commit(shell, path, &commit).await?;
+        prove_on_trunk(shell, project, &commit).await?;
     }
-    let worktrees = git(path, &["worktree", "list", "--porcelain"]).await?;
+    let worktrees = git(shell, path, &["worktree", "list", "--porcelain"]).await?;
     ensure!(
         !worktrees.lines().any(|line| line == format!("branch {}", evidence.reference)),
         "branch is checked out in a worktree"
     );
     if evidence.remote {
-        let fetch_url = git(path, &["remote", "get-url", "origin"]).await?;
-        let push_urls = git(path, &["remote", "get-url", "--push", "--all", "origin"]).await?;
+        let fetch_url = git(shell, path, &["remote", "get-url", "origin"]).await?;
+        let push_urls =
+            git(shell, path, &["remote", "get-url", "--push", "--all", "origin"]).await?;
         ensure!(push_urls == fetch_url, "origin push destination differs from the proved remote");
         // The lease refuses a ref that moved after the observation. A deletion
         // carries no code, so `--no-verify` skips the project's pre-push hook:
@@ -231,6 +242,7 @@ async fn delete(
         // deletions into failures and five-minute timeouts. The remote's own
         // hooks still apply.
         git(
+            shell,
             path,
             &[
                 "push",
@@ -243,6 +255,7 @@ async fn delete(
         .await?;
     } else {
         git(
+            shell,
             path,
             &[
                 "update-ref",
@@ -263,6 +276,7 @@ async fn delete(
 /// than the local one. With `proof_required`, the registered trunk must
 /// contain it ([`delete`] has the other guards).
 pub(super) async fn prune(
+    shell: &dyn ShellGateway,
     project: &ProjectEntry,
     reference: &str,
     remote: bool,
@@ -275,13 +289,14 @@ pub(super) async fn prune(
         deleted: false,
         error: None,
     };
-    ensure!(delete(project, &mut evidence, proof_required).await?, "ref already gone");
+    ensure!(delete(shell, project, &mut evidence, proof_required).await?, "ref already gone");
     Ok(())
 }
 
 /// Remove a Foundry worktree from `checkout` and from disk. `Ok(())` when it
 /// is already gone. Refuses any path outside `worktrees_root`.
 pub(super) async fn remove_worktree(
+    shell: &dyn ShellGateway,
     checkout: &Path,
     worktree: &Path,
     worktrees_root: &Path,
@@ -306,7 +321,7 @@ pub(super) async fn remove_worktree(
         worktree.display(),
         root.display()
     );
-    let registered = git(checkout, &["worktree", "list", "--porcelain", "-z"])
+    let registered = git(shell, checkout, &["worktree", "list", "--porcelain", "-z"])
         .await?
         .split('\0')
         .filter_map(|line| line.strip_prefix("worktree "))
@@ -317,7 +332,7 @@ pub(super) async fn remove_worktree(
     let text = resolved.to_string_lossy().to_string();
     if registered {
         // Owner removal: disposal of a settled item's worktree.
-        git(checkout, &["worktree", "remove", "--force", &text]).await?;
+        git(shell, checkout, &["worktree", "remove", "--force", &text]).await?;
     }
     if resolved.present() {
         let target = resolved.clone();
@@ -334,6 +349,7 @@ pub(super) async fn remove_worktree(
 /// short blocking critical sections; no Git operation runs while the shared
 /// ledger gate is held.
 pub(super) async fn dispose(
+    shell: &dyn ShellGateway,
     ledger: &Path,
     registry: Option<&Arc<RwLock<Registry>>>,
     worktrees_root: &Path,
@@ -362,7 +378,7 @@ pub(super) async fn dispose(
     let Some(project) = projects.iter().find(|project| project.name == item.project) else {
         return;
     };
-    match dispose_owned(ledger, &projects, project, worktrees_root, item, disposal).await {
+    match dispose_owned(shell, ledger, &projects, project, worktrees_root, item, disposal).await {
         Ok(updated) => *item = updated,
         Err(error) => {
             // Best-effort: the settlement is already durable; evidence
@@ -410,6 +426,7 @@ pub(super) fn released_by(store: &WorkItemStore, settled: &WorkItem) -> Vec<Work
 /// Dispose of every item [`released_by`] `settled`, each by its own state.
 /// Returns those items with their recorded evidence.
 pub(super) async fn dispose_released(
+    shell: &dyn ShellGateway,
     ledger: &Path,
     registry: Option<&Arc<RwLock<Registry>>>,
     worktrees_root: &Path,
@@ -434,7 +451,7 @@ pub(super) async fn dispose_released(
     };
     for item in &mut candidates {
         if let Some(disposal) = Disposal::of(item) {
-            dispose(ledger, registry, worktrees_root, item, disposal).await;
+            dispose(shell, ledger, registry, worktrees_root, item, disposal).await;
         }
     }
     candidates
@@ -470,8 +487,9 @@ pub(super) fn describe(items: &[WorkItem]) -> Option<String> {
     Some(format!("{line}; retained {}: {}", retained.len(), retained.join("; ")))
 }
 
-async fn common_directory(project: &ProjectEntry) -> Result<PathBuf> {
+async fn common_directory(shell: &dyn ShellGateway, project: &ProjectEntry) -> Result<PathBuf> {
     let directory = git(
+        shell,
         Path::new(&project.path),
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )
@@ -483,16 +501,17 @@ async fn common_directory(project: &ProjectEntry) -> Result<PathBuf> {
 /// slug (separate clones sharing origin refs) or the same Git common
 /// directory (aliases and linked worktrees).
 async fn repository_projects(
+    shell: &dyn ShellGateway,
     projects: &[ProjectEntry],
     project: &ProjectEntry,
 ) -> Result<Vec<String>> {
-    let directory = common_directory(project).await?;
+    let directory = common_directory(shell, project).await?;
     let mut shared = Vec::new();
     for other in projects {
         let same = if other.repo.eq_ignore_ascii_case(&project.repo) {
             true
         } else {
-            match common_directory(other).await {
+            match common_directory(shell, other).await {
                 Ok(other_directory) => other_directory == directory,
                 Err(error) => {
                     // Best-effort: unresolved repository identity cannot authorize
@@ -527,6 +546,7 @@ fn merge_evidence(recorded: &[BranchCleanup], observed: Vec<BranchCleanup>) -> V
 }
 
 async fn dispose_owned(
+    shell: &dyn ShellGateway,
     ledger: &Path,
     projects: &[ProjectEntry],
     project: &ProjectEntry,
@@ -534,7 +554,7 @@ async fn dispose_owned(
     snapshot: &WorkItem,
     disposal: Disposal,
 ) -> Result<WorkItem> {
-    let repository_projects = repository_projects(projects, project).await?;
+    let repository_projects = repository_projects(shell, projects, project).await?;
     let path = ledger.to_owned();
     let expected = snapshot.clone();
     let decisions = tokio::task::spawn_blocking(move || -> Result<_> {
@@ -561,7 +581,7 @@ async fn dispose_owned(
     if let Some(worktree) = snapshot.disposition.as_ref().and_then(|d| d.worktree.clone())
         && worktree_removed != Some(true)
     {
-        match remove_worktree(checkout, Path::new(&worktree), worktrees_root).await {
+        match remove_worktree(shell, checkout, Path::new(&worktree), worktrees_root).await {
             Ok(()) => worktree_removed = Some(true),
             Err(error) => {
                 // Best-effort: the settlement stands; the reconciler's sweep
@@ -584,7 +604,7 @@ async fn dispose_owned(
         let outcome = if held {
             Err(anyhow::anyhow!("ref still referenced by an open item in this repository"))
         } else {
-            delete(project, &mut evidence, disposal == Disposal::Landed).await
+            delete(shell, project, &mut evidence, disposal == Disposal::Landed).await
         };
         match outcome {
             Ok(true) => observations.push(evidence),
@@ -634,48 +654,42 @@ async fn dispose_owned(
 )]
 mod tests {
     use super::*;
+    use foundry_sdk::test_support::{MemoryDir, MemoryGit};
     use foundry_sdk::work_item::{WorkDisposition, WorkItemKind, WorkItemSpec, WorkLane};
     use foundry_sdk::work_source::WorkSource;
 
-    async fn isolated(name: &str) -> bool {
-        if std::env::var_os("FOUNDRY_BRANCH_CLEANUP_TEST_CHILD").is_some() {
-            return false;
-        }
-        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env("FOUNDRY_BRANCH_CLEANUP_TEST_CHILD", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env_remove("GIT_CONFIG_COUNT")
-            .env_remove("GIT_CONFIG_PARAMETERS")
-            .output()
-            .await
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        true
+    type Parts = (ProjectEntry, Arc<RwLock<Registry>>, PathBuf, WorkItem);
+
+    async fn fixture() -> (
+        MemoryDir,
+        Arc<MemoryGit>,
+        ProjectEntry,
+        Arc<RwLock<Registry>>,
+        PathBuf,
+        WorkItem,
+    ) {
+        let dir = MemoryDir::new();
+        let shell = MemoryGit::new();
+        let (project, registry, ledger, item) = fixture_in(dir.path(), &*shell).await;
+        (dir, shell, project, registry, ledger, item)
     }
 
-    async fn fixture() -> (tempfile::TempDir, ProjectEntry, Arc<RwLock<Registry>>, PathBuf, WorkItem)
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("checkout");
+    /// A project on `main`, its bare origin, and a landed item that owns
+    /// `foundry-task/owned`.
+    async fn fixture_in(root: &Path, shell: &dyn ShellGateway) -> Parts {
+        let path = root.join("checkout");
         foundry_sdk::files::create_dir(&path).unwrap();
-        git(&path, &["init", "-b", "main"]).await.unwrap();
-        git(&path, &["config", "user.name", "Test"]).await.unwrap();
-        git(&path, &["config", "user.email", "test@example.com"]).await.unwrap();
-        git(&path, &["commit", "--allow-empty", "-m", "base"]).await.unwrap();
-        let origin = dir.path().join("origin.git");
-        git(dir.path(), &["init", "--bare", origin.to_str().unwrap()]).await.unwrap();
-        git(&path, &["remote", "add", "origin", origin.to_str().unwrap()])
+        git(shell, &path, &["init", "-b", "main"]).await.unwrap();
+        git(shell, &path, &["config", "user.name", "Test"]).await.unwrap();
+        git(shell, &path, &["config", "user.email", "test@example.com"]).await.unwrap();
+        git(shell, &path, &["commit", "--allow-empty", "-m", "base"]).await.unwrap();
+        let origin = root.join("origin.git");
+        git(shell, root, &["init", "--bare", origin.to_str().unwrap()]).await.unwrap();
+        git(shell, &path, &["remote", "add", "origin", origin.to_str().unwrap()])
             .await
             .unwrap();
-        git(&path, &["push", "origin", "main"]).await.unwrap();
-        git(&path, &["branch", "foundry-task/owned"]).await.unwrap();
+        git(shell, &path, &["push", "origin", "main"]).await.unwrap();
+        git(shell, &path, &["branch", "foundry-task/owned"]).await.unwrap();
         let mut registry = Registry {
             version: 2,
             projects: Vec::new(),
@@ -702,13 +716,13 @@ mod tests {
             task_branch: Some("foundry-task/owned".into()),
             branch_cleanup: Vec::new(),
             verdict: Some("complete".into()),
-            landed_commit: Some(git(&path, &["rev-parse", "HEAD"]).await.unwrap()),
+            landed_commit: Some(git(shell, &path, &["rev-parse", "HEAD"]).await.unwrap()),
             preservation_ref: None,
             worktree: None,
             worktree_removed: None,
         });
-        let ledger = dir.path().join("ledger.json");
-        (dir, project, Arc::new(RwLock::new(registry)), ledger, item)
+        let ledger = root.join("ledger.json");
+        (project, Arc::new(RwLock::new(registry)), ledger, item)
     }
 
     /// The Foundry worktrees root of a fixture's ledger.
@@ -719,9 +733,14 @@ mod tests {
     }
 
     /// Dispose of `item` as its state calls for.
-    async fn cleanup(ledger: &Path, registry: Option<&Arc<RwLock<Registry>>>, item: &mut WorkItem) {
+    async fn cleanup(
+        shell: &dyn ShellGateway,
+        ledger: &Path,
+        registry: Option<&Arc<RwLock<Registry>>>,
+        item: &mut WorkItem,
+    ) {
         if let Some(disposal) = Disposal::of(item) {
-            dispose(ledger, registry, &worktrees_root(ledger), item, disposal).await;
+            dispose(shell, ledger, registry, &worktrees_root(ledger), item, disposal).await;
         }
     }
 
@@ -736,17 +755,17 @@ mod tests {
 
     #[tokio::test]
     async fn unlanded_owner_in_another_registered_project_keeps_shared_refs() {
-        if isolated("blocks::work_disposal::tests::unlanded_owner_in_another_registered_project_keeps_shared_refs").await { return; }
         for separate_clone in [false, true] {
-            let (dir, project, registry, ledger, mut item) = fixture().await;
+            let (dir, shell, project, registry, ledger, mut item) = fixture().await;
             let path = Path::new(&project.path);
-            git(path, &["push", "origin", "foundry-task/owned"]).await.unwrap();
+            git(&*shell, path, &["push", "origin", "foundry-task/owned"]).await.unwrap();
             item.disposition.as_mut().unwrap().preservation_ref = Some("foundry-task/owned".into());
             let mut other_project = project.clone();
             other_project.name = "another-project".into();
             if separate_clone {
                 let clone = dir.path().join("another-clone");
                 git(
+                    &*shell,
                     dir.path(),
                     &[
                         "clone",
@@ -759,7 +778,7 @@ mod tests {
                 other_project.path = clone.to_str().unwrap().into();
             } else {
                 let worktree = dir.path().join("another-worktree");
-                git(path, &["worktree", "add", "--detach", worktree.to_str().unwrap()])
+                git(&*shell, path, &["worktree", "add", "--detach", worktree.to_str().unwrap()])
                     .await
                     .unwrap();
                 other_project.path = worktree.to_str().unwrap().into();
@@ -780,9 +799,14 @@ mod tests {
             }
             .save(&ledger)
             .unwrap();
-            cleanup(&ledger, Some(&registry), &mut item).await;
-            assert!(verified_commit(path, "refs/heads/foundry-task/owned").await.is_ok());
-            assert!(remote_commit(path, "refs/heads/foundry-task/owned").await.unwrap().is_some());
+            cleanup(&*shell, &ledger, Some(&registry), &mut item).await;
+            assert!(verified_commit(&*shell, path, "refs/heads/foundry-task/owned").await.is_ok());
+            assert!(
+                remote_commit(&*shell, path, "refs/heads/foundry-task/owned")
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
             let evidence = &item.disposition.as_ref().unwrap().branch_cleanup;
             assert_eq!(evidence.len(), 2);
             assert!(
@@ -794,44 +818,50 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    /// Git during whose push another writer saves the ledger.
+    struct WriterDuringPush {
+        git: Arc<MemoryGit>,
+        ledger: PathBuf,
+        item_id: String,
+    }
+
+    impl ShellGateway for WriterDuringPush {
+        fn run<'a>(
+            &'a self,
+            working_dir: &'a Path,
+            command: &'a str,
+            args: &'a [&'a str],
+            env: Option<&'a [(String, String)]>,
+            timeout: Option<std::time::Duration>,
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = Result<foundry_sdk::gateway::CommandResult>> + Send + 'a>,
+        > {
+            if args[0] == "push" {
+                // Never returns if disposal holds the gate while Git runs.
+                let _guard = ledger_write_gate().lock().unwrap();
+                let mut store = WorkItemStore::load(&self.ledger).unwrap();
+                let current = store.items.iter_mut().find(|i| i.id == self.item_id).unwrap();
+                current.reason = "concurrent ledger update".into();
+                store.save(&self.ledger).unwrap();
+            }
+            self.git.run(working_dir, command, args, env, timeout)
+        }
+    }
+
     #[tokio::test]
     async fn git_cleanup_allows_concurrent_ledger_write_and_preserves_its_changes() {
-        if isolated("blocks::work_disposal::tests::git_cleanup_allows_concurrent_ledger_write_and_preserves_its_changes").await { return; }
-        let (dir, project, registry, ledger, mut item) = fixture().await;
-        git(Path::new(&project.path), &["push", "origin", "foundry-task/owned"])
+        let (_dir, git_state, project, registry, ledger, mut item) = fixture().await;
+        git(&*git_state, Path::new(&project.path), &["push", "origin", "foundry-task/owned"])
             .await
             .unwrap();
         item.disposition.as_mut().unwrap().preservation_ref = Some("foundry-task/owned".into());
         save(&ledger, &item);
-        let origin = dir.path().join("origin.git");
-        let hook = origin.join("hooks/pre-receive");
-        // Pause a real Git operation until a synchronous writer releases it.
-        // The bounded loop lets a failing regression exit without hanging Git.
-        foundry_sdk::test_support::write_executable(&hook, "#!/bin/sh\ntouch cleanup-ready\ni=0\nwhile [ ! -e cleanup-release ] && [ \"$i\" -lt 100 ]; do sleep 0.05; i=$((i+1)); done\ntest -e cleanup-release\n").unwrap();
-        let writer_ledger = ledger.clone();
-        let item_id = item.id.clone();
-        let writer = tokio::spawn(async move {
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                while !origin.join("cleanup-ready").present() {
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .unwrap();
-            // Check first so the old implementation fails rather than deadlocking
-            // this single-worker runtime at the synchronous lock acquisition.
-            let guard = ledger_write_gate().try_lock().expect("Git must not hold the ledger gate");
-            drop(guard);
-            let _guard = ledger_write_gate().lock().unwrap();
-            let mut store = WorkItemStore::load(&writer_ledger).unwrap();
-            let current = store.items.iter_mut().find(|item| item.id == item_id).unwrap();
-            current.reason = "concurrent ledger update".into();
-            store.save(&writer_ledger).unwrap();
-            foundry_sdk::files::write(origin.join("cleanup-release"), "release").unwrap();
-        });
-        cleanup(&ledger, Some(&registry), &mut item).await;
-        writer.await.unwrap();
+        let shell = WriterDuringPush {
+            git: git_state,
+            ledger: ledger.clone(),
+            item_id: item.id.clone(),
+        };
+        cleanup(&shell, &ledger, Some(&registry), &mut item).await;
         assert_eq!(item.reason, "concurrent ledger update");
         assert_eq!(item.state, WorkItemState::Landed);
         assert!(item.disposition.as_ref().unwrap().branch_cleanup.iter().all(|e| e.deleted));
@@ -840,14 +870,13 @@ mod tests {
 
     #[tokio::test]
     async fn landed_task_deletes_only_its_owned_local_branch_and_records_commit() {
-        if isolated("blocks::work_disposal::tests::landed_task_deletes_only_its_owned_local_branch_and_records_commit").await { return; }
-        let (_dir, project, registry, ledger, mut item) = fixture().await;
+        let (_dir, shell, project, registry, ledger, mut item) = fixture().await;
         let path = Path::new(&project.path);
-        git(path, &["branch", "foundry-task/unowned"]).await.unwrap();
+        git(&*shell, path, &["branch", "foundry-task/unowned"]).await.unwrap();
         save(&ledger, &item);
-        cleanup(&ledger, Some(&registry), &mut item).await;
-        assert!(verified_commit(path, "refs/heads/foundry-task/owned").await.is_err());
-        assert!(verified_commit(path, "refs/heads/foundry-task/unowned").await.is_ok());
+        cleanup(&*shell, &ledger, Some(&registry), &mut item).await;
+        assert!(verified_commit(&*shell, path, "refs/heads/foundry-task/owned").await.is_err());
+        assert!(verified_commit(&*shell, path, "refs/heads/foundry-task/unowned").await.is_ok());
         let d = item.disposition.as_ref().unwrap();
         assert!(d.branch_cleanup[0].deleted);
         assert_eq!(d.branch_cleanup[0].commit, d.landed_commit);
@@ -858,17 +887,11 @@ mod tests {
 
     #[tokio::test]
     async fn unproven_checked_out_and_unlanded_refs_are_retained() {
-        if isolated(
-            "blocks::work_disposal::tests::unproven_checked_out_and_unlanded_refs_are_retained",
-        )
-        .await
-        {
-            return;
-        }
-        let (dir, project, registry, ledger, mut item) = fixture().await;
+        let (dir, shell, project, registry, ledger, mut item) = fixture().await;
         let path = Path::new(&project.path);
         let worktree = dir.path().join("worktree");
         git(
+            &*shell,
             path,
             &[
                 "worktree",
@@ -880,44 +903,50 @@ mod tests {
         .await
         .unwrap();
         save(&ledger, &item);
-        cleanup(&ledger, Some(&registry), &mut item).await;
+        cleanup(&*shell, &ledger, Some(&registry), &mut item).await;
         assert!(!item.disposition.as_ref().unwrap().branch_cleanup[0].deleted);
         foundry_sdk::files::write(worktree.join("new"), "unlanded").unwrap();
-        git(&worktree, &["add", "new"]).await.unwrap();
-        git(&worktree, &["commit", "-m", "unlanded"]).await.unwrap();
+        git(&*shell, &worktree, &["add", "new"]).await.unwrap();
+        git(&*shell, &worktree, &["commit", "-m", "unlanded"]).await.unwrap();
         // Test fixture owns the worktree it created.
-        git(path, &["worktree", "remove", worktree.to_str().unwrap()]).await.unwrap();
+        git(&*shell, path, &["worktree", "remove", worktree.to_str().unwrap()])
+            .await
+            .unwrap();
         save(&ledger, &item);
-        cleanup(&ledger, Some(&registry), &mut item).await;
+        cleanup(&*shell, &ledger, Some(&registry), &mut item).await;
         assert!(!item.disposition.as_ref().unwrap().branch_cleanup[0].deleted);
-        assert!(verified_commit(path, "refs/heads/foundry-task/owned").await.is_ok());
+        assert!(verified_commit(&*shell, path, "refs/heads/foundry-task/owned").await.is_ok());
         item.state = WorkItemState::Preserved;
         save(&ledger, &item);
         let before = item.clone();
-        cleanup(&ledger, Some(&registry), &mut item).await;
+        cleanup(&*shell, &ledger, Some(&registry), &mut item).await;
         assert_eq!(before, item);
     }
 
     #[tokio::test]
     async fn landed_parent_deletes_origin_ref_and_remote_rejection_keeps_landing() {
-        if isolated("blocks::work_disposal::tests::landed_parent_deletes_origin_ref_and_remote_rejection_keeps_landing").await { return; }
         for reject in [false, true] {
-            let (dir, project, registry, ledger, mut item) = fixture().await;
+            let (dir, shell, project, registry, ledger, mut item) = fixture().await;
             let path = Path::new(&project.path);
-            git(path, &["push", "origin", "foundry-task/owned"]).await.unwrap();
+            git(&*shell, path, &["push", "origin", "foundry-task/owned"]).await.unwrap();
             item.disposition.as_mut().unwrap().preservation_ref = Some("foundry-task/owned".into());
             if reject {
-                git(&dir.path().join("origin.git"), &["config", "receive.denyDeletes", "true"])
-                    .await
-                    .unwrap();
+                git(
+                    &*shell,
+                    &dir.path().join("origin.git"),
+                    &["config", "receive.denyDeletes", "true"],
+                )
+                .await
+                .unwrap();
             }
             save(&ledger, &item);
-            cleanup(&ledger, Some(&registry), &mut item).await;
+            cleanup(&*shell, &ledger, Some(&registry), &mut item).await;
             assert_eq!(item.state, WorkItemState::Landed);
             let d = item.disposition.as_ref().unwrap();
             assert!(d.branch_cleanup[0].deleted);
             assert_eq!(d.branch_cleanup[1].deleted, !reject);
             let remote = git(
+                &*shell,
                 path,
                 &[
                     "ls-remote",
@@ -932,44 +961,64 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn origin_deletion_skips_the_projects_pre_push_hook() {
-        if isolated(
-            "blocks::work_disposal::tests::origin_deletion_skips_the_projects_pre_push_hook",
-        )
-        .await
-        {
-            return;
-        }
-        let (_dir, project, registry, ledger, mut item) = fixture().await;
+        let (_dir, shell, project, registry, ledger, mut item) = fixture().await;
         let path = Path::new(&project.path);
-        git(path, &["push", "origin", "foundry-task/owned"]).await.unwrap();
+        git(&*shell, path, &["push", "origin", "foundry-task/owned"]).await.unwrap();
         item.disposition.as_mut().unwrap().preservation_ref = Some("foundry-task/owned".into());
-        // A project whose pre-push hook runs its whole gate suite would fail or
-        // time out here. A deletion carries no code, so the hook must not run.
+        save(&ledger, &item);
+        let fixture_commands = shell.invocations().len();
+
+        cleanup(&*shell, &ledger, Some(&registry), &mut item).await;
+
+        let commands = shell.invocations().split_off(fixture_commands);
+        let pushes: Vec<_> = commands.iter().filter(|c| c.args[0] == "push").collect();
+        assert_eq!(pushes.len(), 1);
+        // A deletion carries no code, so a hook that runs the project's whole
+        // gate suite must not run.
+        assert!(pushes[0].args.contains(&"--no-verify".to_string()));
+        let commit = item.disposition.as_ref().unwrap().landed_commit.clone().unwrap();
+        let lease = format!("--force-with-lease=refs/heads/foundry-task/owned:{commit}");
+        assert!(pushes[0].args.contains(&lease), "{:?}", pushes[0].args);
+        // Replacement refs could make an unlanded commit look landed.
+        let guard = ("GIT_NO_REPLACE_OBJECTS".to_string(), "1".to_string());
+        assert!(commands.iter().all(|c| c.env.contains(&guard)));
+    }
+
+    #[tokio::test]
+    #[ignore = "integration: real git and hooks"]
+    async fn real_git_disposes_of_a_worktree_and_both_refs_past_a_failing_pre_push_hook() {
+        let shell = crate::blocks::test_helpers::git_repo::CleanProcessShellGateway;
+        let dir = tempfile::tempdir().unwrap();
+        let (project, registry, ledger, mut item) = fixture_in(dir.path(), &shell).await;
+        let path = Path::new(&project.path);
+        git(&shell, path, &["push", "origin", "foundry-task/owned"]).await.unwrap();
+        let worktree = worktrees_root(&ledger).join("task");
+        let worktree = worktree.to_str().unwrap();
+        git(&shell, path, &["worktree", "add", worktree, "foundry-task/owned"])
+            .await
+            .unwrap();
         foundry_sdk::test_support::write_executable(
             &path.join(".git/hooks/pre-push"),
             "#!/bin/sh\necho 'gate suite failed' >&2\nexit 1\n",
         )
         .unwrap();
+        let disposition = item.disposition.as_mut().unwrap();
+        disposition.preservation_ref = Some("foundry-task/owned".into());
+        disposition.worktree = Some(worktree.into());
         save(&ledger, &item);
-        cleanup(&ledger, Some(&registry), &mut item).await;
-        let remote = &item.disposition.as_ref().unwrap().branch_cleanup[1];
-        assert!(remote.remote);
-        assert!(remote.deleted, "hook ran or deletion failed: {:?}", remote.error);
-        let remote_heads = git(
-            path,
-            &[
-                "ls-remote",
-                "--heads",
-                "origin",
-                "refs/heads/foundry-task/owned",
-            ],
-        )
-        .await
-        .unwrap();
-        assert_eq!(remote_heads, "");
+
+        cleanup(&shell, &ledger, Some(&registry), &mut item).await;
+
+        let disposition = item.disposition.as_ref().unwrap();
+        assert_eq!(disposition.worktree_removed, Some(true));
+        assert!(!Path::new(worktree).present());
+        assert_eq!(disposition.branch_cleanup.len(), 2);
+        assert!(disposition.branch_cleanup.iter().all(|e| e.deleted), "{disposition:?}");
+        let task = "refs/heads/foundry-task/owned";
+        assert_eq!(local_commit(&shell, path, task).await.unwrap(), None);
+        assert_eq!(remote_commit(&shell, path, task).await.unwrap(), None);
     }
 
     /// A cycle of `campaign` in project `test`, owning `branch` locally and
@@ -1110,28 +1159,40 @@ mod tests {
 
     /// Commit `file` on a new branch `branch` from `start`, leaving the
     /// checkout on `main`.
-    async fn commit_on(path: &Path, branch: &str, start: &str, file: &str) {
-        git(path, &["checkout", "-q", "-b", branch, start]).await.unwrap();
+    async fn commit_on(
+        shell: &dyn ShellGateway,
+        path: &Path,
+        branch: &str,
+        start: &str,
+        file: &str,
+    ) {
+        git(shell, path, &["checkout", "-q", "-b", branch, start]).await.unwrap();
         foundry_sdk::files::write(path.join(file), file).unwrap();
-        git(path, &["add", file]).await.unwrap();
-        git(path, &["commit", "-q", "-m", file]).await.unwrap();
-        git(path, &["checkout", "-q", "main"]).await.unwrap();
+        git(shell, path, &["add", file]).await.unwrap();
+        git(shell, path, &["commit", "-q", "-m", file]).await.unwrap();
+        git(shell, path, &["checkout", "-q", "main"]).await.unwrap();
     }
 
     /// A Foundry worktree for `branch` under the fixture's worktrees root,
     /// with an untracked file so only a forced removal takes it.
-    async fn foundry_worktree(ledger: &Path, checkout: &Path, branch: &str) -> PathBuf {
+    async fn foundry_worktree(
+        shell: &dyn ShellGateway,
+        ledger: &Path,
+        checkout: &Path,
+        branch: &str,
+    ) -> PathBuf {
         let worktree = worktrees_root(ledger).join("test").join(branch.replace('/', "-"));
         foundry_sdk::files::create_dir_all(worktree.parent().unwrap()).unwrap();
-        git(checkout, &["worktree", "add", "-q", worktree.to_str().unwrap(), branch])
+        git(shell, checkout, &["worktree", "add", "-q", worktree.to_str().unwrap(), branch])
             .await
             .unwrap();
         foundry_sdk::files::write(worktree.join("scratch.txt"), "left by the agent").unwrap();
         worktree
     }
 
-    async fn on_origin(path: &Path, branch: &str) -> bool {
+    async fn on_origin(shell: &dyn ShellGateway, path: &Path, branch: &str) -> bool {
         !git(
+            shell,
             path,
             &[
                 "ls-remote",
@@ -1145,8 +1206,11 @@ mod tests {
         .is_empty()
     }
 
-    async fn local(path: &Path, branch: &str) -> bool {
-        local_commit(path, &format!("refs/heads/{branch}")).await.unwrap().is_some()
+    async fn local(shell: &dyn ShellGateway, path: &Path, branch: &str) -> bool {
+        local_commit(shell, path, &format!("refs/heads/{branch}"))
+            .await
+            .unwrap()
+            .is_some()
     }
 
     fn evidence_for(item: &WorkItem, remote: bool) -> &BranchCleanup {
@@ -1161,25 +1225,23 @@ mod tests {
 
     #[tokio::test]
     async fn a_landed_item_loses_its_worktree_and_task_branch() {
-        if isolated(
-            "blocks::work_disposal::tests::a_landed_item_loses_its_worktree_and_task_branch",
-        )
-        .await
-        {
-            return;
-        }
-        let (_dir, project, registry, ledger, mut item) = fixture().await;
+        let (_dir, shell, project, registry, ledger, mut item) = fixture().await;
         let path = Path::new(&project.path);
-        let worktree = foundry_worktree(&ledger, path, "foundry-task/owned").await;
+        let worktree = foundry_worktree(&*shell, &ledger, path, "foundry-task/owned").await;
         item.disposition.as_mut().unwrap().worktree = Some(worktree.display().to_string());
         item.disposition.as_mut().unwrap().worktree_removed = Some(false);
         save(&ledger, &item);
 
-        cleanup(&ledger, Some(&registry), &mut item).await;
+        cleanup(&*shell, &ledger, Some(&registry), &mut item).await;
 
         assert!(!worktree.present(), "the landed worktree is removed");
-        assert!(!git(path, &["worktree", "list"]).await.unwrap().contains("foundry-task/owned"));
-        assert!(!local(path, "foundry-task/owned").await);
+        assert!(
+            !git(&*shell, path, &["worktree", "list"])
+                .await
+                .unwrap()
+                .contains("foundry-task/owned")
+        );
+        assert!(!local(&*shell, path, "foundry-task/owned").await);
         let d = item.disposition.as_ref().unwrap();
         assert_eq!(d.worktree_removed, Some(true));
         assert_eq!(d.branch_cleanup.len(), 1, "a landing pushed no task branch: {d:?}");
@@ -1197,19 +1259,20 @@ mod tests {
 
         // Disposal is idempotent: a second pass finds nothing and changes nothing.
         let before = item.clone();
-        cleanup(&ledger, Some(&registry), &mut item).await;
+        cleanup(&*shell, &ledger, Some(&registry), &mut item).await;
         assert_eq!(item, before);
     }
 
     #[tokio::test]
     async fn a_cancelled_item_loses_unlanded_work_without_trunk_proof() {
-        if isolated("blocks::work_disposal::tests::a_cancelled_item_loses_unlanded_work_without_trunk_proof").await { return; }
-        let (_dir, project, registry, ledger, mut item) = fixture().await;
+        let (_dir, shell, project, registry, ledger, mut item) = fixture().await;
         let path = Path::new(&project.path);
-        commit_on(path, "foundry-task/cancelled", "main", "unwanted").await;
-        git(path, &["push", "-q", "origin", "foundry-task/cancelled"]).await.unwrap();
-        let worktree = foundry_worktree(&ledger, path, "foundry-task/cancelled").await;
-        git(path, &["branch", "feature/kept"]).await.unwrap();
+        commit_on(&*shell, path, "foundry-task/cancelled", "main", "unwanted").await;
+        git(&*shell, path, &["push", "-q", "origin", "foundry-task/cancelled"])
+            .await
+            .unwrap();
+        let worktree = foundry_worktree(&*shell, &ledger, path, "foundry-task/cancelled").await;
+        git(&*shell, path, &["branch", "feature/kept"]).await.unwrap();
         item.settle_cancelled(
             "owner cancelled",
             Some(WorkDisposition {
@@ -1223,12 +1286,15 @@ mod tests {
         );
         save(&ledger, &item);
 
-        cleanup(&ledger, Some(&registry), &mut item).await;
+        cleanup(&*shell, &ledger, Some(&registry), &mut item).await;
 
         assert!(!worktree.present());
-        assert!(!local(path, "foundry-task/cancelled").await);
-        assert!(!on_origin(path, "foundry-task/cancelled").await);
-        assert!(local(path, "feature/kept").await, "a non-Foundry branch is never touched");
+        assert!(!local(&*shell, path, "foundry-task/cancelled").await);
+        assert!(!on_origin(&*shell, path, "foundry-task/cancelled").await);
+        assert!(
+            local(&*shell, path, "feature/kept").await,
+            "a non-Foundry branch is never touched"
+        );
         assert!(evidence_for(&item, false).deleted);
         assert!(evidence_for(&item, true).deleted);
         assert_eq!(item.state, WorkItemState::Cancelled);
@@ -1236,11 +1302,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_worktree_outside_the_foundry_root_is_left_and_recorded() {
-        if isolated("blocks::work_disposal::tests::a_worktree_outside_the_foundry_root_is_left_and_recorded").await { return; }
-        let (dir, project, registry, ledger, mut item) = fixture().await;
+        let (dir, shell, project, registry, ledger, mut item) = fixture().await;
         let path = Path::new(&project.path);
         let outside = dir.path().join("elsewhere");
         git(
+            &*shell,
             path,
             &[
                 "worktree",
@@ -1255,7 +1321,7 @@ mod tests {
         item.disposition.as_mut().unwrap().worktree = Some(outside.display().to_string());
         save(&ledger, &item);
 
-        cleanup(&ledger, Some(&registry), &mut item).await;
+        cleanup(&*shell, &ledger, Some(&registry), &mut item).await;
 
         assert!(outside.present());
         let d = item.disposition.as_ref().unwrap();
@@ -1269,16 +1335,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_missing_origin_is_a_recorded_warning_not_a_failure() {
-        if isolated(
-            "blocks::work_disposal::tests::a_missing_origin_is_a_recorded_warning_not_a_failure",
-        )
-        .await
-        {
-            return;
-        }
-        let (_dir, project, registry, ledger, mut item) = fixture().await;
+        let (_dir, shell, project, registry, ledger, mut item) = fixture().await;
         let path = Path::new(&project.path);
-        git(path, &["remote", "remove", "origin"]).await.unwrap();
+        git(&*shell, path, &["remote", "remove", "origin"]).await.unwrap();
         item.settle_cancelled(
             "owner cancelled",
             Some(WorkDisposition {
@@ -1290,7 +1349,7 @@ mod tests {
         );
         save(&ledger, &item);
 
-        cleanup(&ledger, Some(&registry), &mut item).await;
+        cleanup(&*shell, &ledger, Some(&registry), &mut item).await;
 
         assert!(evidence_for(&item, false).deleted, "the local branch still goes");
         let remote = evidence_for(&item, true);
@@ -1304,11 +1363,10 @@ mod tests {
     /// the branch is released and goes, whether or not trunk contains it.
     #[tokio::test]
     async fn a_ref_an_open_item_starts_from_is_kept_until_that_item_settles() {
-        if isolated("blocks::work_disposal::tests::a_ref_an_open_item_starts_from_is_kept_until_that_item_settles").await { return; }
-        let (_dir, project, registry, ledger, _) = fixture().await;
+        let (_dir, shell, project, registry, ledger, _) = fixture().await;
         let path = Path::new(&project.path);
-        commit_on(path, "foundry-task/c1", "main", "first-cycle").await;
-        git(path, &["push", "-q", "origin", "foundry-task/c1"]).await.unwrap();
+        commit_on(&*shell, path, "foundry-task/c1", "main", "first-cycle").await;
+        git(&*shell, path, &["push", "-q", "origin", "foundry-task/c1"]).await.unwrap();
         let carried = cycle("wi_c1", "ship", WorkItemState::Cancelled, Some("foundry-task/c1"));
         let mut successor =
             started_from(cycle("wi_c2", "ship", WorkItemState::Running, None), "foundry-task/c1");
@@ -1320,9 +1378,12 @@ mod tests {
         .unwrap();
 
         let mut first = carried.clone();
-        cleanup(&ledger, Some(&registry), &mut first).await;
-        assert!(local(path, "foundry-task/c1").await, "a running successor starts from it");
-        assert!(on_origin(path, "foundry-task/c1").await);
+        cleanup(&*shell, &ledger, Some(&registry), &mut first).await;
+        assert!(
+            local(&*shell, path, "foundry-task/c1").await,
+            "a running successor starts from it"
+        );
+        assert!(on_origin(&*shell, path, "foundry-task/c1").await);
         assert!(
             evidence_for(&first, true).error.as_deref().unwrap().contains("open item"),
             "{first:?}"
@@ -1334,18 +1395,31 @@ mod tests {
         settled.settle_landed("landed", foundry_sdk::time::UtcDateTime::now());
         successor = settled.clone();
         store.save(&ledger).unwrap();
-        let released =
-            dispose_released(&ledger, Some(&registry), &worktrees_root(&ledger), &successor).await;
+        let released = dispose_released(
+            &*shell,
+            &ledger,
+            Some(&registry),
+            &worktrees_root(&ledger),
+            &successor,
+        )
+        .await;
 
         assert_eq!(released.len(), 1);
-        assert!(!local(path, "foundry-task/c1").await);
-        assert!(!on_origin(path, "foundry-task/c1").await);
+        assert!(!local(&*shell, path, "foundry-task/c1").await);
+        assert!(!on_origin(&*shell, path, "foundry-task/c1").await);
         assert!(evidence_for(&released[0], false).deleted);
         assert!(evidence_for(&released[0], true).deleted);
         assert_eq!(WorkItemStore::load(&ledger).unwrap().find("wi_c1"), Some(&released[0]));
         // Nothing is left to release a second time.
         assert_eq!(
-            dispose_released(&ledger, Some(&registry), &worktrees_root(&ledger), &successor).await,
+            dispose_released(
+                &*shell,
+                &ledger,
+                Some(&registry),
+                &worktrees_root(&ledger),
+                &successor
+            )
+            .await,
             Vec::<WorkItem>::new()
         );
     }
@@ -1355,15 +1429,12 @@ mod tests {
     /// even though the landed history differs from it.
     #[tokio::test]
     async fn a_discharged_item_loses_its_preserved_branch() {
-        if isolated("blocks::work_disposal::tests::a_discharged_item_loses_its_preserved_branch")
-            .await
-        {
-            return;
-        }
-        let (_dir, project, registry, ledger, mut item) = fixture().await;
+        let (_dir, shell, project, registry, ledger, mut item) = fixture().await;
         let path = Path::new(&project.path);
-        commit_on(path, "foundry-task/preserved", "main", "preserved-draft").await;
-        git(path, &["push", "-q", "origin", "foundry-task/preserved"]).await.unwrap();
+        commit_on(&*shell, path, "foundry-task/preserved", "main", "preserved-draft").await;
+        git(&*shell, path, &["push", "-q", "origin", "foundry-task/preserved"])
+            .await
+            .unwrap();
         item.disposition = Some(WorkDisposition {
             task_branch: Some("foundry-task/preserved".into()),
             preservation_ref: Some("foundry-task/preserved".into()),
@@ -1372,6 +1443,7 @@ mod tests {
         save(&ledger, &item);
 
         dispose(
+            &*shell,
             &ledger,
             Some(&registry),
             &worktrees_root(&ledger),
@@ -1380,24 +1452,22 @@ mod tests {
         )
         .await;
 
-        assert!(!local(path, "foundry-task/preserved").await);
-        assert!(!on_origin(path, "foundry-task/preserved").await);
+        assert!(!local(&*shell, path, "foundry-task/preserved").await);
+        assert!(!on_origin(&*shell, path, "foundry-task/preserved").await);
     }
 
     #[tokio::test]
     async fn an_open_item_keeps_everything() {
-        if isolated("blocks::work_disposal::tests::an_open_item_keeps_everything").await {
-            return;
-        }
-        let (_dir, project, registry, ledger, mut item) = fixture().await;
+        let (_dir, shell, project, registry, ledger, mut item) = fixture().await;
         let path = Path::new(&project.path);
-        let worktree = foundry_worktree(&ledger, path, "foundry-task/owned").await;
+        let worktree = foundry_worktree(&*shell, &ledger, path, "foundry-task/owned").await;
         item.state = WorkItemState::Preserved;
         item.disposition.as_mut().unwrap().worktree = Some(worktree.display().to_string());
         save(&ledger, &item);
         let before = item.clone();
 
         dispose(
+            &*shell,
             &ledger,
             Some(&registry),
             &worktrees_root(&ledger),
@@ -1408,7 +1478,7 @@ mod tests {
 
         assert_eq!(item, before);
         assert!(worktree.present());
-        assert!(local(path, "foundry-task/owned").await);
+        assert!(local(&*shell, path, "foundry-task/owned").await);
     }
 
     /// Preserved, then closed by its owner: the cancellation event drives
@@ -1416,12 +1486,13 @@ mod tests {
     #[tokio::test]
     async fn a_closed_preserved_item_is_disposed_of_by_its_cancellation() {
         use foundry_sdk::task_block::TaskBlock as _;
-        if isolated("blocks::work_disposal::tests::a_closed_preserved_item_is_disposed_of_by_its_cancellation").await { return; }
-        let (_dir, project, registry, ledger, mut item) = fixture().await;
+        let (_dir, shell, project, registry, ledger, mut item) = fixture().await;
         let path = Path::new(&project.path);
-        commit_on(path, "foundry-task/preserved", "main", "unfinished").await;
-        git(path, &["push", "-q", "origin", "foundry-task/preserved"]).await.unwrap();
-        let worktree = foundry_worktree(&ledger, path, "foundry-task/preserved").await;
+        commit_on(&*shell, path, "foundry-task/preserved", "main", "unfinished").await;
+        git(&*shell, path, &["push", "-q", "origin", "foundry-task/preserved"])
+            .await
+            .unwrap();
+        let worktree = foundry_worktree(&*shell, &ledger, path, "foundry-task/preserved").await;
         item.state = WorkItemState::Preserved;
         item.disposition = Some(WorkDisposition {
             task_branch: Some("foundry-task/preserved".into()),
@@ -1437,7 +1508,8 @@ mod tests {
             Arc::clone(&registry),
             ledger.clone(),
             worktrees_root(&ledger),
-        );
+        )
+        .with_shell(shell.clone());
         let trigger = super::super::work_ledger::work_item_event(
             foundry_sdk::event::EventType::WorkItemCancelled,
             &foundry_sdk::event::Event::new(
@@ -1453,8 +1525,8 @@ mod tests {
 
         assert!(result.success);
         assert!(!worktree.present());
-        assert!(!local(path, "foundry-task/preserved").await);
-        assert!(!on_origin(path, "foundry-task/preserved").await);
+        assert!(!local(&*shell, path, "foundry-task/preserved").await);
+        assert!(!on_origin(&*shell, path, "foundry-task/preserved").await);
         assert_eq!(result.events.len(), 1);
         let event = &result.events[0];
         assert_eq!(event.event_type, foundry_sdk::event::EventType::WorkItemDisposed);

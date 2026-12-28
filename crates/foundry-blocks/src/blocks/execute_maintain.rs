@@ -156,7 +156,7 @@ mod tests {
     use foundry_sdk::task_block::TaskBlock;
     use foundry_sdk::throttle::Throttle;
 
-    use crate::gateway::fakes::FakeAgentGateway;
+    use crate::gateway::fakes::{FakeAgentGateway, FakeShellGateway, exited, printed};
     use crate::gateway::{AgentAccess, ModelTier, ReasoningEffort};
 
     use super::super::test_helpers;
@@ -216,7 +216,7 @@ mod tests {
             dir.path().to_str().unwrap(),
             "rust-craftsperson",
         ));
-        let block = ExecuteMaintain::new(agent.clone(), registry);
+        let block = ExecuteMaintain::with_gateways(agent.clone(), registry, not_a_git_checkout());
         let trigger = test_event!(EventType::DependencyUpdatesClassified, "my-project", {
             "project": "my-project",
             "phase": "before", "classification": {}, "brief": {"policy": "minor", "policy_set": false}, "workflow": "maintain",
@@ -250,7 +250,7 @@ mod tests {
             dir.path().to_str().unwrap(),
             "rust-craftsperson",
         ));
-        let block = ExecuteMaintain::new(agent, registry);
+        let block = ExecuteMaintain::with_gateways(agent, registry, not_a_git_checkout());
         let trigger = test_event!(EventType::DependencyUpdatesClassified, "my-project", {
             "project": "my-project",
             "phase": "before", "classification": {}, "brief": {"policy": "minor", "policy_set": false}, "workflow": "maintain",
@@ -281,7 +281,7 @@ mod tests {
             dir.path().to_str().unwrap(),
             "rust-craftsperson",
         ));
-        let block = ExecuteMaintain::new(agent.clone(), registry);
+        let block = ExecuteMaintain::with_gateways(agent.clone(), registry, not_a_git_checkout());
         let trigger = test_event!(EventType::DependencyUpdatesClassified, "my-project", {
             "project": "my-project",
             "phase": "before", "classification": {}, "brief": {"policy": "minor", "policy_set": false}, "workflow": "maintain",
@@ -335,7 +335,7 @@ mod tests {
             dir.path().to_str().unwrap(),
             "rust-craftsperson",
         ));
-        let block = ExecuteMaintain::new(agent, registry);
+        let block = ExecuteMaintain::with_gateways(agent, registry, not_a_git_checkout());
         let trigger = test_event!(EventType::DependencyUpdatesClassified, "my-project", {
             "project": "my-project",
             "phase": "before", "classification": {}, "brief": {"policy": "minor", "policy_set": false}, "workflow": "maintain",
@@ -353,7 +353,7 @@ mod tests {
             dir.path().to_str().unwrap(),
             "rust-craftsperson",
         ));
-        let block = ExecuteMaintain::new(agent, registry);
+        let block = ExecuteMaintain::with_gateways(agent, registry, not_a_git_checkout());
         let trigger = Event::new(
             EventType::DependencyUpdatesClassified,
             "my-project".to_string(),
@@ -416,7 +416,6 @@ mod tests {
 
     #[tokio::test]
     async fn detects_changes_when_tree_dirty() {
-        use crate::gateway::fakes::FakeShellGateway;
         use crate::shell::CommandResult;
 
         let dir = foundry_sdk::test_support::MemoryDir::new();
@@ -464,8 +463,6 @@ mod tests {
 
     #[tokio::test]
     async fn reports_no_changes_when_tree_clean() {
-        use crate::gateway::fakes::FakeShellGateway;
-
         let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success();
         let registry = test_helpers::registry_with_entry(test_helpers::project_entry_with_agent(
@@ -485,8 +482,6 @@ mod tests {
 
     #[tokio::test]
     async fn maintain_clean_tree_remains_success() {
-        use crate::gateway::fakes::FakeShellGateway;
-
         // Maintain workflow must NOT apply the iterate override — clean tree stays success.
         let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success();
@@ -511,8 +506,6 @@ mod tests {
 
     #[tokio::test]
     async fn tolerates_git_status_failure() {
-        use crate::gateway::fakes::FakeShellGateway;
-
         let dir = foundry_sdk::test_support::MemoryDir::new();
         let agent = FakeAgentGateway::success_with("Dependencies updated");
         let registry = test_helpers::registry_with_entry(test_helpers::project_entry_with_agent(
@@ -532,36 +525,45 @@ mod tests {
 
     // --- branch drift after the agent ---
 
-    fn git(dir: &std::path::Path, args: &[&str]) -> String {
-        let out = std::process::Command::new("git").current_dir(dir).args(args).output().unwrap();
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    /// A project directory that is no Git checkout: every command fails.
+    fn not_a_git_checkout() -> Arc<FakeShellGateway> {
+        FakeShellGateway::failure("fatal: not a git repository")
     }
 
-    fn commit(dir: &std::path::Path, file: &str, message: &str) {
-        foundry_sdk::files::write(dir.join(file), message).unwrap();
-        git(dir, &["add", "-A"]);
-        git(dir, &["commit", "-q", "-m", message]);
+    /// Git in a checkout with no origin that the agent left on its own
+    /// branch, with one commit there. `main_moved` gives `main` a commit that
+    /// branch lacks.
+    fn left_on_agent_branch(main_moved: bool) -> Arc<FakeShellGateway> {
+        FakeShellGateway::answering(move |call| {
+            Ok(match call.args().as_slice() {
+                ["rev-parse", "HEAD"] => printed("agent1\n"),
+                ["rev-parse", "--abbrev-ref", "HEAD"] => printed("chore/dependency-update\n"),
+                ["merge-base", "--is-ancestor", "main", "HEAD"] => {
+                    exited(i32::from(main_moved), "")
+                }
+                ["branch", "-f", "main", "HEAD"]
+                | ["checkout", "main"]
+                | ["branch", "-d", "chore/dependency-update"]
+                | ["diff", "-U0", "--no-color", "agent1"]
+                | ["ls-files", "--others", "--exclude-standard", "-z"]
+                | ["diff", "--name-only", "agent1"] => printed(""),
+                ["rev-parse", "--verify", "-q", "refs/remotes/origin/main"] => exited(1, ""),
+                ["fetch", "-q", "origin", "main"] => {
+                    exited(128, "fatal: 'origin' does not appear to be a git repository\n")
+                }
+                other => panic!("unexpected git {other:?}"),
+            })
+        })
     }
 
-    /// A repo whose checkout the "agent" left on its own branch.
-    fn repo_left_on_agent_branch(main_moves: bool) -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
-        git(dir.path(), &["init", "-q", "-b", "main"]);
-        git(dir.path(), &["config", "user.email", "t@example.com"]);
-        git(dir.path(), &["config", "user.name", "T"]);
-        commit(dir.path(), "README.md", "init");
-        if main_moves {
-            git(dir.path(), &["checkout", "-q", "-b", "chore/dependency-update"]);
-            commit(dir.path(), "mix.lock", "agent");
-            git(dir.path(), &["checkout", "-q", "main"]);
-            commit(dir.path(), "other.txt", "main moved");
-            git(dir.path(), &["checkout", "-q", "chore/dependency-update"]);
-        } else {
-            git(dir.path(), &["checkout", "-q", "-b", "chore/dependency-update"]);
-            commit(dir.path(), "mix.lock", "agent");
-        }
-        dir
+    /// The commands that move a branch or the checkout.
+    fn moves(shell: &FakeShellGateway) -> Vec<String> {
+        shell
+            .invocations()
+            .iter()
+            .filter(|call| ["branch", "checkout"].contains(&call.args[0].as_str()))
+            .map(|call| call.args.join(" "))
+            .collect()
     }
 
     fn maintain_trigger() -> Event {
@@ -574,30 +576,38 @@ mod tests {
 
     #[tokio::test]
     async fn agent_branch_is_fast_forwarded_back_onto_the_configured_branch() {
-        let dir = repo_left_on_agent_branch(false);
         let registry = test_helpers::registry_with_entry(test_helpers::project_entry_with_agent(
             "my-project",
-            dir.path().to_str().unwrap(),
+            "/repo",
             "elixir-craftsperson",
         ));
-        let block = ExecuteMaintain::new(FakeAgentGateway::success(), registry);
+        let shell = left_on_agent_branch(false);
+        let block =
+            ExecuteMaintain::with_gateways(FakeAgentGateway::success(), registry, shell.clone());
 
         let result = block.execute(&maintain_trigger()).await.unwrap();
 
         assert!(result.success, "{}", result.summary);
-        assert_eq!(git(dir.path(), &["rev-parse", "--abbrev-ref", "HEAD"]), "main");
-        assert_eq!(git(dir.path(), &["branch", "--format=%(refname:short)"]), "main");
+        assert_eq!(
+            moves(&shell),
+            [
+                "branch -f main HEAD",
+                "checkout main",
+                "branch -d chore/dependency-update"
+            ]
+        );
     }
 
     #[tokio::test]
     async fn agent_branch_that_cannot_fast_forward_fails_the_run() {
-        let dir = repo_left_on_agent_branch(true);
         let registry = test_helpers::registry_with_entry(test_helpers::project_entry_with_agent(
             "my-project",
-            dir.path().to_str().unwrap(),
+            "/repo",
             "elixir-craftsperson",
         ));
-        let block = ExecuteMaintain::new(FakeAgentGateway::success(), registry);
+        let shell = left_on_agent_branch(true);
+        let block =
+            ExecuteMaintain::with_gateways(FakeAgentGateway::success(), registry, shell.clone());
 
         let result = block.execute(&maintain_trigger()).await.unwrap();
 
@@ -609,6 +619,7 @@ mod tests {
             "{}",
             result.summary
         );
+        assert!(moves(&shell).is_empty(), "left for a human");
     }
 
     // --- decide_maintain pure function tests ---
@@ -688,7 +699,7 @@ mod tests {
             dir.path().to_str().unwrap(),
             "elixir-craftsperson",
         ));
-        let block = ExecuteMaintain::new(agent.clone(), registry);
+        let block = ExecuteMaintain::with_gateways(agent.clone(), registry, not_a_git_checkout());
         let trigger = test_event!(EventType::DependencyUpdatesClassified, "my-project", {
             "project": "my-project",
             "phase": "before",

@@ -29,11 +29,15 @@ use std::path::Path;
 
 use anyhow::{Context as _, Result};
 use foundry_sdk::executive::{ANSWER_PREFIX, answer_key};
+use foundry_sdk::time::UtcDateTime;
 use foundry_sdk::work_item::{WorkItem, WorkItemState, WorkItemStore};
 use foundry_sdk::work_item_events::{WorkItemEventRecord, read_work_item_events};
 use foundry_sdk::work_source::{WorkSource, WorkSourceKind};
 
-use crate::daemon::{connect_daemon_required, status_to_anyhow};
+use crate::daemon::{
+    DaemonTransport, connect_daemon_online, connect_daemon_required, status_to_anyhow,
+};
+use crate::proto::foundry_client::FoundryClient;
 use crate::proto::{
     Campaign as ProtoCampaign, ExecutiveInvestigation, GetWorkItemRequest, ListCampaignsRequest,
     ListExecutiveInvestigationsRequest, ListWorkItemEventsRequest, ListWorkItemsRequest,
@@ -208,6 +212,15 @@ fn known_source_kinds() -> String {
     WorkSourceKind::ALL.iter().map(|kind| kind.tag()).collect::<Vec<_>>().join(", ")
 }
 
+/// Everything a list view renders, before the source filter's last cuts.
+struct Fetched {
+    items: Vec<ProtoWorkItem>,
+    campaigns: Vec<ProtoCampaign>,
+    initiatives: Vec<crate::proto::Initiative>,
+    /// `None` offline, where nobody can say.
+    decisions: Option<FetchedDecisions>,
+}
+
 /// List the ledger in `view`, optionally only the items from one source,
 /// beside the escalated campaigns the same source admits.
 pub async fn list(
@@ -219,36 +232,72 @@ pub async fn list(
     source: Option<&str>,
 ) -> Result<()> {
     let source = source.map(SourceFilter::parse).transpose()?;
-    let (items, campaigns, initiatives, decisions) = if offline {
-        let campaigns = if admits_campaigns(source.as_ref()) {
-            load_campaigns_offline(paths.campaigns, paths.events_dir)?
-        } else {
-            Vec::new()
-        };
-        (
-            load_offline_selected(paths.work_items, source.as_ref())?,
-            campaigns,
-            if admits_initiatives(source.as_ref()) {
-                crate::initiative_commands::list_offline(paths.campaigns)?
-            } else {
-                vec![]
-            },
-            None,
-        )
+    let source = source.as_ref();
+    let output = if offline {
+        list_offline(paths, view, json, source, UtcDateTime::now())?
     } else {
-        let (items, campaigns, initiatives, decisions) =
-            fetch_online(addr, view, source.as_ref()).await?;
-        let decisions = decisions.map(|records| select_decisions(records, &items, source.as_ref()));
-        (items, campaigns, initiatives, Some(decisions))
+        let hint = offline_hint(&list_suffix(view, source));
+        let mut client = connect_daemon_required(addr, &hint).await?;
+        list_with(&mut client, view, json, source, UtcDateTime::now()).await?
     };
-    let escalated = select_escalated(campaigns, source.as_ref());
+    print!("{output}");
+    Ok(())
+}
 
-    let initiatives = initiatives
+/// The daemon's ledger in `view`, as text.
+pub async fn list_with<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    view: View,
+    json: bool,
+    source: Option<&SourceFilter>,
+    now: UtcDateTime,
+) -> Result<String> {
+    Ok(list_text(fetch_list(client, source).await?, view, json, source, now))
+}
+
+/// The ledger, campaigns and event log on file in `view`, as text.
+pub fn list_offline(
+    paths: ListPaths<'_>,
+    view: View,
+    json: bool,
+    source: Option<&SourceFilter>,
+    now: UtcDateTime,
+) -> Result<String> {
+    let campaigns = if admits_campaigns(source) {
+        load_campaigns_offline(paths.campaigns, paths.events_dir)?
+    } else {
+        Vec::new()
+    };
+    let fetched = Fetched {
+        items: load_offline_selected(paths.work_items, source)?,
+        campaigns,
+        initiatives: if admits_initiatives(source) {
+            crate::initiative_commands::list_offline(paths.campaigns)?
+        } else {
+            vec![]
+        },
+        decisions: None,
+    };
+    Ok(list_text(fetched, view, json, source, now))
+}
+
+fn list_text(
+    fetched: Fetched,
+    view: View,
+    json: bool,
+    source: Option<&SourceFilter>,
+    now: UtcDateTime,
+) -> String {
+    let items = fetched.items;
+    let decisions = fetched
+        .decisions
+        .map(|answer| answer.map(|records| select_decisions(records, &items, source)));
+    let escalated = select_escalated(fetched.campaigns, source);
+    let initiatives = fetched
+        .initiatives
         .into_iter()
         .filter(|initiative| initiative.status == "escalated")
-        .filter(|initiative| {
-            source.as_ref().is_none_or(|filter| filter.reference == initiative.name)
-        })
+        .filter(|initiative| source.is_none_or(|filter| filter.reference == initiative.name))
         .collect::<Vec<_>>();
     let queue = Queue {
         items: &items,
@@ -259,10 +308,9 @@ pub async fn list(
             Some(Ok(records)) => Decisions::Known(records),
             Some(Err(why)) => Decisions::Unavailable(why),
         },
-        now: foundry_sdk::time::UtcDateTime::now(),
+        now,
     };
-    print!("{}", render_list(&queue, view, json));
-    Ok(())
+    render_list(&queue, view, json)
 }
 
 /// Read the campaign store directly, recovering pre-record escalation reasons
@@ -296,21 +344,10 @@ pub(crate) fn filter_by_source(
 /// Fetch the ledger records from the daemon, in the RPC's documented order,
 /// optionally selected by source, and the campaign inventory when the source
 /// can admit a campaign.
-async fn fetch_online(
-    addr: &str,
-    view: View,
+async fn fetch_list<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
     source: Option<&SourceFilter>,
-) -> Result<(
-    Vec<ProtoWorkItem>,
-    Vec<ProtoCampaign>,
-    Vec<crate::proto::Initiative>,
-    FetchedDecisions,
-)> {
-    let suffix = match source {
-        Some(filter) => format!("{} {}", view_suffix(view), filter.flag_text()),
-        None => view_suffix(view).to_string(),
-    };
-    let mut client = connect_daemon_required(addr, &offline_hint(suffix.trim())).await?;
+) -> Result<Fetched> {
     let response = client.list_work_items(list_request(source)).await.map_err(status_to_anyhow)?;
     let campaigns = if admits_campaigns(source) {
         client
@@ -343,7 +380,12 @@ async fn fetch_online(
             tonic::Code::Unimplemented => "this foundryd does not report them".to_string(),
             _ => status.message().to_string(),
         });
-    Ok((response.into_inner().items, campaigns, initiatives, decisions))
+    Ok(Fetched {
+        items: response.into_inner().items,
+        campaigns,
+        initiatives,
+        decisions: Some(decisions),
+    })
 }
 
 /// The `ListWorkItems` request selecting every project and state, and
@@ -368,18 +410,43 @@ pub async fn show(
     id: &str,
     json: bool,
 ) -> Result<()> {
-    let (item, events) = if offline {
-        load_one_offline(work_items_path, events_dir, id)?
+    let output = if offline {
+        show_offline(work_items_path, events_dir, id, json)?
     } else {
-        fetch_one_online(addr, id).await?
+        let hint = offline_hint(&format!("show {id}"));
+        show_with(&mut connect_daemon_required(addr, &hint).await?, id, json).await?
     };
-
-    if json {
-        print!("{}", render::queue::item_with_events_json(&item, &events));
-    } else {
-        print!("{}", render::queue::item_with_events_detail(&item, &events));
-    }
+    print!("{output}");
     Ok(())
+}
+
+/// The daemon's record of `id` and its events, as text.
+pub async fn show_with<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    id: &str,
+    json: bool,
+) -> Result<String> {
+    let (item, events) = fetch_one(client, id).await?;
+    Ok(item_text(&item, &events, json))
+}
+
+/// The record of `id` and its events on file, as text.
+pub fn show_offline(
+    work_items_path: &Path,
+    events_dir: &Path,
+    id: &str,
+    json: bool,
+) -> Result<String> {
+    let (item, events) = load_one_offline(work_items_path, events_dir, id)?;
+    Ok(item_text(&item, &events, json))
+}
+
+fn item_text(item: &ProtoWorkItem, events: &[ProtoWorkItemEvent], json: bool) -> String {
+    if json {
+        render::queue::item_with_events_json(item, events)
+    } else {
+        render::queue::item_with_events_detail(item, events)
+    }
 }
 
 /// Read one record and its events straight from the client-side files.
@@ -402,8 +469,8 @@ fn load_one_offline(
 
 /// Fetch one record and its events from the daemon, surfacing `NOT_FOUND` as
 /// the id-not-found error rather than as an empty record.
-async fn fetch_one_online(
-    addr: &str,
+async fn fetch_one<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
     id: &str,
 ) -> Result<(ProtoWorkItem, Vec<ProtoWorkItemEvent>)> {
     let not_found = |status: tonic::Status| {
@@ -413,7 +480,6 @@ async fn fetch_one_online(
             status_to_anyhow(status)
         }
     };
-    let mut client = connect_daemon_required(addr, &offline_hint(&format!("show {id}"))).await?;
     let response = client
         .get_work_item(GetWorkItemRequest { id: id.to_string() })
         .await
@@ -447,6 +513,15 @@ fn view_suffix(view: View) -> &'static str {
         View::Overview => "",
         View::Open => "open",
     }
+}
+
+/// The suffix a list view is invoked as, with its source filter.
+fn list_suffix(view: View, source: Option<&SourceFilter>) -> String {
+    let suffix = match source {
+        Some(filter) => format!("{} {}", view_suffix(view), filter.flag_text()),
+        None => view_suffix(view).to_string(),
+    };
+    suffix.trim().to_string()
 }
 
 /// Read the ledger file directly and put it in the order `ListWorkItems`
@@ -621,8 +696,19 @@ pub async fn cancel_item(
     origin: Option<&str>,
 ) -> Result<()> {
     anyhow::ensure!(!offline, "queue close/cancel require foundryd; --offline is not supported");
-    let mut client = crate::daemon::connect_daemon_online(addr).await?;
+    let mut client = connect_daemon_online(addr).await?;
     let operator_origin = crate::origin::local_operator_origin(origin);
+    print!("{}", cancel_with(&mut client, id, reason, operator_origin).await?);
+    Ok(())
+}
+
+/// Ask the daemon to close `id` for `reason`, or without one to cancel it.
+pub async fn cancel_with<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    id: &str,
+    reason: Option<&str>,
+    operator_origin: String,
+) -> Result<String> {
     let item = if let Some(reason) = reason {
         client
             .close_work_item(crate::proto::CloseWorkItemRequest {
@@ -646,8 +732,7 @@ pub async fn cancel_item(
             .item
     }
     .context("daemon returned no cancelled work item")?;
-    print!("{}", render::queue::cancellation_notice(&item));
-    Ok(())
+    Ok(render::queue::cancellation_notice(&item))
 }
 
 /// Answer the question `id` asks now. Daemon only; no offline path.
@@ -663,7 +748,20 @@ pub async fn answer(
     text: Option<&str>,
 ) -> Result<()> {
     anyhow::ensure!(!offline, "queue answer requires foundryd; --offline is not supported");
-    let mut client = crate::daemon::connect_daemon_online(addr).await?;
+    print!(
+        "{}",
+        answer_with(&mut connect_daemon_online(addr).await?, id, option, text).await?
+    );
+    Ok(())
+}
+
+/// Send the daemon the answer to the question `id` asks now.
+pub async fn answer_with<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    id: &str,
+    option: Option<&str>,
+    text: Option<&str>,
+) -> Result<String> {
     let asked = client
         .list_executive_investigations(ListExecutiveInvestigationsRequest {})
         .await
@@ -683,11 +781,7 @@ pub async fn answer(
         .into_inner()
         .investigation
         .context("daemon returned no receipt for the answer")?;
-    print!(
-        "{}",
-        render::stopped::answer_receipt(&asked, option.unwrap_or_default(), &receipt)
-    );
-    Ok(())
+    Ok(render::stopped::answer_receipt(&asked, option.unwrap_or_default(), &receipt))
 }
 
 /// The reply to the question `record` asks, or to the one it asked last when
@@ -750,13 +844,27 @@ pub async fn resume_item(
 ) -> Result<()> {
     anyhow::ensure!(!offline, "queue resume requires foundryd; --offline is not supported");
     let not_before = not_before
-        .map(|text| crate::commands::parse_not_before(text, foundry_sdk::time::UtcDateTime::now()))
+        .map(|text| crate::commands::parse_not_before(text, UtcDateTime::now()))
         .transpose()?;
-    let mut client = crate::daemon::connect_daemon_online(addr).await?;
+    let mut client = connect_daemon_online(addr).await?;
+    let operator_origin = crate::origin::local_operator_origin(origin);
+    let output = resume_with(&mut client, id, operator_origin, after, not_before).await?;
+    print!("{output}");
+    Ok(())
+}
+
+/// Ask the daemon to queue a continuation of `id`.
+pub async fn resume_with<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    id: &str,
+    operator_origin: String,
+    after: &[String],
+    not_before: Option<UtcDateTime>,
+) -> Result<String> {
     let item = client
         .resume_work_item(crate::proto::ResumeWorkItemRequest {
             id: id.to_string(),
-            operator_origin: crate::origin::local_operator_origin(origin),
+            operator_origin,
             depends_on: after.to_vec(),
             not_before: not_before.map_or_default(|at| at.to_rfc3339()),
         })
@@ -765,8 +873,7 @@ pub async fn resume_item(
         .into_inner()
         .item
         .context("daemon returned no resumed work item")?;
-    print!("{}", render::queue::item_detail(&item));
-    Ok(())
+    Ok(render::queue::item_detail(&item))
 }
 
 /// Take a queued item out of the scheduler's hands, or give it back
@@ -780,8 +887,19 @@ pub async fn hold_or_release_item(
     release: bool,
 ) -> Result<()> {
     anyhow::ensure!(!offline, "queue hold/release require foundryd; --offline is not supported");
-    let mut client = crate::daemon::connect_daemon_online(addr).await?;
+    let mut client = connect_daemon_online(addr).await?;
     let operator_origin = crate::origin::local_operator_origin(origin);
+    print!("{}", hold_or_release_with(&mut client, id, operator_origin, release).await?);
+    Ok(())
+}
+
+/// Ask the daemon to hold `id`, or to `release` it.
+pub async fn hold_or_release_with<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    id: &str,
+    operator_origin: String,
+    release: bool,
+) -> Result<String> {
     let item = if release {
         client
             .release_work_item(crate::proto::ReleaseWorkItemRequest {
@@ -804,8 +922,7 @@ pub async fn hold_or_release_item(
             .item
     }
     .context("daemon returned no work item")?;
-    print!("{}", render::queue::transition_notice(&item));
-    Ok(())
+    Ok(render::queue::transition_notice(&item))
 }
 
 /// Run the canonical reconciler on the daemon and print its invocation-specific report.
@@ -814,14 +931,24 @@ pub async fn reconcile(addr: &str, offline: bool, prune_branches: bool) -> Resul
         !offline,
         "foundry queue reconcile requires the daemon; --offline is not supported"
     );
-    let mut client = crate::daemon::connect_daemon_online(addr).await?;
+    print!(
+        "{}",
+        reconcile_with(&mut connect_daemon_online(addr).await?, prune_branches).await?
+    );
+    Ok(())
+}
+
+/// Ask the daemon to reconcile now; the answer is its report.
+pub async fn reconcile_with<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    prune_branches: bool,
+) -> Result<String> {
     let response = client
         .reconcile_work(crate::proto::ReconcileWorkRequest { prune_branches })
         .await
         .map_err(status_to_anyhow)?
         .into_inner();
-    print!("{}", response.markdown);
-    Ok(())
+    Ok(response.markdown)
 }
 
 #[cfg(test)]

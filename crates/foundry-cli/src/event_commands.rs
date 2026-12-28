@@ -5,7 +5,8 @@ use anyhow::Result;
 use foundry_sdk::trace::{ProcessResult, TraceIndex};
 
 use crate::commands::parse_traceparent_from_env;
-use crate::daemon::{connect_daemon_online, connect_daemon_required};
+use crate::daemon::{DaemonTransport, connect_daemon_online, connect_daemon_required};
+use crate::proto::foundry_client::FoundryClient;
 use crate::proto::{
     EmitRequest, HistoryRequest, HistoryTrace, SpanRequest, StatusRequest, TraceRequest,
     TraceResponse, WatchRequest, WorkflowStatus,
@@ -38,12 +39,23 @@ pub async fn emit(
         source: None,
     };
 
+    emit_with(&mut client, request, wait, &mut |text| print!("{text}")).await
+}
+
+/// Emit `request` through the daemon behind `client`; with `wait`, poll until
+/// its trace is there and give that to `out` too.
+pub async fn emit_with<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    request: EmitRequest,
+    wait: bool,
+    out: &mut dyn FnMut(&str),
+) -> Result<()> {
     let response = client.emit(request).await?.into_inner();
 
-    println!("Event emitted: {}", response.event_id);
+    out(&format!("Event emitted: {}\n", response.event_id));
 
     if wait {
-        println!("Waiting for processing to complete...");
+        out("Waiting for processing to complete...\n");
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             let trace_req = TraceRequest {
@@ -51,11 +63,8 @@ pub async fn emit(
             };
             let trace_resp = client.trace(trace_req).await?.into_inner();
             if trace_resp.found {
-                print!("{}", render::event::flat_trace(&trace_resp, false));
-                let block_sum: u64 =
-                    trace_resp.block_executions.iter().map(|b| b.duration_ms).sum();
-                println!("---");
-                println!("Total: {}ms (blocks: {}ms)", trace_resp.total_duration_ms, block_sum);
+                out(&render::event::flat_trace(&trace_resp, false));
+                out(&total_line(&trace_resp));
                 break;
             }
         }
@@ -64,9 +73,24 @@ pub async fn emit(
     Ok(())
 }
 
+/// The rule and the durations that close a rendered trace.
+fn total_line(trace: &TraceResponse) -> String {
+    let block_sum: u64 = trace.block_executions.iter().map(|b| b.duration_ms).sum();
+    format!("---\nTotal: {}ms (blocks: {block_sum}ms)\n", trace.total_duration_ms)
+}
+
 pub async fn status(addr: &str, workflow_id: Option<String>, span: Option<String>) -> Result<()> {
     let mut client = connect_daemon_online(addr).await?;
+    print!("{}", status_with(&mut client, workflow_id, span).await?);
+    Ok(())
+}
 
+/// The active workflows the daemon behind `client` reports.
+pub async fn status_with<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    workflow_id: Option<String>,
+    span: Option<String>,
+) -> Result<String> {
     // If `--span` is set, resolve it to a trace_id first so we can filter the
     // Status response.
     let target_trace_id: Option<String> = if let Some(span_id) = span.as_ref() {
@@ -77,8 +101,7 @@ pub async fn status(addr: &str, workflow_id: Option<String>, span: Option<String
             .await?
             .into_inner();
         if !span_response.found {
-            println!("No span found with id: {span_id}");
-            return Ok(());
+            return Ok(format!("No span found with id: {span_id}\n"));
         }
         if span_response.trace_id.is_empty() {
             span_response.events.first().map(|event| event.trace_id.clone())
@@ -98,13 +121,11 @@ pub async fn status(addr: &str, workflow_id: Option<String>, span: Option<String
     let workflows: Vec<WorkflowStatus> =
         filter_workflows_by_trace(response.workflows, target_trace_id.as_deref());
 
-    if workflows.is_empty() {
-        println!("{}", render::event::no_workflows_message(target_trace_id.as_deref()));
+    Ok(if workflows.is_empty() {
+        format!("{}\n", render::event::no_workflows_message(target_trace_id.as_deref()))
     } else {
-        print!("{}", render::event::workflow_status_block(&workflows));
-    }
-
-    Ok(())
+        render::event::workflow_status_block(&workflows)
+    })
 }
 
 /// Filter workflows by `trace_id`, returning all when `target` is `None`.
@@ -120,7 +141,16 @@ fn filter_workflows_by_trace(
 
 pub async fn watch(addr: &str, project: Option<String>) -> Result<()> {
     let mut client = connect_daemon_online(addr).await?;
+    watch_with(&mut client, project, &mut |text| print!("{text}")).await
+}
 
+/// Give `out` each event the daemon behind `client` broadcasts, as it arrives,
+/// until the stream ends.
+pub async fn watch_with<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    project: Option<String>,
+    out: &mut dyn FnMut(&str),
+) -> Result<()> {
     let request = WatchRequest {
         project: project.unwrap_or_default(),
     };
@@ -128,7 +158,7 @@ pub async fn watch(addr: &str, project: Option<String>) -> Result<()> {
     let mut stream = client.watch(request).await?.into_inner();
 
     while let Some(event) = stream.message().await? {
-        print!("{}", render::event::watch_line(&event));
+        out(&render::event::watch_line(&event));
     }
 
     Ok(())
@@ -136,7 +166,28 @@ pub async fn watch(addr: &str, project: Option<String>) -> Result<()> {
 
 pub async fn trace(addr: &str, event_id: &str, verbose: bool, flat: bool) -> Result<()> {
     let mut client = connect_daemon_online(addr).await?;
+    let shown = trace_with(&mut client, event_id, verbose, flat).await?;
+    if let Some(note) = shown.note {
+        eprintln!("{note}");
+    }
+    print!("{}", shown.text);
+    Ok(())
+}
 
+/// A rendered trace, and what stderr should say about how it was rendered.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ShownTrace {
+    pub text: String,
+    pub note: Option<&'static str>,
+}
+
+/// The trace the daemon behind `client` holds for `event_id`.
+pub async fn trace_with<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    event_id: &str,
+    verbose: bool,
+    flat: bool,
+) -> Result<ShownTrace> {
     let request = TraceRequest {
         event_id: event_id.to_string(),
     };
@@ -144,43 +195,37 @@ pub async fn trace(addr: &str, event_id: &str, verbose: bool, flat: bool) -> Res
     let response = client.trace(request).await?.into_inner();
 
     if !response.found {
-        println!("No trace found for {event_id} (expired or unknown).");
-        return Ok(());
+        return Ok(ShownTrace {
+            text: format!("No trace found for {event_id} (expired or unknown).\n"),
+            note: None,
+        });
     }
 
     // Legacy fallback: pre-OTel traces have no span_id on any event.
     let legacy = is_legacy_trace_response(&response);
 
-    if flat || legacy {
-        if legacy && !flat {
-            eprintln!("(legacy trace: rendering flat)");
-        }
-        print!("{}", render::event::flat_trace(&response, verbose));
+    let mut text = if flat || legacy {
+        render::event::flat_trace(&response, verbose)
     } else {
         let forest = crate::render::trace_tree::build_forest(
             response.events.clone(),
             response.block_executions.clone(),
         );
-        let mut out = String::new();
-        crate::render::trace_tree::render(&forest, &mut out);
-        print!("{out}");
-    }
+        let mut tree = String::new();
+        crate::render::trace_tree::render(&forest, &mut tree);
+        tree
+    };
+    text.push_str(&total_line(&response));
 
-    let block_sum: u64 = response.block_executions.iter().map(|b| b.duration_ms).sum();
-    println!("---");
-    println!("Total: {}ms (blocks: {}ms)", response.total_duration_ms, block_sum);
-
-    Ok(())
+    Ok(ShownTrace {
+        text,
+        note: (legacy && !flat).then_some("(legacy trace: rendering flat)"),
+    })
 }
 
 /// Returns `true` when no event in the response carries a `span_id`.
 fn is_legacy_trace_response(response: &TraceResponse) -> bool {
     !response.events.is_empty() && response.events.iter().all(|e| e.span_id.is_empty())
-}
-
-/// Render a flat trace — used by `workflow_commands` after a workflow run.
-pub(crate) fn render_trace(response: &TraceResponse, verbose: bool) {
-    print!("{}", render::event::flat_trace(response, verbose));
 }
 
 /// Read all trace index entries from a single date directory.
@@ -251,12 +296,24 @@ pub async fn history(
     date: Option<&str>,
     project: Option<&str>,
 ) -> Result<()> {
-    if offline {
-        history_offline(date, project);
-        return Ok(());
-    }
+    let text = if offline {
+        let today = foundry_sdk::time::UtcDateTime::now().date();
+        history_offline(&foundry_sdk::paths::traces_dir(), date, project, today)
+    } else {
+        let hint = history_offline_hint(date, project);
+        let mut client = connect_daemon_required(addr, &hint).await?;
+        history_with(&mut client, date, project).await?
+    };
+    print!("{text}");
+    Ok(())
+}
 
-    let mut client = connect_daemon_required(addr, &history_offline_hint(date, project)).await?;
+/// The recorded traces the daemon behind `client` lists.
+pub async fn history_with<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    date: Option<&str>,
+    project: Option<&str>,
+) -> Result<String> {
     let response = client
         .history(HistoryRequest {
             date: date.unwrap_or_default().to_string(),
@@ -266,24 +323,27 @@ pub async fn history(
         .await?
         .into_inner();
 
-    render_history_days(
+    Ok(history_text(
         date,
         response.days.into_iter().map(|day| {
             (day.date, day.traces.into_iter().map(trace_index_from_proto).collect::<Vec<_>>())
         }),
-    );
-    Ok(())
+    ))
 }
 
-fn history_offline(date: Option<&str>, project: Option<&str>) {
-    let base_dir = foundry_sdk::paths::traces_dir();
-
+/// The recorded traces under `base_dir`: those of `date`, or of the seven days
+/// up to `today`.
+pub fn history_offline(
+    base_dir: &Path,
+    date: Option<&str>,
+    project: Option<&str>,
+    today: jiff::civil::Date,
+) -> String {
     if let Some(date_str) = date {
         let dir = base_dir.join(date_str);
         let indices = read_index_from_dir(&dir, project);
-        render_history_days(Some(date_str), std::iter::once((date_str.to_string(), indices)));
+        history_text(Some(date_str), std::iter::once((date_str.to_string(), indices)))
     } else {
-        let today = foundry_sdk::time::UtcDateTime::now().date();
         let mut days = Vec::new();
         for offset in 0..7_i64 {
             let day = today - jiff::Span::new().days(offset);
@@ -292,30 +352,28 @@ fn history_offline(date: Option<&str>, project: Option<&str>) {
             let indices = read_index_from_dir(&dir, project);
             days.push((date_str, indices));
         }
-        render_history_days(None, days);
+        history_text(None, days)
     }
 }
 
-fn render_history_days<I>(requested_date: Option<&str>, days: I)
+fn history_text<I>(requested_date: Option<&str>, days: I) -> String
 where
     I: IntoIterator<Item = (String, Vec<TraceIndex>)>,
 {
-    let mut found_any = false;
+    let mut text = String::new();
     for (date, indices) in days {
         if indices.is_empty() {
             continue;
         }
-        print!("{}", render::event::trace_table(&date, &indices));
-        found_any = true;
+        text.push_str(&render::event::trace_table(&date, &indices));
     }
-
-    if !found_any {
-        if let Some(date) = requested_date {
-            println!("No traces found for {date}.");
-        } else {
-            println!("No traces found in the last 7 days.");
-        }
+    if text.is_empty() {
+        text = match requested_date {
+            Some(date) => format!("No traces found for {date}.\n"),
+            None => "No traces found in the last 7 days.\n".to_string(),
+        };
     }
+    text
 }
 
 fn history_offline_hint(date: Option<&str>, project: Option<&str>) -> String {

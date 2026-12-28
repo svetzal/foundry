@@ -14,7 +14,9 @@ use foundry_sdk::pacing::{self, LaneSelection, PacingPaths, PauseState, Snapshot
 use foundry_sdk::registry::Registry;
 use foundry_sdk::work_item::WorkItemStore;
 
-use crate::daemon::{connect_daemon_online, connect_daemon_required, status_to_anyhow};
+use crate::daemon::{
+    DaemonTransport, connect_daemon_online, connect_daemon_required, status_to_anyhow,
+};
 use crate::proto::{
     GetPacingRequest, PacingItem, PacingStatus, PausePacingRequest, ResumePacingRequest,
     WatchRequest, foundry_client::FoundryClient,
@@ -23,25 +25,48 @@ use crate::render;
 
 /// Show the stage: online through `GetPacing`, offline from the files.
 pub async fn show(addr: &str, offline: bool, json: bool) -> Result<()> {
-    let status = if offline {
-        load_offline(
+    let text = if offline {
+        show_offline(
             &foundry_sdk::paths::work_items_path(),
             &PacingPaths::from_env(),
             &foundry_sdk::paths::registry_path(),
+            json,
         )?
     } else {
-        fetch_online(addr).await?
+        let mut client = connect_daemon_required(addr, "foundry pacing show --offline").await?;
+        show_with(&mut client, json).await?
     };
-    if json {
-        print!("{}", render::pacing::show_json(&status));
-    } else {
-        print!("{}", render::pacing::show(&status));
-    }
+    print!("{text}");
     Ok(())
 }
 
-async fn fetch_online(addr: &str) -> Result<PacingStatus> {
-    let mut client = connect_daemon_required(addr, "foundry pacing show --offline").await?;
+/// The stage as the daemon behind `client` reports it.
+pub async fn show_with<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    json: bool,
+) -> Result<String> {
+    Ok(show_text(&fetch(client).await?, json))
+}
+
+/// The stage as the client-side files record it.
+pub fn show_offline(
+    work_items_path: &std::path::Path,
+    pacing: &PacingPaths,
+    registry_path: &std::path::Path,
+    json: bool,
+) -> Result<String> {
+    Ok(show_text(&load_offline(work_items_path, pacing, registry_path)?, json))
+}
+
+fn show_text(status: &PacingStatus, json: bool) -> String {
+    if json {
+        render::pacing::show_json(status)
+    } else {
+        render::pacing::show(status)
+    }
+}
+
+async fn fetch<T: DaemonTransport>(client: &mut FoundryClient<T>) -> Result<PacingStatus> {
     client
         .get_pacing(GetPacingRequest {})
         .await
@@ -115,7 +140,7 @@ fn snapshot_to_proto(snapshot: &Snapshot) -> PacingStatus {
 
 /// The lanes a `--lane` value names, validated here so a typo is refused
 /// before the daemon is asked.
-fn lanes_for(lane: &str) -> Result<Vec<String>> {
+pub fn lanes_for(lane: &str) -> Result<Vec<String>> {
     let selection = LaneSelection::parse(lane.trim()).with_context(|| {
         format!("--lane takes interactive, campaign, maintenance or all; got '{lane}'")
     })?;
@@ -127,20 +152,30 @@ pub async fn pause(addr: &str, offline: bool, lane: &str, origin: Option<&str>) 
     anyhow::ensure!(!offline, "pacing pause requires foundryd; --offline is not supported");
     let lanes = lanes_for(lane)?;
     let mut client = connect_daemon_online(addr).await?;
-    let status = pause_lanes(&mut client, lanes, origin).await?;
-    print!("{}", render::pacing::lanes_notice("paused", &status));
+    let origin = crate::origin::local_operator_origin(origin);
+    print!("{}", pause_with(&mut client, lanes, origin).await?);
     Ok(())
 }
 
-async fn pause_lanes(
-    client: &mut FoundryClient<tonic::transport::Channel>,
+/// Pause `lanes` through the daemon behind `client`.
+pub async fn pause_with<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
     lanes: Vec<String>,
-    origin: Option<&str>,
+    operator_origin: String,
+) -> Result<String> {
+    let status = pause_lanes(client, lanes, operator_origin).await?;
+    Ok(render::pacing::lanes_notice("paused", &status))
+}
+
+async fn pause_lanes<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    lanes: Vec<String>,
+    operator_origin: String,
 ) -> Result<PacingStatus> {
     client
         .pause_pacing(PausePacingRequest {
             lanes,
-            operator_origin: crate::origin::local_operator_origin(origin),
+            operator_origin,
         })
         .await
         .map_err(status_to_anyhow)?
@@ -154,18 +189,28 @@ pub async fn resume(addr: &str, offline: bool, lane: &str, origin: Option<&str>)
     anyhow::ensure!(!offline, "pacing resume requires foundryd; --offline is not supported");
     let lanes = lanes_for(lane)?;
     let mut client = connect_daemon_online(addr).await?;
+    let origin = crate::origin::local_operator_origin(origin);
+    print!("{}", resume_with(&mut client, lanes, origin).await?);
+    Ok(())
+}
+
+/// Resume `lanes` through the daemon behind `client`.
+pub async fn resume_with<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    lanes: Vec<String>,
+    operator_origin: String,
+) -> Result<String> {
     let status = client
         .resume_pacing(ResumePacingRequest {
             lanes,
-            operator_origin: crate::origin::local_operator_origin(origin),
+            operator_origin,
         })
         .await
         .map_err(status_to_anyhow)?
         .into_inner()
         .pacing
         .context("daemon returned no pacing status")?;
-    print!("{}", render::pacing::lanes_notice("resumed", &status));
-    Ok(())
+    Ok(render::pacing::lanes_notice("resumed", &status))
 }
 
 /// What `drain` still waits on: the running items by id, kept current from
@@ -235,49 +280,64 @@ pub async fn drain(
         .transpose()?
         .map(|wait| tokio::time::Instant::now() + wait);
 
+    let mut client = connect_daemon_online(addr).await?;
+    let origin = crate::origin::local_operator_origin(origin);
+    let idle = drain_with(&mut client, deadline, origin, &mut |text| print!("{text}")).await?;
+    if !idle {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// Drain through the daemon behind `client`, giving `out` each piece of text
+/// as it happens. `true` once nothing runs, `false` if `deadline` came first.
+pub async fn drain_with<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    deadline: Option<tokio::time::Instant>,
+    operator_origin: String,
+    out: &mut dyn FnMut(&str),
+) -> Result<bool> {
     // Subscribe before pausing so no settlement slips between the list and
     // the stream.
-    let mut watch_client = connect_daemon_online(addr).await?;
-    let mut stream = watch_client
+    let mut stream = client
         .watch(WatchRequest {
             project: String::new(),
         })
         .await
         .map_err(status_to_anyhow)?
         .into_inner();
-    let mut client = connect_daemon_online(addr).await?;
-    let status = pause_lanes(&mut client, lanes_for("all")?, origin).await?;
-    print!("{}", render::pacing::lanes_notice("paused every lane", &status));
+    let status = pause_lanes(client, lanes_for("all")?, operator_origin).await?;
+    out(&render::pacing::lanes_notice("paused every lane", &status));
     let mut drain = Drain::new(&status.running_items);
     if drain.is_idle() {
-        println!("idle: nothing is running");
-        return Ok(());
+        out("idle: nothing is running\n");
+        return Ok(true);
     }
-    println!("waiting for {} running item(s) to settle", drain.remaining().len());
+    out(&format!("waiting for {} running item(s) to settle\n", drain.remaining().len()));
 
     while !drain.is_idle() {
         if deadline.is_some_and(|deadline| deadline <= tokio::time::Instant::now()) {
-            let fresh = fetch_online(addr).await?;
+            let fresh = fetch(client).await?;
             drain.reconcile(&fresh.running_items);
             if drain.is_idle() {
                 break;
             }
-            print!("{}", render::pacing::still_running(&drain.remaining()));
-            std::process::exit(1);
+            out(&render::pacing::still_running(&drain.remaining()));
+            return Ok(false);
         }
         // Typed settlement can precede cleanup without another settlement fact.
         // Poll occupancy as well as consuming the event stream.
         let Ok(message) =
             tokio::time::timeout(std::time::Duration::from_secs(1), stream.message()).await
         else {
-            let fresh = fetch_online(addr).await?;
+            let fresh = fetch(client).await?;
             drain.reconcile(&fresh.running_items);
             continue;
         };
         let Some(event) = message.map_err(status_to_anyhow)? else {
             // The stream closed under us; the daemon is the authority on
             // what still runs.
-            let fresh = fetch_online(addr).await?;
+            let fresh = fetch(client).await?;
             drain.reconcile(&fresh.running_items);
             if !drain.is_idle() {
                 anyhow::bail!("the watch stream closed with items still running");
@@ -285,14 +345,14 @@ pub async fn drain(
             break;
         };
         if let Some(line) = drain.observe(&event.event_type, &event.payload_json) {
-            print!("{line}");
+            out(&line);
             // A task verdict may precede cleanup; only admission owns capacity.
-            let fresh = fetch_online(addr).await?;
+            let fresh = fetch(client).await?;
             drain.reconcile(&fresh.running_items);
         }
     }
-    println!("idle: nothing is running");
-    Ok(())
+    out("idle: nothing is running\n");
+    Ok(true)
 }
 
 #[cfg(test)]

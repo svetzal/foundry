@@ -1,7 +1,8 @@
 //! Operational rechecks always go through the daemon; no owner decision is recorded.
 use crate::{
-    daemon::{connect_daemon_required, status_to_anyhow},
-    proto, render,
+    daemon::{DaemonTransport, connect_daemon_required, status_to_anyhow},
+    proto::{self, foundry_client::FoundryClient},
+    render,
 };
 use anyhow::{Context, Result};
 
@@ -28,6 +29,18 @@ pub async fn recover(
         Scope::Initiative => "foundry initiative show <name> --offline",
     };
     let mut client = connect_daemon_required(addr, inspection).await?;
+    recover_with(&mut client, scope, name, recovery_id, evidence, as_json).await
+}
+
+/// Ask the daemon behind `client` to reassess a blocker from new evidence.
+pub async fn recover_with<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    scope: Scope,
+    name: &str,
+    recovery_id: &str,
+    evidence: Vec<String>,
+    as_json: bool,
+) -> Result<String> {
     let request = proto::RecoverRequest {
         name: name.into(),
         recovery_id: recovery_id.into(),

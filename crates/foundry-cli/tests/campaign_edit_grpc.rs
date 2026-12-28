@@ -1,52 +1,28 @@
-//! Integration tests for `foundry campaign add` probe output and
-//! `foundry campaign edit` via the gRPC online path. The daemon runs done
-//! gates through a fake shell, so no process starts.
+//! `foundry campaign add` probe output and `foundry campaign edit` against the
+//! real service, in process. The daemon runs done gates through a fake shell.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+mod support;
 
-use foundry_blocks::trace_writer::TraceWriter;
-use foundry_cli::campaign_commands::{add_and_render, edit_and_render};
-use foundry_engine::engine::Engine;
-use foundry_sdk::campaign::{CampaignStatus, CampaignStore};
+use std::sync::Arc;
+
+use foundry_cli::campaign_commands::{add_with, edit_with};
+use foundry_sdk::campaign::CampaignStatus;
 use foundry_sdk::gateway::fakes::FakeShellGateway;
 use foundry_sdk::registry::{ActionFlags, ProjectEntry, Registry, Stack};
 use foundry_sdk::sentinel::SentinelStore;
-use foundryd::{
-    proto::foundry_server::FoundryServer,
-    service::{FoundryService, RuntimeContext, StoreConfig},
-    trace_store::TraceStore,
-    workflow_tracker::WorkflowTracker,
-};
-use tempfile::{NamedTempFile, TempDir};
-use tokio::sync::{Notify, broadcast};
-use tokio_stream::wrappers::TcpListenerStream;
-use tonic::transport::Server;
+use support::{Daemon, home_with_campaigns};
 
-struct Daemon {
-    addr: String,
-    campaigns: NamedTempFile,
-    _traces: TempDir,
-}
-
-async fn start(repo_root: &std::path::Path, shell: Arc<FakeShellGateway>) -> Daemon {
-    let campaigns = NamedTempFile::new().expect("tempfile for campaigns");
-    let (event_tx, _rx) = broadcast::channel(64);
-    let engine = Arc::new(Engine::new().with_event_broadcaster(event_tx.clone()));
-    let traces = tempfile::tempdir().expect("tempdir for traces");
-    let trace_writer =
-        Arc::new(TraceWriter::new(traces.path().to_str().expect("trace dir must be UTF-8")));
-    let trace_store = Arc::new(TraceStore::with_trace_writer(
-        Duration::from_secs(60),
-        Arc::clone(&trace_writer),
-    ));
+/// A daemon with one registered project, whose done gates run on `shell`.
+fn daemon_with_gates(shell: Arc<FakeShellGateway>) -> Daemon {
+    let home = home_with_campaigns(vec![]);
+    foundry_sdk::files::create_dir(home.path().join("repo")).unwrap();
     let registry = Registry {
         version: 2,
         projects: vec![ProjectEntry {
             name: "test-project".to_string(),
-            path: repo_root.display().to_string(),
+            path: home.path().join("repo").display().to_string(),
             stack: Stack::Rust,
             agent: "codex".to_string(),
             repo: "test/project".to_string(),
@@ -61,49 +37,15 @@ async fn start(repo_root: &std::path::Path, shell: Arc<FakeShellGateway>) -> Dae
             update_policy: None,
         }],
     };
-    let ctx = RuntimeContext {
-        engine,
-        trace_store,
-        workflow_tracker: Arc::new(WorkflowTracker::new()),
-        trace_writer,
-        event_tx,
-        registry: Arc::new(RwLock::new(registry)),
-    };
-    let stores = StoreConfig {
-        work_items_path: std::path::PathBuf::new(),
-        events_dir: std::path::PathBuf::new(),
-        campaigns_path: campaigns.path().to_path_buf(),
-        registry_path: NamedTempFile::new().expect("registry").path().to_path_buf(),
-        sentinels: Arc::new(RwLock::new(SentinelStore::default_seed())),
-        sentinels_path: NamedTempFile::new().expect("sentinels").path().to_path_buf(),
-        scheduler_reload: Arc::new(Notify::new()),
-    };
-    let service = FoundryService::new(ctx, stores).with_shell(shell);
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind ephemeral port");
-    let port = listener.local_addr().expect("local addr").port();
-    let incoming = TcpListenerStream::new(listener);
-    tokio::spawn(async move {
-        Server::builder()
-            .add_service(FoundryServer::new(service))
-            .serve_with_incoming(incoming)
-            .await
-            .expect("gRPC server error");
-    });
-    tokio::task::yield_now().await;
-    Daemon {
-        addr: format!("http://127.0.0.1:{port}"),
-        campaigns,
-        _traces: traces,
-    }
+    Daemon::adjusted(home, registry, SentinelStore::default_seed(), vec![], |service| {
+        service.with_shell(shell)
+    })
 }
 
 /// The author sees the lexical gate's false positive in the add output, then
 /// corrects the gate with edit and sees the new probe, all before any cycle.
 #[tokio::test]
 async fn add_prints_trunk_gate_probes_and_edit_prints_the_new_ones() {
-    let repo_root = tempfile::tempdir().expect("repo tempdir");
-    let work = tempfile::tempdir().expect("work tempdir");
     let shell = FakeShellGateway::sequence(vec![
         foundry_blocks::shell::CommandResult {
             stdout: "README.md:12: no real network in tests".to_string(),
@@ -118,25 +60,16 @@ async fn add_prints_trunk_gate_probes_and_edit_prints_the_new_ones() {
             success: true,
         },
     ]);
-    let daemon = start(repo_root.path(), shell.clone()).await;
+    let mut daemon = daemon_with_gates(shell.clone());
 
-    let definition = work.path().join("campaign.json");
-    std::fs::write(
-        &definition,
-        serde_json::json!({
-            "name": "no-network",
-            "project": "test-project",
-            "mission": "Stub the network in tests",
-            "authorized_by": "owner",
-            "done_evidence": [{"kind": "gate", "command": "! rg -n network .", "required": true}]
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let unused_store = work.path().join("client-campaigns.json");
-    let unused_registry = work.path().join("client-registry.json");
-
-    let added = add_and_render(&unused_store, &unused_registry, &daemon.addr, false, &definition)
+    let definition = serde_json::json!({
+        "name": "no-network",
+        "project": "test-project",
+        "mission": "Stub the network in tests",
+        "authorized_by": "owner",
+        "done_evidence": [{"kind": "gate", "command": "! rg -n network .", "required": true}]
+    });
+    let added = add_with(&mut daemon.client, definition.to_string())
         .await
         .expect("add succeeds even though the gate fails");
     assert!(added.contains("Status:     staged"), "{added}");
@@ -147,18 +80,10 @@ async fn add_prints_trunk_gate_probes_and_edit_prints_the_new_ones() {
     );
     assert!(added.contains("      README.md:12: no real network in tests"), "{added}");
 
-    let replacement = work.path().join("gates.json");
-    std::fs::write(
-        &replacement,
-        r#"[{"kind":"gate","command":"! rg -n 'TcpListener::bind' src","required":true}]"#,
-    )
-    .unwrap();
-    let edited = edit_and_render(
-        &unused_store,
-        &daemon.addr,
-        false,
+    let edited = edit_with(
+        &mut daemon.client,
         "no-network",
-        &replacement,
+        r#"[{"kind":"gate","command":"! rg -n 'TcpStream::connect' src","required":true}]"#.into(),
         "the gate matched README text",
     )
     .await
@@ -173,32 +98,24 @@ async fn add_prints_trunk_gate_probes_and_edit_prints_the_new_ones() {
     );
     assert!(
         edited.contains(
-            "  campaign_done_1 [required] PASS (exit 0): ! rg -n 'TcpListener::bind' src"
+            "  campaign_done_1 [required] PASS (exit 0): ! rg -n 'TcpStream::connect' src"
         ),
         "{edited}"
     );
 
-    assert!(!unused_store.exists(), "the online path never writes a client-side store");
-    let stored = CampaignStore::load(daemon.campaigns.path()).unwrap();
-    assert_eq!(stored.find("no-network").unwrap().status, CampaignStatus::Staged);
+    assert_eq!(daemon.campaigns().find("no-network").unwrap().status, CampaignStatus::Staged);
     assert_eq!(shell.invocations().len(), 2);
 }
 
 /// A refused edit surfaces the daemon's reason.
 #[tokio::test]
 async fn edit_of_an_unknown_campaign_reports_not_found() {
-    let repo_root = tempfile::tempdir().expect("repo tempdir");
-    let work = tempfile::tempdir().expect("work tempdir");
-    let daemon = start(repo_root.path(), FakeShellGateway::success()).await;
-    let replacement = work.path().join("gates.json");
-    std::fs::write(&replacement, r#"[{"kind":"review","statement":"done"}]"#).unwrap();
+    let mut daemon = daemon_with_gates(FakeShellGateway::success());
 
-    let error = edit_and_render(
-        &work.path().join("client-campaigns.json"),
-        &daemon.addr,
-        false,
+    let error = edit_with(
+        &mut daemon.client,
         "missing",
-        &replacement,
+        r#"[{"kind":"review","statement":"done"}]"#.into(),
         "why",
     )
     .await

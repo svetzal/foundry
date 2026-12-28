@@ -1488,57 +1488,214 @@ mod tests {
         assert!(matches!(outcome, crate::gateway::AgentOutcome::Success { .. }));
     }
 
-    // --- real Git: the agent pushes before Foundry's checks ---
+    // --- the agent pushes before Foundry's checks ---
 
     mod direct_push {
-        use std::process::Command;
+        use std::fmt::Write as _;
+        use std::path::Path;
+        use std::sync::{Arc, Mutex};
 
         use foundry_sdk::payload::RunBase;
+        use foundry_sdk::task_block::TaskBlockResult;
+        use foundry_sdk::test_support::MemoryDir;
         use foundry_sdk::throttle::Throttle;
         use foundry_sdk::workflow::WorkflowType;
 
         use crate::blocks::push_guard::{capture_run_base, push_disabled_environment};
-        use crate::gateway::AgentOutcome;
-        use crate::gateway::fakes::FakeAgentGateway;
+        use crate::blocks::test_helpers::{ActingAgent, git_repo, project_entry};
+        use crate::gateway::fakes::{
+            FakeAgentGateway, FakeShellGateway, RecordingSleeper, exited, printed,
+        };
+        use crate::gateway::{AgentGateway, AgentOutcome, ShellGateway};
 
         use super::super::{ExecutionContext, execute_agent_block};
         use super::guard_maintain_run;
 
-        use crate::blocks::test_helpers::git_repo::{
-            CleanProcessShellGateway, Repo, commit, git, repo,
-        };
-
         const SUPPRESSION: &str =
             "[\n  {\"cve\": \"CVE-2026-64941\", \"reason\": \"no fix available\"}\n]\n";
 
-        async fn guard(repo: &Repo, base: Option<&RunBase>, outcome: AgentOutcome) -> AgentOutcome {
-            let shell = CleanProcessShellGateway;
-            let entry = crate::blocks::test_helpers::project_entry(
-                "mojentic-kt",
-                repo.work.to_str().unwrap(),
-            );
-            let events = tempfile::tempdir().unwrap();
-            guard_maintain_run(&shell, &repo.work, &entry, events.path(), base, outcome).await
+        /// One commit, adding one file. Commit `n` of a checkout is `c<n>`.
+        struct Commit {
+            subject: &'static str,
+            file: &'static str,
+            contents: &'static str,
         }
 
-        fn success() -> AgentOutcome {
-            AgentOutcome::Success {
-                stdout: "done".to_string(),
+        /// The history Git reads in a checkout on `main`.
+        struct History {
+            commits: Vec<Commit>,
+            /// The commit `origin/main` is on, as last fetched or pushed.
+            tracking: usize,
+            /// The commit `main` is on at origin.
+            remote: usize,
+        }
+
+        impl History {
+            fn head(&self) -> usize {
+                self.commits.len() - 1
             }
+
+            /// The commits in `from..to`.
+            fn between(&self, from: usize, to: usize) -> &[Commit] {
+                &self.commits[from + 1..=to]
+            }
+        }
+
+        fn number(commit: &str) -> usize {
+            commit.strip_prefix('c').unwrap().parse().unwrap()
+        }
+
+        /// A checkout in memory with one pushed commit, and Git over it. Files
+        /// written to it are untracked; commits exist only in its history.
+        struct Checkout {
+            dir: MemoryDir,
+            history: Arc<Mutex<History>>,
+            shell: Arc<FakeShellGateway>,
+        }
+
+        /// Answers what the guards ask of Git from the checkout's history, and
+        /// fails the test on any other command.
+        fn checkout() -> Checkout {
+            let dir = MemoryDir::new();
+            let history = Arc::new(Mutex::new(History {
+                commits: vec![Commit {
+                    subject: "init",
+                    file: "README.md",
+                    contents: "init",
+                }],
+                tracking: 0,
+                remote: 0,
+            }));
+            let (state, root) = (Arc::clone(&history), dir.path().to_path_buf());
+            let shell = FakeShellGateway::answering(move |call| {
+                let mut history = state.lock().unwrap();
+                let head = history.head();
+                Ok(match call.args().as_slice() {
+                    ["rev-parse", "HEAD"] => printed(format!("c{head}\n")),
+                    ["rev-parse", "--abbrev-ref", "HEAD"] => printed("main\n"),
+                    ["rev-parse", "--verify", "-q", "refs/remotes/origin/main"] => {
+                        printed(format!("c{}\n", history.tracking))
+                    }
+                    ["fetch", "-q", "origin", "main"] => {
+                        history.tracking = history.remote;
+                        printed("")
+                    }
+                    ["merge-base", "--is-ancestor", ancestor, "HEAD"] => {
+                        exited(i32::from(number(ancestor) > head), "")
+                    }
+                    ["merge-base", one, other] => {
+                        printed(format!("c{}\n", number(one).min(number(other))))
+                    }
+                    ["log", "--reverse", "--format=%h %s", range] => {
+                        let (from, to) = range.split_once("..").unwrap();
+                        let first = number(from) + 1;
+                        let commits = history.between(number(from), number(to));
+                        let lines = commits.iter().enumerate();
+                        let lines: Vec<String> = lines
+                            .map(|(n, commit)| format!("c{} {}", first + n, commit.subject))
+                            .collect();
+                        printed(lines.join("\n"))
+                    }
+                    ["diff", "-U0", "--no-color", base] => {
+                        let mut diff = String::new();
+                        for commit in history.between(number(base), head) {
+                            writeln!(diff, "--- /dev/null\n+++ b/{}", commit.file)?;
+                            for line in commit.contents.lines() {
+                                writeln!(diff, "+{line}")?;
+                            }
+                        }
+                        printed(diff)
+                    }
+                    ["diff", "--name-only", base] => {
+                        let commits = history.between(number(base), head);
+                        let files: Vec<_> = commits.iter().map(|commit| commit.file).collect();
+                        printed(files.join("\n"))
+                    }
+                    ["ls-files", "--others", "--exclude-standard", "-z"] => {
+                        let mut names = String::new();
+                        for file in foundry_sdk::files::read_dir(&root)? {
+                            names.push_str(&file?.file_name().to_string_lossy());
+                            names.push('\0');
+                        }
+                        printed(names)
+                    }
+                    other => panic!("unexpected git {other:?}"),
+                })
+            });
+            Checkout {
+                dir,
+                history,
+                shell,
+            }
+        }
+
+        impl Checkout {
+            fn head(&self) -> String {
+                format!("c{}", self.history.lock().unwrap().head())
+            }
+
+            fn commit(&self, file: &'static str, contents: &'static str, subject: &'static str) {
+                self.history.lock().unwrap().commits.push(Commit {
+                    subject,
+                    file,
+                    contents,
+                });
+            }
+
+            fn push(&self) {
+                self.push_to_url();
+                let mut history = self.history.lock().unwrap();
+                history.tracking = history.remote;
+            }
+
+            /// A push that names origin's URL, which does not move the
+            /// tracking ref.
+            fn push_to_url(&self) {
+                let mut history = self.history.lock().unwrap();
+                history.remote = history.head();
+            }
+
+            async fn start(&self) -> RunBase {
+                capture_run_base(&*self.shell, self.dir.path(), "main")
+                    .await
+                    .expect("base recorded")
+            }
+
+            async fn guard(&self, base: &RunBase) -> AgentOutcome {
+                guard(&*self.shell, self.dir.path(), base).await
+            }
+
+            async fn execute(
+                &self,
+                agent: &dyn AgentGateway,
+                ctx: &ExecutionContext<'_>,
+            ) -> TaskBlockResult {
+                let entry = project_entry(ctx.project, self.dir.path().to_str().unwrap());
+                let sleeper = RecordingSleeper::default();
+                execute_agent_block(agent, &*self.shell, &sleeper, &entry, ctx, String::new()).await
+            }
+        }
+
+        /// The maintain workflow's guard over an agent that reported success.
+        async fn guard(shell: &dyn ShellGateway, checkout: &Path, base: &RunBase) -> AgentOutcome {
+            let entry = project_entry("mojentic-kt", checkout.to_str().unwrap());
+            let events = MemoryDir::new();
+            let success = AgentOutcome::Success {
+                stdout: "done".to_string(),
+            };
+            guard_maintain_run(shell, checkout, &entry, events.path(), Some(base), success).await
         }
 
         #[tokio::test]
         async fn a_suppression_the_agent_pushed_is_still_caught_and_the_run_needs_review() {
-            let repo = repo();
-            let base = capture_run_base(&CleanProcessShellGateway, &repo.work, "main")
-                .await
-                .expect("base recorded");
+            let checkout = checkout();
+            let base = checkout.start().await;
             // The agent commits a suppression and pushes it, as mojentic-kt's
             // agent pushed its own commit on 2026-09-29.
-            commit(&repo.work, ".supply-chain-allow.json", SUPPRESSION, "chore: allow advisory");
-            git(&repo.work, &["push", "-q", "origin", "main"]);
+            checkout.commit(".supply-chain-allow.json", SUPPRESSION, "chore: allow advisory");
+            checkout.push();
 
-            let outcome = guard(&repo, Some(&base), success()).await;
+            let outcome = checkout.guard(&base).await;
 
             let AgentOutcome::AgentFailed { stderr, failure } = outcome else {
                 panic!("a direct push must fail the run");
@@ -1559,20 +1716,16 @@ mod tests {
 
         #[tokio::test]
         async fn a_clean_direct_push_still_needs_review() {
-            let repo = repo();
-            let base =
-                capture_run_base(&CleanProcessShellGateway, &repo.work, "main").await.unwrap();
-            commit(
-                &repo.work,
+            let checkout = checkout();
+            let base = checkout.start().await;
+            checkout.commit(
                 "build.gradle.kts",
                 "kover 0.9.10",
                 "chore(deps): Kover 0.9.9 -> 0.9.10",
             );
-            git(&repo.work, &["push", "-q", "origin", "main"]);
+            checkout.push();
 
-            let AgentOutcome::AgentFailed { stderr, failure } =
-                guard(&repo, Some(&base), success()).await
-            else {
+            let AgentOutcome::AgentFailed { stderr, failure } = checkout.guard(&base).await else {
                 panic!("a direct push must fail the run");
             };
             assert!(stderr.contains("Kover 0.9.9 -> 0.9.10"), "{stderr}");
@@ -1582,14 +1735,13 @@ mod tests {
 
         #[tokio::test]
         async fn a_push_to_an_explicit_url_is_seen_after_the_fetch() {
-            let repo = repo();
-            let base =
-                capture_run_base(&CleanProcessShellGateway, &repo.work, "main").await.unwrap();
-            commit(&repo.work, "a.txt", "a", "chore: bump");
+            let checkout = checkout();
+            let base = checkout.start().await;
+            checkout.commit("a.txt", "a", "chore: bump");
             // Bypasses origin's push URL and does not move the tracking ref.
-            git(&repo.work, &["push", "-q", repo.remote.to_str().unwrap(), "main"]);
+            checkout.push_to_url();
 
-            let outcome = guard(&repo, Some(&base), success()).await;
+            let outcome = checkout.guard(&base).await;
             let AgentOutcome::AgentFailed { stderr, .. } = outcome else {
                 panic!("an explicit-URL push must fail the run");
             };
@@ -1598,14 +1750,11 @@ mod tests {
 
         #[tokio::test]
         async fn local_commits_are_not_a_push_and_a_local_suppression_is_retried() {
-            let repo = repo();
-            let base =
-                capture_run_base(&CleanProcessShellGateway, &repo.work, "main").await.unwrap();
-            commit(&repo.work, ".supply-chain-allow.json", SUPPRESSION, "chore: allow advisory");
+            let checkout = checkout();
+            let base = checkout.start().await;
+            checkout.commit(".supply-chain-allow.json", SUPPRESSION, "chore: allow advisory");
 
-            let AgentOutcome::AgentFailed { stderr, failure } =
-                guard(&repo, Some(&base), success()).await
-            else {
+            let AgentOutcome::AgentFailed { stderr, failure } = checkout.guard(&base).await else {
                 panic!("a suppression fails the run");
             };
             assert!(stderr.starts_with("needs review: this run added"), "{stderr}");
@@ -1614,12 +1763,11 @@ mod tests {
 
         #[tokio::test]
         async fn a_retry_checks_against_the_runs_start_not_its_own() {
-            let repo = repo();
-            let base =
-                capture_run_base(&CleanProcessShellGateway, &repo.work, "main").await.unwrap();
+            let checkout = checkout();
+            let base = checkout.start().await;
             // Attempt 1 committed a suppression locally and failed; the retry
             // starts after it. The guard must still see it.
-            commit(&repo.work, ".supply-chain-allow.json", SUPPRESSION, "chore: allow advisory");
+            checkout.commit(".supply-chain-allow.json", SUPPRESSION, "chore: allow advisory");
             let payload = serde_json::json!({
                 "project": "mojentic-kt",
                 "workflow": "maintain",
@@ -1635,20 +1783,8 @@ mod tests {
                 retry_count: Some(1),
                 correction_needed: true,
             };
-            let entry = crate::blocks::test_helpers::project_entry(
-                "mojentic-kt",
-                repo.work.to_str().unwrap(),
-            );
             let agent = FakeAgentGateway::success();
-            let result = execute_agent_block(
-                &*agent,
-                &CleanProcessShellGateway,
-                &crate::gateway::fakes::RecordingSleeper::default(),
-                &entry,
-                &ctx,
-                String::new(),
-            )
-            .await;
+            let result = checkout.execute(&*agent, &ctx).await;
             assert!(!result.success, "{}", result.summary);
             assert!(result.summary.contains("CVE-2026-64941"), "{}", result.summary);
             assert_eq!(
@@ -1659,8 +1795,8 @@ mod tests {
 
         #[tokio::test]
         async fn the_first_attempt_records_the_runs_start_for_retries() {
-            let repo = repo();
-            let head = git(&repo.work, &["rev-parse", "HEAD"]);
+            let checkout = checkout();
+            let head = checkout.head();
             let payload = serde_json::json!({ "project": "p", "workflow": "maintain" });
             let ctx = ExecutionContext {
                 trace_id: None,
@@ -1672,32 +1808,21 @@ mod tests {
                 retry_count: None,
                 correction_needed: true,
             };
-            let entry =
-                crate::blocks::test_helpers::project_entry("p", repo.work.to_str().unwrap());
             let agent = FakeAgentGateway::success();
-            let result = execute_agent_block(
-                &*agent,
-                &CleanProcessShellGateway,
-                &crate::gateway::fakes::RecordingSleeper::default(),
-                &entry,
-                &ctx,
-                String::new(),
-            )
-            .await;
+            let result = checkout.execute(&*agent, &ctx).await;
             assert!(result.success, "{}", result.summary);
             let recorded = &result.events[0].payload["run_base"];
             assert_eq!(recorded["head"], head);
             assert_eq!(recorded["origin"], head);
         }
 
-        fn allowlisting_agent()
-        -> std::sync::Arc<crate::blocks::test_helpers::ActingAgent<fn(&std::path::Path)>> {
-            fn act(dir: &std::path::Path) {
+        fn allowlisting_agent() -> Arc<ActingAgent<fn(&Path)>> {
+            fn act(dir: &Path) {
                 foundry_sdk::files::write(dir.join(".supply-chain-allow.json"), SUPPRESSION)
                     .unwrap();
             }
-            std::sync::Arc::new(crate::blocks::test_helpers::ActingAgent {
-                act: act as fn(&std::path::Path),
+            Arc::new(ActingAgent {
+                act: act as fn(&Path),
             })
         }
 
@@ -1720,21 +1845,11 @@ mod tests {
 
         #[tokio::test]
         async fn an_iterate_agent_that_adds_a_suppression_fails_the_attempt() {
-            let repo = repo();
-            let entry =
-                crate::blocks::test_helpers::project_entry("p", repo.work.to_str().unwrap());
+            let checkout = checkout();
             let payload = serde_json::json!({ "project": "p", "workflow": "iterate" });
             let ctx = context(WorkflowType::Iterate, &payload, None);
 
-            let result = execute_agent_block(
-                &*allowlisting_agent(),
-                &CleanProcessShellGateway,
-                &crate::gateway::fakes::RecordingSleeper::default(),
-                &entry,
-                &ctx,
-                String::new(),
-            )
-            .await;
+            let result = checkout.execute(&*allowlisting_agent(), &ctx).await;
 
             assert!(!result.success, "{}", result.summary);
             let payload = &result.events[0].payload;
@@ -1747,21 +1862,11 @@ mod tests {
 
         #[tokio::test]
         async fn a_task_agent_that_adds_a_suppression_stops_for_review() {
-            let repo = repo();
-            let entry =
-                crate::blocks::test_helpers::project_entry("p", repo.work.to_str().unwrap());
+            let checkout = checkout();
             let payload = serde_json::json!({ "project": "p", "workflow": "task" });
             let ctx = context(WorkflowType::Task, &payload, None);
 
-            let result = execute_agent_block(
-                &*allowlisting_agent(),
-                &CleanProcessShellGateway,
-                &crate::gateway::fakes::RecordingSleeper::default(),
-                &entry,
-                &ctx,
-                String::new(),
-            )
-            .await;
+            let result = checkout.execute(&*allowlisting_agent(), &ctx).await;
 
             assert!(!result.success, "{}", result.summary);
             let reason = result.events[0].payload["needs_review"].as_str().expect("needs_review");
@@ -1770,15 +1875,14 @@ mod tests {
 
         #[tokio::test]
         async fn a_suppression_an_earlier_run_left_unpushed_is_caught_by_the_next_run() {
-            let repo = repo();
+            let checkout = checkout();
             // An earlier run was stopped for this commit, so it stayed local.
-            commit(&repo.work, ".supply-chain-allow.json", SUPPRESSION, "chore: allow advisory");
-            let base =
-                capture_run_base(&CleanProcessShellGateway, &repo.work, "main").await.unwrap();
+            checkout.commit(".supply-chain-allow.json", SUPPRESSION, "chore: allow advisory");
+            let base = checkout.start().await;
             // This run's agent changes something unrelated.
-            commit(&repo.work, "a.txt", "a", "chore: tidy");
+            checkout.commit("a.txt", "a", "chore: tidy");
 
-            let outcome = guard(&repo, Some(&base), success()).await;
+            let outcome = checkout.guard(&base).await;
 
             let AgentOutcome::AgentFailed { stderr, .. } = outcome else {
                 panic!("Commit and Push would push the stranded suppression; the run must fail");
@@ -1788,8 +1892,8 @@ mod tests {
 
         #[tokio::test]
         async fn a_first_attempt_records_its_own_start_even_when_one_is_carried() {
-            let repo = repo();
-            let head = git(&repo.work, &["rev-parse", "HEAD"]);
+            let checkout = checkout();
+            let head = checkout.head();
             // A loop carries the previous iteration's context forward.
             let payload = serde_json::json!({
                 "project": "p",
@@ -1797,33 +1901,25 @@ mod tests {
                 "run_base": { "head": "0000000000000000000000000000000000000000" },
             });
             let ctx = context(WorkflowType::Iterate, &payload, None);
-            let entry =
-                crate::blocks::test_helpers::project_entry("p", repo.work.to_str().unwrap());
             let agent = FakeAgentGateway::success();
 
-            let result = execute_agent_block(
-                &*agent,
-                &CleanProcessShellGateway,
-                &crate::gateway::fakes::RecordingSleeper::default(),
-                &entry,
-                &ctx,
-                String::new(),
-            )
-            .await;
+            let result = checkout.execute(&*agent, &ctx).await;
 
             assert_eq!(result.events[0].payload["run_base"]["head"], head);
         }
 
+        /// The environment itself is `push_guard`'s decision, tested there;
+        /// that Git honours it is what only Git can show.
         #[test]
+        #[ignore = "integration: real git"]
         fn the_push_disabled_environment_blocks_a_plain_git_push() {
-            let repo = repo();
+            use git_repo::{clean_git_env, commit, git};
+            let repo = git_repo::repo();
             commit(&repo.work, "a.txt", "a", "local only");
-            let out = Command::new("git")
-                .current_dir(&repo.work)
-                .args(["push", "-q", "origin", "main"])
-                .envs(push_disabled_environment())
-                .output()
-                .unwrap();
+            let mut push = std::process::Command::new("git");
+            push.current_dir(&repo.work).args(["push", "-q", "origin", "main"]);
+            clean_git_env(&mut push);
+            let out = push.envs(push_disabled_environment()).output().unwrap();
             assert!(!out.status.success(), "the agent's push must fail");
             let remote_head = git(&repo.remote, &["rev-parse", "main"]);
             let local_head = git(&repo.work, &["rev-parse", "HEAD"]);
@@ -1831,6 +1927,28 @@ mod tests {
             // Foundry's own push, outside the agent's environment, still works.
             git(&repo.work, &["push", "-q", "origin", "main"]);
             assert_eq!(git(&repo.remote, &["rev-parse", "main"]), local_head);
+        }
+
+        /// A push to an explicit URL does not move the tracking ref; the
+        /// guard's fetch shows it, and its diff still holds the suppression.
+        #[tokio::test]
+        #[ignore = "integration: real git"]
+        async fn real_git_shows_a_pushed_suppression_after_the_fetch() {
+            use git_repo::{CleanProcessShellGateway, commit, git};
+            let repo = git_repo::repo();
+            let base =
+                capture_run_base(&CleanProcessShellGateway, &repo.work, "main").await.unwrap();
+            commit(&repo.work, ".supply-chain-allow.json", SUPPRESSION, "chore: allow advisory");
+            git(&repo.work, &["push", "-q", repo.remote.to_str().unwrap(), "main"]);
+
+            let AgentOutcome::AgentFailed { stderr, failure } =
+                guard(&CleanProcessShellGateway, &repo.work, &base).await
+            else {
+                panic!("a direct push must fail the run");
+            };
+            assert!(stderr.contains("chore: allow advisory"), "{stderr}");
+            assert!(stderr.contains("CVE-2026-64941"), "{stderr}");
+            assert!(failure.unwrap().needs_review.is_some());
         }
     }
 }

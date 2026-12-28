@@ -11,10 +11,12 @@ pub mod daemon;
 pub mod event_commands;
 pub mod initiative_commands;
 pub mod origin;
+pub mod pacing_commands;
 pub mod queue_commands;
 pub mod recovery_commands;
 pub mod registry_commands;
 pub mod render;
+pub mod sentinel_commands;
 pub mod workflow_commands;
 
 /// Generated gRPC bindings (tonic / prost).

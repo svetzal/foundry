@@ -258,7 +258,33 @@ let shell = FakeShellGateway::answering(|call| match call.args().as_slice() {
 });
 ```
 
-Prove the block's decision this way first. Keep a real-tool test only for what
+### Git in memory
+
+When a test depends on Git's state (a branch lands, a worktree goes away, a
+lease is refused), run the block against `MemoryGit` rather than scripting each
+answer. Its checkouts are directories in a `MemoryDir`:
+
+```rust
+let root = MemoryDir::new();
+let git = MemoryGit::new();
+git.git(root.path(), &["init", "-q", "-b", "main"]);
+let block = ReconcileWork::new(registry, ledger, worktrees, events, output)
+    .with_shell(git.clone());
+```
+
+`git.git(..)` is for the fixture and panics when the command fails.
+`git.invocations()` lists only what the block ran, with its environment, so a
+test can assert that a flag such as `--no-verify` was sent. Its clock is its
+own: it moves on one second for each command, and `MemoryGit::starting_at` and
+`git_at` set it.
+
+It models only the commands Foundry issues and panics on any other. It has no
+hooks, tags or `.gitignore`, and two sides that both change one file always
+conflict. When you add a command to it, add the same step to
+`memory_git_agrees_with_real_git`. That integration test runs one script against
+`MemoryGit` and real Git and compares them.
+
+Prove the block's decision in one of these ways first. Keep a real-tool test only for what
 the real tool must show, and mark it
 `#[ignore = "integration: <what it needs>"]`. The gates do not run those tests;
 run them on purpose, for example before a release:

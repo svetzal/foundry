@@ -33,8 +33,7 @@ tonic-prost-build = { workspace = true }
 [dev-dependencies]
 tempfile = { workspace = true }
 cmx-core = { version = "0.9", features = ["test-support"] }
-# Needed by campaign_pause_grpc integration test: spins up a real FoundryService
-# over a tonic gRPC server to exercise the online pause path end-to-end.
+# The real FoundryService, called in process by the command tests.
 foundryd = { path = "../foundryd" }
 foundry-sdk = { workspace = true, features = ["test-support"] }
 foundry-engine = { workspace = true }
@@ -42,6 +41,9 @@ foundry-engine = { workspace = true }
 # temp directory instead of the real ~/.foundry/evidence.
 foundry-blocks = { workspace = true, features = ["test-support"] }
 tokio-stream = { workspace = true }
+# `test-util` powers `#[tokio::test(start_paused = true)]` for the commands that
+# poll or wait.
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

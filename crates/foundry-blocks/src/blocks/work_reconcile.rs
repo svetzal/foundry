@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, ensure};
 use foundry_sdk::event::{Event, EventType};
+use foundry_sdk::gateway::ShellGateway;
 use foundry_sdk::payload::{
     ReconcileFinding, WorkReconcileCompletedPayload, WorkReconcileStartedPayload,
 };
@@ -29,6 +30,7 @@ pub struct ReconcileWork {
     worktrees: PathBuf,
     events: PathBuf,
     output: PathBuf,
+    shell: Arc<dyn ShellGateway>,
     /// How old an orphan must be before the sweep removes it; `None` turns
     /// the sweep off.
     sweep_after: Option<Duration>,
@@ -83,6 +85,7 @@ impl ReconcileWork {
             worktrees,
             events,
             output,
+            shell: Arc::new(crate::gateway::ProcessShellGateway),
             sweep_after: sweep_after_from_env(),
         }
     }
@@ -92,6 +95,14 @@ impl ReconcileWork {
     #[must_use]
     pub fn with_sweep_after(mut self, sweep_after: Option<Duration>) -> Self {
         self.sweep_after = sweep_after;
+        self
+    }
+
+    /// Run Git through `shell` rather than as a process.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn with_shell(mut self, shell: Arc<dyn ShellGateway>) -> Self {
+        self.shell = shell;
         self
     }
 
@@ -108,6 +119,7 @@ impl ReconcileWork {
                 Ok(settled) => {
                     for mut item in settled {
                         super::work_disposal::dispose(
+                            self.shell.as_ref(),
                             &self.ledger,
                             Some(&self.registry),
                             &self.worktrees,
@@ -226,11 +238,13 @@ impl ReconcileWork {
         verified: &mut Vec<(WorkItem, String)>,
         prune: bool,
     ) -> Result<()> {
+        let shell = self.shell.as_ref();
         let checkout = Path::new(&project.path);
         // Startup and continuation resolve FETCH_HEAD after their own fetch.
         // Inventory must leave it, stale tracking refs and local tags intact,
         // including when global or origin configuration enables pruning.
         let fetched = git(
+            shell,
             checkout,
             &[
                 "fetch",
@@ -248,7 +262,8 @@ impl ReconcileWork {
         if let Err(error) = &fetched {
             report.errors.push(format!("{} fetch: {error:#}", project.name));
         }
-        let trunk = verified_commit(checkout, &format!("refs/heads/{}", project.branch)).await;
+        let trunk =
+            verified_commit(shell, checkout, &format!("refs/heads/{}", project.branch)).await;
         if let Err(error) = &trunk {
             report
                 .errors
@@ -271,7 +286,7 @@ impl ReconcileWork {
                 (fields.len() == 3 && fields[2] == reference).then(|| fields[1])
             });
             let origin_trunk = match observed {
-                Some(commit) => verified_commit(checkout, commit).await,
+                Some(commit) => verified_commit(shell, checkout, commit).await,
                 None => Err(anyhow::anyhow!("not observed by this fetch")),
             };
             match origin_trunk {
@@ -297,11 +312,11 @@ impl ReconcileWork {
                     .push(format!("{} origin trunk {reference}: {error:#}", project.name)),
             }
         }
-        let status = git(checkout, &["status", "--porcelain"]).await?;
+        let status = git(shell, checkout, &["status", "--porcelain"]).await?;
         if !status.is_empty() {
             finding(report, &project.name, "dirty_checkout", &project.path, &status);
         }
-        let inventory = git(checkout, &["worktree", "list", "--porcelain", "-z"]).await?;
+        let inventory = git(shell, checkout, &["worktree", "list", "--porcelain", "-z"]).await?;
         let mut trees = BTreeMap::new();
         let mut path = String::new();
         for line in inventory.split('\0') {
@@ -313,6 +328,7 @@ impl ReconcileWork {
             }
         }
         let refs = git(
+            shell,
             checkout,
             &[
                 "for-each-ref",
@@ -370,6 +386,7 @@ impl ReconcileWork {
                         && newest_write(Path::new(path)).is_none_or(|w| older_than(w, max_age)) =>
                 {
                     match super::work_disposal::remove_worktree(
+                        shell,
                         checkout,
                         Path::new(path),
                         &self.worktrees,
@@ -403,14 +420,15 @@ impl ReconcileWork {
             let mut proved_by = None;
             for (name, commit) in &trunks {
                 let result =
-                    git_command(checkout, &["merge-base", "--is-ancestor", hash, commit]).await?;
+                    git_command(shell, checkout, &["merge-base", "--is-ancestor", hash, commit])
+                        .await?;
                 match result.exit_code {
                     0 => {
                         trunk_status = format!("ancestor of {name}");
                         proved_by = Some(name);
                         break;
                     }
-                    1 => match prove_commit_supersession(checkout, commit, hash).await {
+                    1 => match prove_commit_supersession(shell, checkout, commit, hash).await {
                         Ok(proof) => {
                             trunk_status = format!("{} {name}", proof.relation());
                             proved_by = Some(name);
@@ -434,7 +452,7 @@ impl ReconcileWork {
                 Some(name) if *name == origin_trunk_name => true,
                 Some(_) => match trunks.iter().find(|(name, _)| *name == origin_trunk_name) {
                     Some((_, commit)) => {
-                        prove_commit_supersession(checkout, commit, hash).await.is_ok()
+                        prove_commit_supersession(shell, checkout, commit, hash).await.is_ok()
                     }
                     None => false,
                 },
@@ -442,7 +460,7 @@ impl ReconcileWork {
             if on_origin {
                 let remote = reference.starts_with("refs/remotes/origin/");
                 let name = format!("refs/heads/{branch}");
-                match super::work_disposal::prune(project, &name, remote, true).await {
+                match super::work_disposal::prune(shell, project, &name, remote, true).await {
                     Ok(()) => {
                         finding(report, &project.name, "pruned_branch", reference, &detail);
                         continue;
@@ -456,10 +474,10 @@ impl ReconcileWork {
             }
             if let Some(max_age) = sweep_after
                 && branch.starts_with("foundry-task/")
-                && older_than(ref_written(checkout, reference, hash).await, max_age)
+                && older_than(ref_written(shell, checkout, reference, hash).await, max_age)
             {
                 let remote = reference.starts_with("refs/remotes/origin/");
-                match sweep_branch(project, branch, reference, hash, remote).await {
+                match sweep_branch(shell, project, branch, reference, hash, remote).await {
                     Ok(()) => {
                         finding(report, &project.name, "swept_branch", reference, &detail);
                         continue;
@@ -572,7 +590,7 @@ impl ReconcileWork {
                 );
             }
             if is_supersession_candidate(item) {
-                match prove_item_against_trunks(checkout, item, trunks).await {
+                match prove_item_against_trunks(&*self.shell, checkout, item, trunks).await {
                     Ok((name, commit, proof)) => {
                         finding(
                             report,
@@ -598,6 +616,7 @@ impl ReconcileWork {
 }
 
 async fn prove_item_against_trunks(
+    shell: &dyn ShellGateway,
     checkout: &Path,
     item: &WorkItem,
     trunks: &[(String, String)],
@@ -605,7 +624,7 @@ async fn prove_item_against_trunks(
     ensure!(!trunks.is_empty(), "registered trunk or fetched origin unavailable");
     let mut failures = Vec::new();
     for (name, commit) in trunks {
-        match prove_supersession(checkout, commit, item).await {
+        match prove_supersession(shell, checkout, commit, item).await {
             Ok(proof) => return Ok((name.clone(), commit.clone(), proof)),
             Err(error) => failures.push(format!("{name}: {error:#}")),
         }
@@ -613,23 +632,28 @@ async fn prove_item_against_trunks(
     Err(anyhow::anyhow!(failures.join("; ")))
 }
 
-async fn git_command(path: &Path, args: &[&str]) -> Result<foundry_sdk::gateway::CommandResult> {
-    crate::shell::run(
-        path,
-        "git",
-        args,
-        Some(&[
-            ("GIT_NO_REPLACE_OBJECTS".into(), "1".into()),
-            // Observations must not refresh the checkout's index as a side effect.
-            ("GIT_OPTIONAL_LOCKS".into(), "0".into()),
-        ]),
-        None,
-    )
-    .await
+async fn git_command(
+    shell: &dyn ShellGateway,
+    path: &Path,
+    args: &[&str],
+) -> Result<foundry_sdk::gateway::CommandResult> {
+    shell
+        .run(
+            path,
+            "git",
+            args,
+            Some(&[
+                ("GIT_NO_REPLACE_OBJECTS".into(), "1".into()),
+                // Observations must not refresh the checkout's index as a side effect.
+                ("GIT_OPTIONAL_LOCKS".into(), "0".into()),
+            ]),
+            None,
+        )
+        .await
 }
 
-async fn git(path: &Path, args: &[&str]) -> Result<String> {
-    let result = git_command(path, args).await?;
+async fn git(shell: &dyn ShellGateway, path: &Path, args: &[&str]) -> Result<String> {
+    let result = git_command(shell, path, args).await?;
     ensure!(result.success, "git {}: {}", args.join(" "), result.stderr.trim());
     Ok(result.stdout.trim_end().to_string())
 }
@@ -648,18 +672,23 @@ fn newest_write(path: &Path) -> Option<SystemTime> {
 
 /// When `reference` last changed: the later of its tip's committer date and
 /// its newest reflog entry. A branch just created at an old commit is young.
-async fn ref_written(checkout: &Path, reference: &str, hash: &str) -> SystemTime {
+async fn ref_written(
+    shell: &dyn ShellGateway,
+    checkout: &Path,
+    reference: &str,
+    hash: &str,
+) -> SystemTime {
     let seconds = |text: &str| {
         text.trim()
             .parse::<u64>()
             .ok()
             .map(|s| SystemTime::UNIX_EPOCH + Duration::from_secs(s))
     };
-    let committed = git(checkout, &["show", "-s", "--format=%ct", hash])
+    let committed = git(shell, checkout, &["show", "-s", "--format=%ct", hash])
         .await
         .ok()
         .and_then(|t| seconds(&t));
-    let logged = git(checkout, &["reflog", "show", "-1", "--format=%ct", reference, "--"])
+    let logged = git(shell, checkout, &["reflog", "show", "-1", "--format=%ct", reference, "--"])
         .await
         .ok()
         .and_then(|t| seconds(&t));
@@ -671,6 +700,7 @@ async fn ref_written(checkout: &Path, reference: &str, hash: &str) -> SystemTime
 /// origin branch already gone from origin, the stale tracking ref is removed
 /// instead, so it is not reported again.
 async fn sweep_branch(
+    shell: &dyn ShellGateway,
     project: &ProjectEntry,
     branch: &str,
     reference: &str,
@@ -678,10 +708,10 @@ async fn sweep_branch(
     remote: bool,
 ) -> Result<()> {
     let name = format!("refs/heads/{branch}");
-    match super::work_disposal::prune(project, &name, remote, false).await {
+    match super::work_disposal::prune(shell, project, &name, remote, false).await {
         Ok(()) => Ok(()),
         Err(error) if remote && error.to_string() == "ref already gone" => {
-            git(Path::new(&project.path), &["update-ref", "-d", reference, hash]).await?;
+            git(shell, Path::new(&project.path), &["update-ref", "-d", reference, hash]).await?;
             Ok(())
         }
         Err(error) => Err(error),

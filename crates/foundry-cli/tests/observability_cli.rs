@@ -1,31 +1,27 @@
-//! Integration tests for daemon-authoritative observability CLI commands.
+//! The daemon-authoritative observability commands against the real service,
+//! in process.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::process::Command;
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+mod support;
 
-use foundry_blocks::trace_writer::TraceWriter;
-use foundry_engine::engine::Engine;
+use foundry_cli::daemon::unreachable_message;
+use foundry_cli::event_commands::{
+    emit_with, history, history_offline, history_with, status, status_with, trace, trace_with,
+    watch_with,
+};
+use foundry_cli::proto::EmitRequest;
 use foundry_sdk::event::{Event, EventType};
-use foundry_sdk::registry::Registry;
 use foundry_sdk::sentinel::SentinelStore;
+use foundry_sdk::test_support::MemoryDir;
 use foundry_sdk::throttle::Throttle;
 use foundry_sdk::time::UtcDateTime;
 use foundry_sdk::trace::{BlockExecution, ProcessResult};
-use foundryd::{
-    proto::foundry_server::FoundryServer,
-    service::{FoundryService, RuntimeContext, StoreConfig},
-    trace_store::TraceStore,
-    workflow_tracker::{ActiveWorkflow, WorkflowTracker},
-};
-use tempfile::{NamedTempFile, TempDir};
-use tokio::sync::{Notify, broadcast};
-use tokio_stream::wrappers::TcpListenerStream;
-use tonic::transport::Server;
+use foundryd::workflow_tracker::ActiveWorkflow;
+use support::{Client, Daemon, NO_DAEMON, no_projects};
 
-const DUMMY_ADDR: &str = "http://127.0.0.1:9";
+/// The day every trace here was recorded.
+const DAY: &str = "2026-07-24";
 
 fn parse_utc(timestamp: &str) -> UtcDateTime {
     UtcDateTime::parse_from_rfc3339(timestamp).expect("valid timestamp")
@@ -173,321 +169,213 @@ fn beta_trace() -> ProcessResult {
     }
 }
 
-fn make_service() -> (FoundryService, TempDir) {
-    let (event_tx, _rx) = broadcast::channel(64);
-    let engine = Arc::new(Engine::new().with_event_broadcaster(event_tx.clone()));
-    let tmp_traces = tempfile::tempdir().expect("tempdir for traces");
-    let trace_writer =
-        Arc::new(TraceWriter::new(tmp_traces.path().to_str().expect("trace dir must be UTF-8")));
-    let trace_store = Arc::new(TraceStore::with_trace_writer(
-        Duration::from_secs(60),
-        Arc::clone(&trace_writer),
+fn traces() -> [(&'static str, ProcessResult); 3] {
+    [
+        ("evt_alpha_root", alpha_trace()),
+        ("evt_alpha_failed", alpha_failed_trace()),
+        ("evt_beta_root", beta_trace()),
+    ]
+}
+
+/// A Foundry home whose `traces/` holds the three traces under [`DAY`].
+fn home_with_traces() -> MemoryDir {
+    let home = MemoryDir::new();
+    let day = home.path().join("traces").join(DAY);
+    foundry_sdk::files::create_dir_all(&day).unwrap();
+    for (id, result) in traces() {
+        let json = serde_json::to_string(&result).unwrap();
+        foundry_sdk::files::write(day.join(format!("{id}.json")), json).unwrap();
+    }
+    home
+}
+
+/// A daemon that holds the three traces and runs a workflow on each project.
+fn daemon() -> Daemon {
+    let daemon =
+        Daemon::over(home_with_traces(), no_projects(), SentinelStore::default_seed(), vec![]);
+    for (id, result) in traces() {
+        daemon.ctx.trace_store.insert(id.to_string(), result);
+    }
+    for (event_id, project, trace, started_at) in [
+        ("wf_alpha", "alpha", "a", "2026-07-24T12:00:00Z"),
+        ("wf_beta", "beta", "c", "2026-07-24T10:30:00Z"),
+    ] {
+        daemon.ctx.workflow_tracker.insert(ActiveWorkflow {
+            event_id: event_id.to_string(),
+            event_type: "project_run_started".to_string(),
+            project: project.to_string(),
+            trace_id: trace.repeat(32),
+            started_at: parse_utc(started_at),
+            campaign: None,
+            initiative: None,
+        });
+    }
+    daemon
+}
+
+fn assert_alpha_history(out: &str) {
+    assert!(out.contains(DAY), "{out}");
+    assert!(out.contains("evt_alpha_root"));
+    assert!(out.contains("evt_alpha_failed"));
+    assert!(out.contains("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+    assert!(out.contains("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+    assert!(out.contains("project_run_started"));
+    assert!(out.contains("alpha"));
+    assert!(out.contains("53ms"));
+    assert!(out.contains("19ms"));
+    assert!(!out.contains("evt_beta_root"));
+    assert!(out.find("evt_alpha_root").unwrap() < out.find("evt_alpha_failed").unwrap());
+}
+
+#[tokio::test]
+async fn online_history_reads_daemon_owned_filtered_history() {
+    let mut daemon = daemon();
+    let out = history_with(&mut daemon.client, Some(DAY), Some("alpha")).await.unwrap();
+    assert_alpha_history(&out);
+}
+
+#[test]
+fn offline_history_reads_the_traces_directory_it_is_given() {
+    let home = home_with_traces();
+    let dir = home.path().join("traces");
+    let day: jiff::civil::Date = DAY.parse().unwrap();
+
+    assert_alpha_history(&history_offline(&dir, Some(DAY), Some("alpha"), day));
+    assert_alpha_history(&history_offline(
+        &dir,
+        None,
+        Some("alpha"),
+        day + jiff::Span::new().days(6),
     ));
-    trace_writer.write("evt_alpha_root", &alpha_trace()).expect("write alpha trace");
-    trace_writer
-        .write("evt_alpha_failed", &alpha_failed_trace())
-        .expect("write alpha failed trace");
-    trace_writer.write("evt_beta_root", &beta_trace()).expect("write beta trace");
-    trace_store.insert("evt_alpha_root".to_string(), alpha_trace());
-    trace_store.insert("evt_alpha_failed".to_string(), alpha_failed_trace());
-    trace_store.insert("evt_beta_root".to_string(), beta_trace());
-
-    let workflow_tracker = Arc::new(WorkflowTracker::new());
-    workflow_tracker.insert(ActiveWorkflow {
-        event_id: "wf_alpha".to_string(),
-        event_type: "project_run_started".to_string(),
-        project: "alpha".to_string(),
-        trace_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
-        started_at: parse_utc("2026-07-24T12:00:00Z"),
-        campaign: None,
-        initiative: None,
-    });
-    workflow_tracker.insert(ActiveWorkflow {
-        event_id: "wf_beta".to_string(),
-        event_type: "project_run_started".to_string(),
-        project: "beta".to_string(),
-        trace_id: "cccccccccccccccccccccccccccccccc".to_string(),
-        started_at: parse_utc("2026-07-24T10:30:00Z"),
-        campaign: None,
-        initiative: None,
-    });
-
-    let registry = Arc::new(RwLock::new(Registry {
-        version: 2,
-        projects: vec![],
-    }));
-    let tmp_registry = NamedTempFile::new().expect("tempfile for registry");
-    let tmp_campaigns = NamedTempFile::new().expect("tempfile for campaigns");
-    let sentinels = Arc::new(RwLock::new(SentinelStore::default_seed()));
-    let tmp_sentinels = NamedTempFile::new().expect("tempfile for sentinels");
-    let scheduler_reload = Arc::new(Notify::new());
-
-    let ctx = RuntimeContext {
-        engine,
-        trace_store,
-        workflow_tracker,
-        trace_writer,
-        event_tx,
-        registry,
-    };
-    let stores = StoreConfig {
-        work_items_path: std::path::PathBuf::new(),
-        events_dir: std::path::PathBuf::new(),
-        campaigns_path: tmp_campaigns.path().to_path_buf(),
-        registry_path: tmp_registry.path().to_path_buf(),
-        sentinels,
-        sentinels_path: tmp_sentinels.path().to_path_buf(),
-        scheduler_reload,
-    };
-
-    (FoundryService::new(ctx, stores), tmp_traces)
-}
-
-async fn start_server(service: FoundryService) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind ephemeral port");
-    let port = listener.local_addr().expect("local addr").port();
-    let incoming = TcpListenerStream::new(listener);
-
-    tokio::spawn(async move {
-        Server::builder()
-            .add_service(FoundryServer::new(service))
-            .serve_with_incoming(incoming)
-            .await
-            .expect("gRPC server error");
-    });
-    tokio::task::yield_now().await;
-
-    format!("http://127.0.0.1:{port}")
-}
-
-fn run_foundry(
-    home: &std::path::Path,
-    traces_dir: &std::path::Path,
-    addr: &str,
-    args: &[&str],
-) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_foundry"))
-        .arg("--addr")
-        .arg(addr)
-        .args(args)
-        .env("HOME", home)
-        .env_remove("FOUNDRY_HOME")
-        .env("XDG_CONFIG_HOME", home.join(".config"))
-        .env("FOUNDRY_TRACES_DIR", traces_dir)
-        .output()
-        .expect("run foundry binary")
-}
-
-fn stdout_string(output: &std::process::Output) -> String {
-    String::from_utf8(output.stdout.clone()).expect("stdout must be valid UTF-8")
-}
-
-fn stderr_string(output: &std::process::Output) -> String {
-    String::from_utf8(output.stderr.clone()).expect("stderr must be valid UTF-8")
-}
-
-fn assert_command_succeeded(output: &std::process::Output) {
-    assert!(
-        output.status.success(),
-        "stdout: {}\nstderr: {}",
-        stdout_string(output),
-        stderr_string(output)
-    );
-}
-
-fn missing_client_traces_dir(home: &std::path::Path) -> std::path::PathBuf {
-    home.join(".foundry/client-traces")
-}
-
-fn seed_client_traces_trap(
-    home: &std::path::Path,
-) -> (std::path::PathBuf, std::path::PathBuf, Vec<u8>) {
-    let traces_dir = home.join(".foundry/client-traces");
-    let date_dir = traces_dir.join("2026-07-24");
-    std::fs::create_dir_all(&date_dir).expect("create trap traces dir");
-    let trap_file = date_dir.join("trap.json");
-    let bytes = br"trap bytes that must stay untouched".to_vec();
-    std::fs::write(&trap_file, &bytes).expect("seed trap trace file");
-    (traces_dir, trap_file, bytes)
-}
-
-fn assert_client_traces_absent(path: &std::path::Path, context: &str) {
-    assert!(
-        !path.exists(),
-        "{context}: expected client traces path to remain absent at {}",
-        path.display()
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn online_history_reads_daemon_owned_filtered_history_and_leaves_client_traces_absent() {
-    let (service, _daemon_traces) = make_service();
-    let addr = start_server(service).await;
-    let client_home = tempfile::tempdir().expect("client home");
-    let client_traces = missing_client_traces_dir(client_home.path());
-    assert_client_traces_absent(&client_traces, "history precondition");
-
-    let today = UtcDateTime::now().format("%Y-%m-%d");
-    let output = run_foundry(
-        client_home.path(),
-        &client_traces,
-        &addr,
-        &["history", &today, "--project", "alpha"],
-    );
-
-    assert_command_succeeded(&output);
-    let stdout = stdout_string(&output);
-    assert!(stdout.contains(&today));
-    assert!(stdout.contains("evt_alpha_root"));
-    assert!(stdout.contains("evt_alpha_failed"));
-    assert!(stdout.contains("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
-    assert!(stdout.contains("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
-    assert!(stdout.contains("project_run_started"));
-    assert!(stdout.contains("alpha"));
-    assert!(stdout.contains("53ms"));
-    assert!(stdout.contains("19ms"));
-    assert!(!stdout.contains("evt_beta_root"));
-    assert!(stdout.find("evt_alpha_root").unwrap() < stdout.find("evt_alpha_failed").unwrap());
-    assert_client_traces_absent(&client_traces, "online history must not create client traces");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn online_trace_reads_daemon_owned_trace_and_leaves_client_trap_untouched() {
-    let (service, _daemon_traces) = make_service();
-    let addr = start_server(service).await;
-    let client_home = tempfile::tempdir().expect("client home");
-    let (client_traces, trap_file, before) = seed_client_traces_trap(client_home.path());
-
-    let output =
-        run_foundry(client_home.path(), &client_traces, &addr, &["trace", "evt_alpha_root"]);
-
-    assert_command_succeeded(&output);
-    let stdout = stdout_string(&output);
-    assert!(stdout.contains("[span] project_run_started  span=11111111…  parent=∅"));
-    assert!(stdout.contains("project_run_started  project=alpha"));
-    assert!(stdout.contains("project_run_completed  project=alpha"));
-    assert!(stdout.contains("[block: RunAlpha]  block_span=22222222…  duration=53ms"));
-    assert!(stdout.contains("Total: 53ms (blocks: 53ms)"));
     assert_eq!(
-        std::fs::read(&trap_file).expect("read trap after trace"),
-        before,
-        "online trace must not touch client trap traces"
+        history_offline(&dir, None, None, day + jiff::Span::new().days(7)),
+        "No traces found in the last 7 days.\n"
     );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn online_status_span_filter_uses_daemon_span_lookup_and_leaves_client_trap_untouched() {
-    let (service, _daemon_traces) = make_service();
-    let addr = start_server(service).await;
-    let client_home = tempfile::tempdir().expect("client home");
-    let (client_traces, trap_file, before) = seed_client_traces_trap(client_home.path());
-
-    let output = run_foundry(
-        client_home.path(),
-        &client_traces,
-        &addr,
-        &["status", "--span", "1111111111111111"],
-    );
-
-    assert_command_succeeded(&output);
-    let stdout = stdout_string(&output);
-    assert!(stdout.contains("wf_alpha [project_run_started] alpha"));
-    assert!(!stdout.contains("wf_beta"));
-    assert!(!stdout.contains("No active workflows"));
     assert_eq!(
-        std::fs::read(&trap_file).expect("read trap after status"),
-        before,
-        "online status --span must not touch client trap traces"
+        history_offline(&dir, Some("2026-07-23"), None, day),
+        "No traces found for 2026-07-23.\n"
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
+async fn online_trace_reads_daemon_owned_trace() {
+    let mut daemon = daemon();
+    let shown = trace_with(&mut daemon.client, "evt_alpha_root", false, false).await.unwrap();
+    let out = shown.text;
+    assert_eq!(shown.note, None);
+    assert!(out.contains("[span] project_run_started  span=11111111…  parent=∅"));
+    assert!(out.contains("project_run_started  project=alpha"));
+    assert!(out.contains("project_run_completed  project=alpha"));
+    assert!(out.contains("[block: RunAlpha]  block_span=22222222…  duration=53ms"));
+    assert!(out.contains("Total: 53ms (blocks: 53ms)"));
+}
+
+#[tokio::test]
+async fn a_trace_without_spans_is_rendered_flat_and_says_so() {
+    let mut daemon = daemon();
+    let mut legacy = alpha_trace();
+    for event in &mut legacy.events {
+        event.span_id = None;
+    }
+    daemon.ctx.trace_store.insert("evt_legacy".to_string(), legacy);
+
+    let shown = trace_with(&mut daemon.client, "evt_legacy", false, false).await.unwrap();
+    assert_eq!(shown.note, Some("(legacy trace: rendering flat)"));
+    let asked = trace_with(&mut daemon.client, "evt_legacy", false, true).await.unwrap();
+    assert_eq!(asked.note, None, "the operator asked for a flat trace");
+    assert_eq!(shown.text, asked.text);
+}
+
+async fn status_of_span(client: &mut Client, span: &str) -> String {
+    status_with(client, None, Some(span.to_string())).await.unwrap()
+}
+
+#[tokio::test]
+async fn online_status_span_filter_uses_daemon_span_lookup() {
+    let mut daemon = daemon();
+    let out = status_of_span(&mut daemon.client, "1111111111111111").await;
+    assert!(out.contains("wf_alpha [project_run_started] alpha"));
+    assert!(!out.contains("wf_beta"));
+    assert!(!out.contains("No active workflows"));
+}
+
+#[tokio::test]
 async fn online_status_block_only_span_filters_to_owning_trace_only() {
-    let (service, _daemon_traces) = make_service();
-    let addr = start_server(service).await;
-    let client_home = tempfile::tempdir().expect("client home");
-    let (client_traces, trap_file, before) = seed_client_traces_trap(client_home.path());
-
-    let output = run_foundry(
-        client_home.path(),
-        &client_traces,
-        &addr,
-        &["status", "--span", "2222222222222222"],
-    );
-
-    assert_command_succeeded(&output);
-    let stdout = stdout_string(&output);
-    assert!(stdout.contains("wf_alpha [project_run_started] alpha"));
-    assert!(!stdout.contains("wf_beta"));
-    assert!(!stdout.contains("No active workflows"));
-    assert_eq!(
-        std::fs::read(&trap_file).expect("read trap after block-only status"),
-        before,
-        "online status --span for a block-only span must not touch client trap traces"
-    );
+    let mut daemon = daemon();
+    let out = status_of_span(&mut daemon.client, "2222222222222222").await;
+    assert!(out.contains("wf_alpha [project_run_started] alpha"));
+    assert!(!out.contains("wf_beta"));
+    assert!(!out.contains("No active workflows"));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn online_status_unknown_span_keeps_existing_not_found_message() {
-    let (service, _daemon_traces) = make_service();
-    let addr = start_server(service).await;
-    let client_home = tempfile::tempdir().expect("client home");
-    let (client_traces, trap_file, before) = seed_client_traces_trap(client_home.path());
-
-    let output = run_foundry(
-        client_home.path(),
-        &client_traces,
-        &addr,
-        &["status", "--span", "ffffffffffffffff"],
-    );
-
-    assert_command_succeeded(&output);
-    assert_eq!(stdout_string(&output).trim(), "No span found with id: ffffffffffffffff");
-    assert_eq!(
-        std::fs::read(&trap_file).expect("read trap after unknown span status"),
-        before,
-        "unknown online status spans must not touch client trap traces"
-    );
+    let mut daemon = daemon();
+    let out = status_of_span(&mut daemon.client, "ffffffffffffffff").await;
+    assert_eq!(out, "No span found with id: ffffffffffffffff\n");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn unreachable_online_observability_commands_leave_client_traces_unchanged() {
-    let client_home = tempfile::tempdir().expect("client home");
-    let (client_traces, trap_file, before) = seed_client_traces_trap(client_home.path());
-    let today = UtcDateTime::now().format("%Y-%m-%d");
+#[tokio::test]
+async fn online_status_of_an_idle_daemon_says_nothing_is_active() {
+    let mut daemon = Daemon::new(no_projects(), SentinelStore::default_seed());
+    let out = status_with(&mut daemon.client, None, None).await.unwrap();
+    assert_eq!(out, "No active workflows.\n");
+}
 
-    let history = run_foundry(
-        client_home.path(),
-        &client_traces,
-        DUMMY_ADDR,
-        &["history", &today, "--project", "alpha"],
-    );
-    assert!(!history.status.success(), "history should fail when daemon is unreachable");
+#[tokio::test(start_paused = true)]
+async fn a_waiting_emit_reports_the_event_and_then_its_trace() {
+    let mut daemon = daemon();
+    let request = EmitRequest {
+        event_type: "greeting_requested".to_string(),
+        project: "alpha".to_string(),
+        ..EmitRequest::default()
+    };
+    let mut out = String::new();
+    emit_with(&mut daemon.client, request, true, &mut |text| out.push_str(text))
+        .await
+        .unwrap();
+    assert!(out.starts_with("Event emitted: evt_"), "{out}");
+    assert!(out.contains("\nWaiting for processing to complete...\n"), "{out}");
+    assert!(out.contains("greeting_requested"), "{out}");
+    assert!(out.contains("\n---\nTotal: "), "{out}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn watch_reports_each_broadcast_event_as_it_arrives() {
+    let mut daemon = daemon();
+    let event_tx = daemon.ctx.event_tx.clone();
+    let mut out = String::new();
+    let mut report = |text: &str| out.push_str(text);
+
+    // The clock is paused, so each wait ends only once every task is idle:
+    // the watch is subscribed before the event is sent, and has reported it
+    // before the watch is dropped.
+    let send = async {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        event_tx.send(alpha_trace().events.remove(0)).expect("watch is subscribed");
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    };
+    tokio::select! {
+        ended = watch_with(&mut daemon.client, None, &mut report) => {
+            panic!("the watch ended by itself: {ended:?}")
+        }
+        () = send => {}
+    }
+    assert!(out.contains("project_run_started"), "{out}");
+}
+
+#[tokio::test]
+async fn unreachable_online_observability_commands_say_the_daemon_is_not_reachable() {
+    let error = history(NO_DAEMON, false, Some(DAY), Some("alpha")).await.unwrap_err();
     assert_eq!(
-        stderr_string(&history).trim(),
-        format!(
-            "Error: foundryd is not reachable at http://127.0.0.1:9; start the daemon or rerun with `foundry --offline history {today} --project alpha`"
+        error.to_string(),
+        unreachable_message(
+            NO_DAEMON,
+            Some("foundry --offline history 2026-07-24 --project alpha")
         )
     );
-
-    let status = run_foundry(client_home.path(), &client_traces, DUMMY_ADDR, &["status"]);
-    assert!(!status.status.success(), "status should fail when daemon is unreachable");
-    assert_eq!(
-        stderr_string(&status).trim(),
-        "Error: foundryd is not reachable at http://127.0.0.1:9; start the daemon"
-    );
-
-    let trace =
-        run_foundry(client_home.path(), &client_traces, DUMMY_ADDR, &["trace", "evt_alpha_root"]);
-    assert!(!trace.status.success(), "trace should fail when daemon is unreachable");
-    assert_eq!(
-        stderr_string(&trace).trim(),
-        "Error: foundryd is not reachable at http://127.0.0.1:9; start the daemon"
-    );
-
-    assert_eq!(
-        std::fs::read(&trap_file).expect("read trap after unreachable commands"),
-        before,
-        "unreachable online observability commands must not mutate client trap traces"
-    );
+    let error = status(NO_DAEMON, None, None).await.unwrap_err();
+    assert_eq!(error.to_string(), unreachable_message(NO_DAEMON, None));
+    let error = trace(NO_DAEMON, "evt_alpha_root", false, false).await.unwrap_err();
+    assert_eq!(error.to_string(), unreachable_message(NO_DAEMON, None));
 }

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use foundry_sdk::event::{Event, EventType};
+use foundry_sdk::gateway::ShellGateway;
 use foundry_sdk::payload::WorkItemEventPayload;
 use foundry_sdk::registry::Registry;
 use foundry_sdk::task_block::{BlockKind, TaskBlock, TaskBlockResult};
@@ -28,6 +29,7 @@ pub struct DisposeCancelledWork {
     registry: Arc<RwLock<Registry>>,
     work_items_path: PathBuf,
     worktrees: PathBuf,
+    shell: Arc<dyn ShellGateway>,
 }
 
 impl DisposeCancelledWork {
@@ -43,7 +45,16 @@ impl DisposeCancelledWork {
             registry,
             work_items_path,
             worktrees,
+            shell: Arc::new(crate::gateway::ProcessShellGateway),
         }
+    }
+
+    /// Run Git through `shell` rather than as a process.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn with_shell(mut self, shell: Arc<dyn ShellGateway>) -> Self {
+        self.shell = shell;
+        self
     }
 }
 
@@ -125,6 +136,7 @@ impl TaskBlock for DisposeCancelledWork {
             let registry = Some(&self.registry);
             let before = item.clone();
             dispose(
+                self.shell.as_ref(),
                 &self.work_items_path,
                 registry,
                 &self.worktrees,
@@ -132,8 +144,14 @@ impl TaskBlock for DisposeCancelledWork {
                 Disposal::Discarded,
             )
             .await;
-            let released =
-                dispose_released(&self.work_items_path, registry, &self.worktrees, &item).await;
+            let released = dispose_released(
+                self.shell.as_ref(),
+                &self.work_items_path,
+                registry,
+                &self.worktrees,
+                &item,
+            )
+            .await;
             // Only an item this pass changed is announced, so a repeated
             // cancellation event adds no duplicate history.
             let examined: Vec<WorkItem> =
