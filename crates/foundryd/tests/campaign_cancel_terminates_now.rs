@@ -7,7 +7,9 @@
 //!
 //! Evidence gates verified by this file:
 //!
-//! 1. **The agent process really dies.** A block spawns a real subprocess
+//! 1. **The agent process really dies** (an integration test: it needs real
+//!    processes; `foundry_blocks::shell` proves without one that every child is
+//!    started with `kill_on_drop`). A block spawns a real subprocess
 //!    through the same `ProcessShellGateway` the agent runner uses, and after
 //!    `CancelCampaign { terminate_now: true }` that process is gone. The chain
 //!    under test is: abort the task → drop its future → drop the
@@ -48,6 +50,7 @@ use foundry_sdk::event::{Event, EventType};
 use foundry_sdk::registry::Registry;
 use foundry_sdk::sentinel::SentinelStore;
 use foundry_sdk::task_block::{BlockKind, TaskBlock, TaskBlockResult};
+use foundry_sdk::test_support::MemoryDir;
 use foundryd::{
     proto::{CancelCampaignRequest, EmitRequest},
     service::{FoundryService, RuntimeContext, StoreConfig},
@@ -143,8 +146,8 @@ impl TaskBlock for HoldStoreLock {
 
 struct Harness {
     service: FoundryService,
-    /// Held so the temporary directory outlives the test.
-    _tmp: tempfile::TempDir,
+    /// Held so the directory outlives the test.
+    _tmp: MemoryDir,
 }
 
 fn make_harness(block: Box<dyn TaskBlock>, store_path: &std::path::Path) -> Harness {
@@ -153,7 +156,7 @@ fn make_harness(block: Box<dyn TaskBlock>, store_path: &std::path::Path) -> Harn
     engine.register(block);
     let engine = Arc::new(engine);
 
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = MemoryDir::new();
     let trace_writer =
         Arc::new(TraceWriter::new(tmp.path().to_str().expect("trace dir must be UTF-8")));
     let trace_store = Arc::new(TraceStore::with_trace_writer(
@@ -284,6 +287,7 @@ async fn wait_for<F: Fn() -> bool>(label: &str, timeout: Duration, condition: F)
 // ── Proof 1: the agent process dies ──────────────────────────────────────────
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "integration: sh, kill and a real directory"]
 async fn cancel_now_kills_the_running_agent_process() {
     let tmp = tempfile::tempdir().unwrap();
     let store_path = tmp.path().join("campaigns.json");
@@ -336,7 +340,7 @@ async fn cancel_now_kills_the_running_agent_process() {
 /// timeout is the real assertion.
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_now_reclaims_the_store_lock_held_by_the_aborted_task() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = MemoryDir::new();
     let store_path = tmp.path().join("campaigns.json");
     seed_active_campaign(&store_path);
 

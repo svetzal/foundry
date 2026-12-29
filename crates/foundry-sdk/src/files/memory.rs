@@ -348,6 +348,22 @@ impl Tree {
         Ok(())
     }
 
+    /// Take the advisory lock on `path` if it is free, creating its file, and
+    /// report whether it was.
+    pub(super) fn try_lock(&self, path: &Path) -> io::Result<bool> {
+        let key = normal(path);
+        if self.metadata(&key).is_err() {
+            self.write(&key, b"")?;
+        }
+        Ok(self.state().locked.insert(key))
+    }
+
+    /// Whether the advisory lock on the file at `path` is held.
+    pub(super) fn is_locked(&self, path: &Path) -> io::Result<bool> {
+        self.metadata(path)?;
+        Ok(self.state().locked.contains(&normal(path)))
+    }
+
     pub(super) fn unlock(&self, path: &Path) {
         self.state().locked.remove(&normal(path));
         self.released.notify_all();
@@ -460,6 +476,24 @@ mod tests {
         drop(held);
         waits.recv().unwrap();
         contender.join().unwrap();
+    }
+
+    #[test]
+    fn a_held_lock_is_refused_and_seen_until_it_is_dropped() {
+        let dir = MemoryDir::new();
+        let path = dir.path().join("daemon.lock");
+        assert_eq!(files::is_locked(&path).unwrap_err().kind(), ErrorKind::NotFound);
+        assert!(!path.present(), "a probe creates nothing");
+
+        let held = files::try_lock_exclusive(&path).unwrap().expect("nobody holds it");
+        files::write_synced(&path, "4242\n").unwrap();
+        assert!(files::try_lock_exclusive(&path).unwrap().is_none());
+        assert!(files::is_locked(&path).unwrap());
+        assert_eq!(files::read_to_string(&path).unwrap(), "4242\n");
+
+        drop(held);
+        assert!(!files::is_locked(&path).unwrap());
+        assert_eq!(files::read_to_string(&path).unwrap(), "4242\n");
     }
 
     #[test]

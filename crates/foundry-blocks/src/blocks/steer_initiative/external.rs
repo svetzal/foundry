@@ -1,28 +1,13 @@
 use foundry_sdk::files::FileProbe as _;
-use foundry_sdk::gateway::CommandResult;
 use foundry_sdk::initiative::derive::{IntentProjection, PublicationRef};
 use foundry_sdk::initiative::{Initiative, SteeringExternalContext, SteeringRepositoryIdentity};
 use foundry_sdk::registry::Registry;
 use std::path::Path;
 
 /// Runs one read-only command in a directory, as [`process`] does.
-pub(super) type Commands =
-    dyn Fn(&Path, &str, &[&str]) -> anyhow::Result<CommandResult> + Send + Sync;
-
-/// Run a real command and wait for it.
-pub(super) fn process(
-    root: &Path,
-    executable: &str,
-    args: &[&str],
-) -> anyhow::Result<CommandResult> {
-    let output = std::process::Command::new(executable).args(args).current_dir(root).output()?;
-    Ok(CommandResult {
-        stdout: String::from_utf8(output.stdout)?,
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        exit_code: output.status.code().unwrap_or(-1),
-        success: output.status.success(),
-    })
-}
+pub(super) use foundry_sdk::gateway::RepositoryCommands as Commands;
+/// Runs a real command and waits for it.
+pub(super) use foundry_sdk::gateway::run_repository_command as process;
 
 fn command(
     commands: &Commands,
@@ -93,7 +78,7 @@ pub fn capture(
 }
 
 /// [`capture`], reading repositories and intent through `commands`.
-pub(super) fn capture_with(
+pub fn capture_with(
     commands: &Commands,
     initiative: &Initiative,
     registry: &Registry,
@@ -153,7 +138,7 @@ pub fn validate_steering_external_context(
 
 /// [`validate_steering_external_context`], reading repositories and intent
 /// through `commands`.
-pub(super) fn validate_with(
+pub fn validate_with(
     commands: &Commands,
     expected: &SteeringExternalContext,
     registry: &Registry,
@@ -193,6 +178,8 @@ pub(super) fn validate_with(
 
 #[cfg(test)]
 mod publication_tests {
+    use foundry_sdk::gateway::CommandResult;
+
     use super::*;
 
     #[test]

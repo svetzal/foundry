@@ -154,19 +154,21 @@ Run all of these before considering work complete:
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='env TMPDIR=/nonexistent PATH=/nonexistent' \
+  cargo test --workspace --lib --bins --tests --no-fail-fast
+cargo test --workspace --doc
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 cargo deny check
 mdbook build book
 ```
 
-The first four are exactly what `.github/workflows/ci.yml` runs — **keep this
-list and that workflow in sync**. The doc check is easy to forget and fails the
+The first five and `cargo deny check` are exactly what
+`.github/workflows/ci.yml` runs — **keep this list and that workflow in sync**. The doc check is easy to forget and fails the
 build on things the other gates accept, notably a public item whose doc comment
 links to a private one (`rustdoc::private_intra_doc_links`). Passing the first
-three locally is not evidence CI will be green.
+four locally is not evidence CI will be green.
 
-`cargo deny check` and `mdbook build book` are not in CI but are required before
+`cargo deny check` and `mdbook build book` are required before
 a release, since the release contract covers dependencies and the book.
 
 Read and write files through `foundry_sdk::files`, so tests can use
@@ -177,27 +179,24 @@ Git's state runs on `foundry_sdk::test_support::MemoryGit`. A CLI command is
 tested in process: its `*_with` function takes a client of the real
 `FoundryService`, with no socket.
 
-No new gate test may need a process, a socket or a real directory. This check
-runs the gate's tests where neither a temporary directory nor a program on
-`PATH` exists, so those that need one fail:
+No gate test may need a process, a socket or a real directory. The third
+command above runs the gate's tests where neither a temporary directory nor a
+program on `PATH` exists, so those that need one fail. The runner variable is
+named after the build target: on an Apple Silicon Mac it is
+`CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER`. `cargo test --workspace` runs the
+same tests and the doctests without that check.
 
-```bash
-CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='env TMPDIR=/nonexistent PATH=/nonexistent' \
-  cargo test --workspace --lib --bins --tests --no-fail-fast
-```
+The check does not see sockets, absolute paths such as `/bin/sh`, or use of the
+real clock, so look for those in review.
 
-It does not see sockets, absolute paths such as `/bin/sh`, or use of the real
-clock. On 2026-12-28 it named 82 tests, all in `foundryd`: the work-ledger and
-prompt chain tests, `engine_remediation_tests`, `instance_lock`,
-`initiative_completion`, one `work_admission` test, the `claim_instance_*` tests
-of `main.rs`, and the `single_instance`, `initiative_grpc`,
-`campaign_cancel_terminates_now` and `control_plane_listen_addr` files. The
-other crates have none; keep them so. Move one of the 82 to the integration
-suite (`#[ignore = "integration: <what it needs>"]`) only after proving its
-decision without I/O.
+A test that needs a real tool is an integration test: mark it
+`#[ignore = "integration: <what it needs>"]`, and only after its decision is
+proved without I/O.
 
-The integration suite is not a gate. Run it on purpose, for example before a
-release:
+The integration suite is not a gate. `.github/workflows/integration.yml` runs it
+every night, and on demand (`gh workflow run integration.yml`). GitHub mails a
+failed scheduled run to whoever last edited its cron expression. Run it yourself
+before a release:
 
 ```bash
 cargo test --workspace -- --ignored --skip installed_claude --skip live_bun --skip live_npm --skip live_python
@@ -936,7 +935,8 @@ This project follows trunk-based development. `main` is the only long-lived bran
 
 ## CI / Release
 
-- **CI** runs on push/PR to `main`: fmt, clippy, test (`.github/workflows/ci.yml`)
+- **CI** runs on push/PR to `main`: fmt, clippy, test, doc, deny (`.github/workflows/ci.yml`)
+- **Integration** runs the ignored tests every night and on demand (`.github/workflows/integration.yml`)
 - **Release** runs on tag push (`v*`): builds macOS arm64, macOS x86_64, and Linux x86_64 binaries, creates a GitHub release with tarballs and checksums (`.github/workflows/release.yml`)
 
 **Do NOT use `foundry release foundry`.** The foundry release-chain workflow hangs silently when applied to foundry itself, because `foundryd` cannot replace the running `foundryd` binary mid-release. All other registered projects release via `foundry release <project>` normally; foundry itself must be released manually.

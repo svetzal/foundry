@@ -2,15 +2,17 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use foundry_sdk::files::FileProbe as _;
+use std::sync::Arc;
 use std::time::Duration;
 
 use foundry_sdk::campaign::{Campaign, CampaignStore};
+use foundry_sdk::test_support::{MemoryDir, MemoryGit};
 use foundryd::proto::{self};
 use serde_json::json;
 
 #[path = "support/registered_service.rs"]
 mod registered_service;
-use registered_service::{client, sample_registry};
+use registered_service::{client, client_with, sample_registry};
 
 fn seed(home: &std::path::Path) {
     let mut store = CampaignStore::default();
@@ -29,60 +31,26 @@ fn definition() -> String {
         "providers":{"formation":"claude","execution":"codex","review":"claude"}}).to_string()
 }
 
-/// Runs a fixture git command isolated from ambient command-line config.
-///
-/// A Foundry agent session injects `remote.origin.pushurl` through
-/// `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_*`, which would redirect the fixture's
-/// push to its local `origin` into a disabled remote. Git ignores the
-/// numbered keys once the count is removed.
-fn git(repo: &std::path::Path, args: &[&str]) {
-    let output = std::process::Command::new("git")
-        .args(args)
-        .current_dir(repo)
-        .env_remove("GIT_CONFIG_COUNT")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "git {args:?} failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-fn seed_outcome_repository(home: &std::path::Path) {
+/// The `sample` project's checkout, with one commit on `main` that its origin
+/// also holds.
+fn seed_outcome_repository(git: &MemoryGit, home: &std::path::Path) {
+    let (repo, origin) = (home.join("sample"), home.join("origin.git"));
+    let origin = origin.to_str().unwrap();
+    foundry_sdk::files::create_dir(&repo).unwrap();
+    git.git(&repo, &["init", "--quiet", "--initial-branch=main"]);
+    foundry_sdk::files::write(repo.join("README.md"), "Synthetic trunk").unwrap();
     for args in [
-        vec!["init", "--quiet", "--initial-branch=main"],
-        vec!["config", "user.name", "Test"],
-        vec!["config", "user.email", "test@example.invalid"],
+        &["add", "README.md"][..],
+        &["commit", "--quiet", "-m", "Seed trunk"],
+        &["init", "--quiet", "--bare", "--initial-branch=main", origin],
+        &["remote", "add", "origin", origin],
+        &["push", "--quiet", "origin", "main"],
     ] {
-        git(home, &args);
-    }
-    foundry_sdk::files::write(home.join(".gitignore"), "*\n!.gitignore\n!README.md\n").unwrap();
-    foundry_sdk::files::write(home.join("README.md"), "Synthetic trunk").unwrap();
-    for args in [
-        vec!["add", ".gitignore", "README.md"],
-        vec!["commit", "--quiet", "-m", "Seed trunk"],
-    ] {
-        git(home, &args);
-    }
-    let origin = home.join("origin.git");
-    for args in [
-        vec![
-            "init",
-            "--quiet",
-            "--bare",
-            "--initial-branch=main",
-            origin.to_str().unwrap(),
-        ],
-        vec!["remote", "add", "origin", origin.to_str().unwrap()],
-        vec!["push", "--quiet", "origin", "main"],
-    ] {
-        git(home, &args);
+        git.git(&repo, args);
     }
 }
 
-fn propose_test_outcome(home: &std::path::Path) {
+fn propose_test_outcome(git: &Arc<MemoryGit>, home: &std::path::Path) {
     use foundry_sdk::initiative::{DoneEvidence, IntegrationGateResult, OutcomeReview};
     let path = home.join("campaigns.json");
     let registry = sample_registry(home);
@@ -98,7 +66,8 @@ fn propose_test_outcome(home: &std::path::Path) {
             required: true,
             artifacts: vec![],
         });
-    let context = foundry_blocks::blocks::capture_initiative_external_context(
+    let context = foundry_blocks::blocks::capture_initiative_external_context_with(
+        git.commands().as_ref(),
         guard.store.find_initiative("shared").unwrap(),
         &registry,
     )
@@ -141,17 +110,18 @@ fn propose_test_outcome(home: &std::path::Path) {
 
 #[tokio::test]
 async fn typed_outcome_evidence_and_owner_confirmation_survive_rpc_round_trip() {
-    let home = tempfile::tempdir().unwrap();
-    seed_outcome_repository(home.path());
+    let home = MemoryDir::new();
+    let git = MemoryGit::new();
+    seed_outcome_repository(&git, home.path());
     seed(home.path());
-    let mut client = client(home.path());
+    let mut client = client_with(home.path(), &git);
     client
         .add_initiative(proto::AddInitiativeRequest {
             definition_json: definition(),
         })
         .await
         .unwrap();
-    propose_test_outcome(home.path());
+    propose_test_outcome(&git, home.path());
     let shown = client
         .get_initiative(proto::GetInitiativeRequest {
             name: "shared".into(),
@@ -201,7 +171,7 @@ async fn typed_outcome_evidence_and_owner_confirmation_survive_rpc_round_trip() 
 
 #[tokio::test]
 async fn typed_commands_fan_out_decisions_and_serve_owned_brief_and_findings() {
-    let home = foundry_sdk::test_support::MemoryDir::new();
+    let home = MemoryDir::new();
     seed(home.path());
     let mut client = client(home.path());
     let added = client
@@ -299,7 +269,7 @@ async fn typed_commands_fan_out_decisions_and_serve_owned_brief_and_findings() {
 
 #[tokio::test]
 async fn failed_mutation_preserves_the_store_and_returns_internal_through_the_client() {
-    let home = foundry_sdk::test_support::MemoryDir::new();
+    let home = MemoryDir::new();
     seed(home.path());
     let mut client = client(home.path());
     client
@@ -327,7 +297,7 @@ async fn failed_mutation_preserves_the_store_and_returns_internal_through_the_cl
 
 #[tokio::test]
 async fn concurrent_typed_steers_admit_once_and_explicit_owner_override_is_not_lost() {
-    let home = foundry_sdk::test_support::MemoryDir::new();
+    let home = MemoryDir::new();
     seed(home.path());
     let mut first = client(home.path());
     first
@@ -377,7 +347,7 @@ async fn concurrent_typed_steers_admit_once_and_explicit_owner_override_is_not_l
 
 #[tokio::test]
 async fn owner_hold_stays_passive_and_member_pin_releases_it() {
-    let home = foundry_sdk::test_support::MemoryDir::new();
+    let home = MemoryDir::new();
     seed(home.path());
     let mut client = client(home.path());
     client
@@ -456,7 +426,7 @@ async fn owner_hold_stays_passive_and_member_pin_releases_it() {
 
 #[tokio::test]
 async fn shared_budget_changes_only_through_initiative_and_never_after_terminal() {
-    let home = foundry_sdk::test_support::MemoryDir::new();
+    let home = MemoryDir::new();
     seed(home.path());
     let mut client = client(home.path());
     client
@@ -502,53 +472,28 @@ async fn shared_budget_changes_only_through_initiative_and_never_after_terminal(
 }
 
 /// Commit `projection` as the source repository's `.et/projection.json`.
-fn seed_tracker_source(source: &std::path::Path, projection: &serde_json::Value) {
-    for args in [
-        vec!["init", "--quiet"],
-        vec!["config", "user.email", "test@example.invalid"],
-        vec!["config", "user.name", "Test"],
-    ] {
-        assert!(
-            std::process::Command::new("git")
-                .args(args)
-                .current_dir(source)
-                .status()
-                .unwrap()
-                .success()
-        );
-    }
+fn seed_tracker_source(git: &MemoryGit, source: &std::path::Path, projection: &serde_json::Value) {
+    git.git(source, &["init", "--quiet"]);
     foundry_sdk::files::create_dir(source.join(".et")).unwrap();
     foundry_sdk::files::write(source.join(".et/projection.json"), projection.to_string()).unwrap();
-    assert!(
-        std::process::Command::new("git")
-            .args(["add", ".et/projection.json"])
-            .current_dir(source)
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(
-        std::process::Command::new("git")
-            .args(["commit", "--quiet", "-m", "Seed intent"])
-            .current_dir(source)
-            .status()
-            .unwrap()
-            .success()
-    );
+    git.git(source, &["add", ".et/projection.json"]);
+    git.git(source, &["commit", "--quiet", "-m", "Seed intent"]);
 }
 
 #[tokio::test]
 async fn derivation_reads_intent_on_the_daemon_and_keeps_targets_registered() {
-    let home = tempfile::tempdir().unwrap();
-    let source = tempfile::tempdir().unwrap();
+    let home = MemoryDir::new();
+    let source = MemoryDir::new();
+    let git = MemoryGit::new();
     seed_tracker_source(
+        &git,
         source.path(),
         &json!({
             "goals":[{"id":"outcome","description":"An approved outcome","success_criteria":"A verified contract"}],
             "interactions":[{"id":"contract","description":"Implement the contract","state":"create","goals":["outcome"]}], "journeys":[]
         }),
     );
-    let mut client = client(home.path());
+    let mut client = client_with(home.path(), &git);
     let request = |projects| proto::DeriveInitiativeRequest {
         from_ref: "et:goal:outcome".into(),
         projects,
@@ -618,7 +563,7 @@ async fn derivation_reads_intent_on_the_daemon_and_keeps_targets_registered() {
 
 #[tokio::test]
 async fn manual_campaign_completion_records_authoritative_milestone() {
-    let home = foundry_sdk::test_support::MemoryDir::new();
+    let home = MemoryDir::new();
     seed(home.path());
     let mut client = client(home.path());
     client
@@ -656,7 +601,7 @@ async fn initiative_attention_v1_provider_verifies_shared_contract() {
     let contract: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(contract["contract"], "foundry.initiative-attention");
     assert_eq!(contract["version"], 1);
-    let home = foundry_sdk::test_support::MemoryDir::new();
+    let home = MemoryDir::new();
     let path = home.path().join("campaigns.json");
     seed_attention_contract(&contract["seed"], &path);
     let mut client = client(home.path());
@@ -823,7 +768,7 @@ async fn initiative_control_v3_provider_verifies_shared_contract() {
             contract["seeds"].get(name).unwrap_or_else(|| panic!("undeclared seed {name}"))
         });
         let fixture = ControlFixture::seed(fragments);
-        let mut client = client(fixture.home());
+        let mut client = client_with(fixture.home(), &fixture.git);
         let mut minted = std::collections::HashMap::new();
         for scenario in group["scenarios"].as_array().unwrap() {
             verify_control_scenario(&mut client, &fixture, scenario, &mut minted).await;
@@ -838,13 +783,15 @@ const TRACKER_PLACEHOLDER: &str = "/sandbox/tracker";
 /// A Foundry home seeded from contract fragments, plus the Tracker repository
 /// that derive scenarios read.
 struct ControlFixture {
-    home: tempfile::TempDir,
-    tracker: Option<tempfile::TempDir>,
+    home: MemoryDir,
+    git: Arc<MemoryGit>,
+    tracker: Option<MemoryDir>,
 }
 
 impl ControlFixture {
     fn seed<'a>(fragments: impl IntoIterator<Item = &'a serde_json::Value>) -> Self {
-        let home = tempfile::tempdir().unwrap();
+        let home = MemoryDir::new();
+        let git = MemoryGit::new();
         let mut tracker = None;
         let mut store = CampaignStore::default();
         for fragment in fragments {
@@ -865,17 +812,17 @@ impl ControlFixture {
                 seed_recorded_brief(&mut store, home.path(), brief);
             }
             if let Some(proposal) = fragment.get("completion_proposal") {
-                seed_outcome_repository(home.path());
-                seed_completion_proposal(&mut store, home.path(), proposal);
+                seed_outcome_repository(&git, home.path());
+                seed_completion_proposal(&git, &mut store, home.path(), proposal);
             }
             if let Some(projection) = fragment.get("tracker_projection") {
-                let source = tempfile::tempdir().unwrap();
-                seed_tracker_source(source.path(), projection);
+                let source = MemoryDir::new();
+                seed_tracker_source(&git, source.path(), projection);
                 tracker = Some(source);
             }
         }
         store.save(&home.path().join("campaigns.json")).unwrap();
-        Self { home, tracker }
+        Self { home, git, tracker }
     }
 
     fn home(&self) -> &std::path::Path {
@@ -937,12 +884,14 @@ fn seed_recorded_brief(
 
 /// Propose done against the live snapshot of the seeded `sample` trunk.
 fn seed_completion_proposal(
+    git: &Arc<MemoryGit>,
     store: &mut CampaignStore,
     home: &std::path::Path,
     proposal: &serde_json::Value,
 ) {
     let name = proposal["initiative"].as_str().unwrap();
-    let context = foundry_blocks::blocks::capture_initiative_external_context(
+    let context = foundry_blocks::blocks::capture_initiative_external_context_with(
+        git.commands().as_ref(),
         store.find_initiative(name).unwrap(),
         &sample_registry(home),
     )
@@ -1485,7 +1434,7 @@ fn assert_brief_under_home(brief: &proto::InitiativeBrief, home: &std::path::Pat
 /// questions on different members: member scope alone must never resolve them.
 #[tokio::test]
 async fn decisions_answer_exact_ids_and_preserve_other_questions_through_rpc() {
-    let home = foundry_sdk::test_support::MemoryDir::new();
+    let home = MemoryDir::new();
     seed(home.path());
     let path = home.path().join("campaigns.json");
     let mut store = CampaignStore::load(&path).unwrap();
@@ -1560,7 +1509,7 @@ async fn decisions_answer_exact_ids_and_preserve_other_questions_through_rpc() {
 
 #[tokio::test]
 async fn status_notes_are_durable_observations_and_save_failure_is_atomic_through_rpc() {
-    let home = foundry_sdk::test_support::MemoryDir::new();
+    let home = MemoryDir::new();
     seed(home.path());
     let path = home.path().join("campaigns.json");
     let mut store = CampaignStore::load(&path).unwrap();
@@ -1647,7 +1596,7 @@ fn verify_recovery_response(response: &proto::RecoverResponse, case: &serde_json
 #[tokio::test]
 async fn typed_campaign_recheck_preserves_owner_controls_and_refuses_stale_or_empty_evidence() {
     use foundry_sdk::recovery::RecoveryKind;
-    let home = foundry_sdk::test_support::MemoryDir::new();
+    let home = MemoryDir::new();
     seed(home.path());
     let path = home.path().join("campaigns.json");
     let mut store = CampaignStore::load(&path).unwrap();
@@ -1723,7 +1672,7 @@ async fn typed_campaign_recheck_preserves_owner_controls_and_refuses_stale_or_em
 #[tokio::test]
 async fn typed_initiative_recheck_retains_questions_holds_budgets_and_records_no_policy() {
     use foundry_sdk::recovery::RecoveryKind;
-    let home = foundry_sdk::test_support::MemoryDir::new();
+    let home = MemoryDir::new();
     seed(home.path());
     let path = home.path().join("campaigns.json");
     let mut store = CampaignStore::load(&path).unwrap();
@@ -1764,7 +1713,7 @@ async fn typed_initiative_recheck_retains_questions_holds_budgets_and_records_no
 #[tokio::test]
 async fn failed_recovery_write_changes_no_state_or_events() {
     use foundry_sdk::recovery::RecoveryKind;
-    let home = foundry_sdk::test_support::MemoryDir::new();
+    let home = MemoryDir::new();
     seed(home.path());
     let path = home.path().join("campaigns.json");
     let mut store = CampaignStore::load(&path).unwrap();
@@ -1799,7 +1748,7 @@ async fn failed_recovery_write_changes_no_state_or_events() {
 async fn readiness_reads_wait_for_the_outcome_and_preserve_all_controls_without_writes() {
     use foundry_sdk::campaign::{CampaignCycle, CycleOutcome};
     use foundry_sdk::payload::TaskVerdict;
-    let home = foundry_sdk::test_support::MemoryDir::new();
+    let home = MemoryDir::new();
     seed(home.path());
     let path = home.path().join("campaigns.json");
     let mut store = CampaignStore::load(&path).unwrap();
@@ -1890,7 +1839,7 @@ async fn readiness_reads_wait_for_the_outcome_and_preserve_all_controls_without_
 
 #[tokio::test]
 async fn readiness_never_reports_ready_when_live_ledger_cannot_be_read() {
-    let home = foundry_sdk::test_support::MemoryDir::new();
+    let home = MemoryDir::new();
     seed(home.path());
     let mut store = CampaignStore::load(&home.path().join("campaigns.json")).unwrap();
     store

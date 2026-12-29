@@ -278,6 +278,11 @@ test can assert that a flag such as `--no-verify` was sent. Its clock is its
 own: it moves on one second for each command, and `MemoryGit::starting_at` and
 `git_at` set it.
 
+A service, the admission boundary or a CLI command reads repositories through
+`RepositoryCommands`, a synchronous function. `git.commands()` is that function
+for the same `MemoryGit`: pass it to `FoundryService::with_commands`,
+`DurableWorkAdmission::with_commands` or a `*_with` function.
+
 It models only the commands Foundry issues and panics on any other. It has no
 hooks, tags or `.gitignore`, and two sides that both change one file always
 conflict. When you add a command to it, add the same step to
@@ -286,12 +291,23 @@ conflict. When you add a command to it, add the same step to
 
 Prove the block's decision in one of these ways first. Keep a real-tool test only for what
 the real tool must show, and mark it
-`#[ignore = "integration: <what it needs>"]`. The gates do not run those tests;
-run them on purpose, for example before a release:
+`#[ignore = "integration: <what it needs>"]`. The gates do not run those tests.
+The Integration workflow (`.github/workflows/integration.yml`) runs them every
+night; run them yourself before a release:
 
 ```bash
 cargo test --workspace -- --ignored --skip installed_claude --skip live_bun --skip live_npm --skip live_python
 ```
+
+CI runs the other tests where neither a temporary directory nor a program on
+`PATH` exists, so a test that needs one fails there. Run the same check locally:
+
+```bash
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='env TMPDIR=/nonexistent PATH=/nonexistent' \
+  cargo test --workspace --lib --bins --tests --no-fail-fast
+```
+
+It does not see sockets, absolute program paths or the real clock.
 
 ### Stand-in scripts on disk
 

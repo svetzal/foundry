@@ -619,10 +619,13 @@ async fn resuming_a_red_ci_follow_up_admits_a_task_from_trunk_that_continues_it(
     let ctx = f.ctx();
 
     let admitted = crate::service::work_item_ops::resume_item(
-        &f.store_path,
-        &f.campaigns_path,
+        &crate::service::work_item_ops::ResumeStores {
+            ledger: &f.store_path,
+            campaigns: &f.campaigns_path,
+            pacing: &pacing_paths_beside(&f.store_path),
+            commands: &foundry_sdk::test_support::MemoryGit::new().commands(),
+        },
         &ctx,
-        &pacing_paths_beside(&f.store_path),
         red.id.clone(),
         "desk (trunk CI test)".into(),
         crate::service::work_item_ops::ScheduleHints::default(),

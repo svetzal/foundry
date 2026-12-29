@@ -880,11 +880,9 @@ impl FoundryService {
         item: &str,
         directed: DirectedResume,
     ) -> Result<String, Status> {
-        let child = work_item_ops::admit_resume_with_campaigns(
-            &self.work_items_path,
-            &self.campaigns_path,
+        let child = work_item_ops::admit_resume(
+            &self.resume_stores(),
             &self.ctx,
-            &self.pacing,
             item.to_owned(),
             ResumeSource::Directed(directed),
             ScheduleHints::default(),

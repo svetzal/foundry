@@ -13,7 +13,6 @@
 use foundry_sdk::files::FileProbe as _;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::Command;
 use std::sync::{Arc, Mutex, RwLock};
 
 use foundry_sdk::event::{Event, EventType, mint_trace_id};
@@ -23,7 +22,7 @@ use foundry_sdk::task_block::TaskBlock as _;
 use foundry_sdk::throttle::Throttle;
 use foundry_sdk::work_item::{WorkItem, WorkItemKind, WorkItemState, WorkItemStore, WorkLane};
 
-use super::test_helpers;
+use super::test_helpers::{self, GitMachine};
 use foundry_engine::engine::Engine;
 
 /// An agent gateway that reads the work-item ledger from disk every time it is
@@ -65,81 +64,36 @@ impl AgentGateway for LedgerReadingAgent {
     }
 }
 
-fn git_ok(cwd: Option<&Path>, args: &[&str]) -> bool {
-    let mut command = Command::new("git");
-    command
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .args(args);
-    for index in 0..8 {
-        command.env_remove(format!("GIT_CONFIG_KEY_{index}"));
-        command.env_remove(format!("GIT_CONFIG_VALUE_{index}"));
-    }
-    if let Some(cwd) = cwd {
-        command.current_dir(cwd);
-    }
-    command.status().unwrap().success()
-}
-
-/// A project checkout with a pushable origin and a trivially passing gate —
-/// the same fixture `task_workflow_happy_path` uses.
-fn task_project(dir: &Path) -> PathBuf {
-    let remote = dir.join("remote.git");
-    let remote_url = format!("file://{}", remote.display());
-    let checkout = dir.join("checkout");
-    assert!(git_ok(None, &["init", "--bare", remote.to_str().unwrap()]));
-    assert!(git_ok(None, &["init", "-b", "main", checkout.to_str().unwrap()]));
-    assert!(git_ok(Some(&checkout), &["config", "user.email", "foundry-test@example.com"]));
-    assert!(git_ok(Some(&checkout), &["config", "user.name", "Foundry Test"]));
-    foundry_sdk::files::write(checkout.join("CHARTER.md"), "a".repeat(100)).unwrap();
-    foundry_sdk::files::write(
-        checkout.join(".hone-gates.json"),
-        r#"{"gates":[{"name":"fmt","command":"true","required":true}]}"#,
-    )
-    .unwrap();
-    assert!(git_ok(Some(&checkout), &["add", "CHARTER.md", ".hone-gates.json"]));
-    assert!(git_ok(Some(&checkout), &["commit", "-m", "initial"]));
-    assert!(git_ok(Some(&checkout), &["remote", "add", "origin", &remote_url]));
-    let _ = Command::new("git")
-        .current_dir(&checkout)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .args(["config", "--unset-all", "remote.origin.pushurl"])
-        .status();
-    assert!(git_ok(Some(&checkout), &["remote", "set-url", "--push", "origin", &remote_url]));
-    assert!(git_ok(Some(&checkout), &["push", "-u", "origin", "main"]));
-    checkout
-}
-
-/// The worktrees root kept beside a test ledger, where real Git can use it.
+/// The worktrees root kept beside a test ledger, where a test can inspect it.
 fn worktrees_beside(store_path: &Path) -> PathBuf {
     store_path.with_file_name("worktrees")
 }
 
 /// The execution block, creating its worktrees beside the test ledger.
 fn execute_plan(
+    git: &GitMachine,
     agent: Arc<dyn AgentGateway>,
     registry: Arc<RwLock<Registry>>,
     store_path: &Path,
 ) -> foundry_blocks::blocks::ExecutePlan {
-    foundry_blocks::blocks::ExecutePlan::new(agent, registry)
+    foundry_blocks::blocks::ExecutePlan::with_gateways(agent, registry, git.shell())
         .with_worktrees(worktrees_beside(store_path))
 }
 
 /// The landing block, writing its preservation bundles beside the test ledger.
 fn finalize_task(
+    git: &GitMachine,
     registry: Arc<RwLock<Registry>>,
     store_path: &Path,
 ) -> foundry_blocks::blocks::FinalizeTask {
-    foundry_blocks::blocks::FinalizeTask::new(registry)
+    foundry_blocks::blocks::FinalizeTask::with_gateways(registry, git.shell())
         .with_preserved(store_path.with_file_name("preserved"))
 }
 
 /// The real task chain, with durable admission and typed settlement as
 /// `foundryd` registers them.
 fn task_engine(
+    git: &GitMachine,
     agent: Arc<dyn AgentGateway>,
     registry: Arc<RwLock<Registry>>,
     store_path: &Path,
@@ -149,10 +103,10 @@ fn task_engine(
     engine.register(Box::new(foundry_blocks::blocks::CheckCharter::new(registry.clone())));
     test_helpers::register_gate_scaffold(&mut engine, shell, registry.clone());
     engine.register(Box::new(foundry_blocks::blocks::DirectPrompt));
-    register_ledger_blocks(&mut engine, store_path, &registry);
-    engine.register(Box::new(execute_plan(agent.clone(), registry.clone(), store_path)));
+    register_ledger_blocks(git, &mut engine, store_path, &registry);
+    engine.register(Box::new(execute_plan(git, agent.clone(), registry.clone(), store_path)));
     engine.register(Box::new(foundry_blocks::blocks::ReviewTask::new(agent, registry.clone())));
-    engine.register(Box::new(finalize_task(registry, store_path)));
+    engine.register(Box::new(finalize_task(git, registry, store_path)));
     engine
 }
 
@@ -217,7 +171,7 @@ pub(super) async fn admit_and_run(
         loop {
             tokio::select! {
                 result = &mut traversal => return result.unwrap().events,
-                () = tokio::task::yield_now() => { scheduler.tick().await; },
+                () = tokio::time::sleep(std::time::Duration::from_millis(1)) => { scheduler.tick().await; },
             }
         }
     })
@@ -254,10 +208,10 @@ pub(super) fn settle_queued_reasons(items: &mut [WorkItem]) {
 ///
 /// One repository runs one item at a time, so a task that must settle while
 /// another runs needs a second registered repository.
-fn register_other_repository(dir: &Path, registry: &Arc<RwLock<Registry>>) {
+fn register_other_repository(git: &GitMachine, dir: &Path, registry: &Arc<RwLock<Registry>>) {
     let other_dir = dir.join("other");
     foundry_sdk::files::create_dir(&other_dir).unwrap();
-    let other_checkout = task_project(&other_dir);
+    let other_checkout = git.task_project(&other_dir);
     let mut registry = registry.write().unwrap();
     let mut other = registry.projects[0].clone();
     other.name = "other-project".into();
@@ -267,6 +221,7 @@ fn register_other_repository(dir: &Path, registry: &Arc<RwLock<Registry>>) {
 
 /// Bind admission and event routing to the same durable writer and broadcast.
 fn with_runtime_admission(
+    git: &GitMachine,
     engine: Engine,
     store_path: &Path,
     registry: Arc<RwLock<Registry>>,
@@ -281,7 +236,8 @@ fn with_runtime_admission(
         event_tx.clone(),
         writer.clone(),
         trace_writer,
-    );
+    )
+    .with_commands(git.commands());
     engine
         .with_event_writer(writer)
         .with_event_broadcaster(event_tx)
@@ -290,6 +246,7 @@ fn with_runtime_admission(
 
 /// Durable admission and the typed task settlement blocks.
 fn register_ledger_blocks(
+    git: &GitMachine,
     engine: &mut Engine,
     store_path: &Path,
     registry: &Arc<RwLock<Registry>>,
@@ -297,6 +254,7 @@ fn register_ledger_blocks(
     let dir = store_path.parent().unwrap();
     let (event_tx, _) = tokio::sync::broadcast::channel(256);
     *engine = with_runtime_admission(
+        git,
         std::mem::take(engine),
         store_path,
         registry.clone(),
@@ -314,7 +272,8 @@ fn register_ledger_blocks(
             store_path.to_path_buf(),
             registry.clone(),
         )
-        .with_worktrees(worktrees_beside(store_path)),
+        .with_worktrees(worktrees_beside(store_path))
+        .with_shell(git.shell()),
     ));
 }
 
@@ -337,11 +296,12 @@ fn task_dispatch(project: &str, prompt: &str, extra: &serde_json::Value) -> Even
 /// Run one task dispatch through the chain and return the agent probe, the
 /// ledger afterwards, and every event the chain produced.
 async fn run_dispatch(
+    git: &GitMachine,
     dir: &Path,
     prompt: &str,
     extra: &serde_json::Value,
 ) -> (Arc<LedgerReadingAgent>, WorkItemStore, Vec<Event>) {
-    let checkout = task_project(dir);
+    let checkout = git.task_project(dir);
     let store_path = dir.join("work-items.json");
     let registry = test_helpers::registry_with_project("test-project", checkout.to_str().unwrap());
     let agent = LedgerReadingAgent::new(
@@ -351,7 +311,7 @@ async fn run_dispatch(
             "```json\n{\"verdict\":\"complete\"}\n```",
         ],
     );
-    let engine = Arc::new(task_engine(agent.clone(), registry.clone(), &store_path));
+    let engine = Arc::new(task_engine(git, agent.clone(), registry.clone(), &store_path));
     let events = admit_and_run(
         &engine,
         &registry,
@@ -363,11 +323,13 @@ async fn run_dispatch(
     (agent, store, events)
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_task_dispatch_is_running_in_the_ledger_before_the_agent_is_invoked() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
+    let git = GitMachine::memory();
     let (agent, store, events) =
-        run_dispatch(dir.path(), "Add a --quiet flag to the CLI.", &serde_json::json!({})).await;
+        run_dispatch(&git, dir.path(), "Add a --quiet flag to the CLI.", &serde_json::json!({}))
+            .await;
 
     let at_first_call = agent.ledger_at_first_invocation();
     assert_eq!(
@@ -394,10 +356,12 @@ async fn a_task_dispatch_is_running_in_the_ledger_before_the_agent_is_invoked() 
     assert_eq!(store.items[0].disposition.clone().unwrap().verdict.as_deref(), Some("complete"));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_campaign_cycle_dispatch_records_its_campaign_lane_and_origin() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
+    let git = GitMachine::memory();
     let (agent, store, _) = run_dispatch(
+        &git,
         dir.path(),
         "Close the next gap in the CLI surface.",
         &serde_json::json!({"campaign": "tidy-cli", "campaign_cycle": 4}),
@@ -415,14 +379,15 @@ async fn a_campaign_cycle_dispatch_records_its_campaign_lane_and_origin() {
     assert_eq!(store.items[0].kind, WorkItemKind::CampaignCycle);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_majors_lane_dispatch_records_the_major_upgrade_kind_and_maintenance_lane() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
+    let git = GitMachine::memory();
     // The objective the nightly majors lane writes, verbatim.
     let objective = "Upgrade serde from 1.0.0 to 2.0.0 in test-project: adapt call sites, \
                      keep all gates green. The cargo dependency is declared in the repository \
                      root. Change only what this upgrade needs.";
-    let (agent, store, _) = run_dispatch(dir.path(), objective, &serde_json::json!({})).await;
+    let (agent, store, _) = run_dispatch(&git, dir.path(), objective, &serde_json::json!({})).await;
 
     let at_first_call = agent.ledger_at_first_invocation();
     assert_eq!(at_first_call.len(), 1);
@@ -439,17 +404,18 @@ async fn a_majors_lane_dispatch_records_the_major_upgrade_kind_and_maintenance_l
 /// then `prepare_task_workspace` cannot fetch a base to branch from, so the
 /// chain emits `task_run_completed` with a `runner_error` and the agent never
 /// runs. The item must not be left running.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_dispatch_that_fails_before_the_agent_runs_settles_failed_with_the_reason() {
-    let dir = tempfile::tempdir().unwrap();
-    let checkout = task_project(dir.path());
+    let dir = foundry_sdk::test_support::MemoryDir::new();
+    let git = GitMachine::memory();
+    let checkout = git.task_project(dir.path());
     let absent = format!("file://{}", dir.path().join("absent.git").display());
-    assert!(git_ok(Some(&checkout), &["remote", "set-url", "origin", &absent]));
+    git.git(&checkout, &["remote", "set-url", "origin", &absent]);
 
     let store_path = dir.path().join("work-items.json");
     let registry = test_helpers::registry_with_project("test-project", checkout.to_str().unwrap());
     let agent = LedgerReadingAgent::new(store_path.clone(), vec!["never reached"]);
-    let engine = Arc::new(task_engine(agent.clone(), registry.clone(), &store_path));
+    let engine = Arc::new(task_engine(&git, agent.clone(), registry.clone(), &store_path));
 
     let events = admit_and_run(
         &engine,
@@ -481,10 +447,11 @@ async fn a_dispatch_that_fails_before_the_agent_runs_settles_failed_with_the_rea
 
 /// The ledger's events are engine events like any other: they reach the Watch
 /// broadcast and the durable JSONL log.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn one_dispatch_broadcasts_and_logs_its_three_work_item_events() {
-    let dir = tempfile::tempdir().unwrap();
-    let checkout = task_project(dir.path());
+    let dir = foundry_sdk::test_support::MemoryDir::new();
+    let git = GitMachine::memory();
+    let checkout = git.task_project(dir.path());
     let store_path = dir.path().join("work-items.json");
     let events_dir = dir.path().join("events");
     let registry = test_helpers::registry_with_project("test-project", checkout.to_str().unwrap());
@@ -499,7 +466,7 @@ async fn one_dispatch_broadcasts_and_logs_its_three_work_item_events() {
     let (tx, mut rx) = tokio::sync::broadcast::channel(256);
     let writer = Arc::new(foundry_engine::event_writer::EventWriter::new(events_dir.clone()));
     let engine = Arc::new(
-        task_engine(agent, registry.clone(), &store_path)
+        task_engine(&git, agent, registry.clone(), &store_path)
             .with_event_broadcaster(tx)
             .with_event_writer(writer),
     );
@@ -625,17 +592,18 @@ impl foundry_sdk::task_block::TaskBlock for FailingTaskPreflight {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_charter_failed_dispatch_settles_failed_without_ever_invoking_the_agent() {
-    let dir = tempfile::tempdir().unwrap();
-    let checkout = task_project(dir.path());
+    let dir = foundry_sdk::test_support::MemoryDir::new();
+    let git = GitMachine::memory();
+    let checkout = git.task_project(dir.path());
     // The one thing that makes the charter check fail: no intent documentation.
     foundry_sdk::files::remove_file(checkout.join("CHARTER.md")).unwrap();
 
     let store_path = dir.path().join("work-items.json");
     let registry = test_helpers::registry_with_project("test-project", checkout.to_str().unwrap());
     let agent = LedgerReadingAgent::new(store_path.clone(), vec!["never reached"]);
-    let engine = Arc::new(task_engine(agent.clone(), registry.clone(), &store_path));
+    let engine = Arc::new(task_engine(&git, agent.clone(), registry.clone(), &store_path));
 
     let events = admit_and_run(
         &engine,
@@ -674,10 +642,11 @@ async fn a_charter_failed_dispatch_settles_failed_without_ever_invoking_the_agen
     assert_eq!(store.items[0].lane, WorkLane::Interactive);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_preflight_failed_dispatch_settles_failed_naming_the_gate_without_invoking_the_agent() {
-    let dir = tempfile::tempdir().unwrap();
-    let checkout = task_project(dir.path());
+    let dir = foundry_sdk::test_support::MemoryDir::new();
+    let git = GitMachine::memory();
+    let checkout = git.task_project(dir.path());
     let store_path = dir.path().join("work-items.json");
     let registry = test_helpers::registry_with_project("test-project", checkout.to_str().unwrap());
     let agent = LedgerReadingAgent::new(store_path.clone(), vec!["never reached"]);
@@ -686,13 +655,13 @@ async fn a_preflight_failed_dispatch_settles_failed_naming_the_gate_without_invo
     engine.register(Box::new(foundry_blocks::blocks::CheckCharter::new(registry.clone())));
     engine.register(Box::new(FailingTaskPreflight));
     engine.register(Box::new(foundry_blocks::blocks::DirectPrompt));
-    register_ledger_blocks(&mut engine, &store_path, &registry);
-    engine.register(Box::new(execute_plan(agent.clone(), registry.clone(), &store_path)));
+    register_ledger_blocks(&git, &mut engine, &store_path, &registry);
+    engine.register(Box::new(execute_plan(&git, agent.clone(), registry.clone(), &store_path)));
     engine.register(Box::new(foundry_blocks::blocks::ReviewTask::new(
         agent.clone(),
         registry.clone(),
     )));
-    engine.register(Box::new(finalize_task(registry.clone(), &store_path)));
+    engine.register(Box::new(finalize_task(&git, registry.clone(), &store_path)));
     let engine = Arc::new(engine);
 
     let events = admit_and_run(
@@ -721,18 +690,20 @@ async fn a_preflight_failed_dispatch_settles_failed_naming_the_gate_without_invo
 
 /// The ledger's events are engine events like any other even when the dispatch
 /// never reaches an agent: the whole record still reaches the broadcast.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_charter_failed_dispatch_broadcasts_its_three_work_item_events() {
-    let dir = tempfile::tempdir().unwrap();
-    let checkout = task_project(dir.path());
+    let dir = foundry_sdk::test_support::MemoryDir::new();
+    let git = GitMachine::memory();
+    let checkout = git.task_project(dir.path());
     foundry_sdk::files::remove_file(checkout.join("CHARTER.md")).unwrap();
     let store_path = dir.path().join("work-items.json");
     let registry = test_helpers::registry_with_project("test-project", checkout.to_str().unwrap());
     let agent = LedgerReadingAgent::new(store_path.clone(), vec!["never reached"]);
 
     let (tx, mut rx) = tokio::sync::broadcast::channel(256);
-    let engine =
-        Arc::new(task_engine(agent, registry.clone(), &store_path).with_event_broadcaster(tx));
+    let engine = Arc::new(
+        task_engine(&git, agent, registry.clone(), &store_path).with_event_broadcaster(tx),
+    );
 
     admit_and_run(
         &engine,
@@ -838,15 +809,17 @@ impl AgentGateway for ContinuationAgent {
 }
 
 fn resume_service(
+    git: &GitMachine,
     dir: &Path,
     registry: Arc<RwLock<Registry>>,
     engine: Engine,
 ) -> (crate::chain_tests::InProcessClient, tokio::sync::broadcast::Receiver<Event>) {
-    let (client, events, _) = resume_service_tracked(dir, registry, engine);
+    let (client, events, _) = resume_service_tracked(git, dir, registry, engine);
     (client, events)
 }
 
 fn resume_service_tracked(
+    git: &GitMachine,
     dir: &Path,
     registry: Arc<RwLock<Registry>>,
     engine: Engine,
@@ -864,6 +837,7 @@ fn resume_service_tracked(
     let writer = Arc::new(foundry_engine::event_writer::EventWriter::new(dir.join("events")));
     let engine = if engine.admission_wake().is_some() {
         with_runtime_admission(
+            git,
             engine,
             &ledger,
             registry.clone(),
@@ -911,7 +885,8 @@ fn resume_service_tracked(
             scheduler_reload: Arc::new(tokio::sync::Notify::new()),
         },
     )
-    .with_pacing(pacing_paths_beside(&ledger), wake);
+    .with_pacing(pacing_paths_beside(&ledger), wake)
+    .with_commands(git.commands());
     let client = crate::chain_tests::in_process_client(service);
     (client, events, tracker)
 }
@@ -934,12 +909,12 @@ pub(super) fn assert_released_after_successor_settled(after: &WorkItem, before: 
     assert!(cleanup.iter().all(|e| e.deleted), "{cleanup:?}");
 }
 
-fn preserved_parent(checkout: &Path) -> WorkItem {
-    assert!(git_ok(Some(checkout), &["checkout", "-b", "foundry-task/preserved-work"]));
+fn preserved_parent(git: &GitMachine, checkout: &Path) -> WorkItem {
+    git.git(checkout, &["checkout", "-b", "foundry-task/preserved-work"]);
     foundry_sdk::files::write(checkout.join("preserved.txt"), "preserved change").unwrap();
-    assert!(git_ok(Some(checkout), &["add", "preserved.txt"]));
-    assert!(git_ok(Some(checkout), &["commit", "-m", "preserved work"]));
-    assert!(git_ok(Some(checkout), &["checkout", "main"]));
+    git.git(checkout, &["add", "preserved.txt"]);
+    git.git(checkout, &["commit", "-m", "preserved work"]);
+    git.git(checkout, &["checkout", "main"]);
     let mut parent = WorkItem::dispatched(
         foundry_sdk::work_item::WorkItemSpec {
             project: "test-project".to_string(),
@@ -966,31 +941,27 @@ fn preserved_parent(checkout: &Path) -> WorkItem {
     parent
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn resume_generated_client_runs_preserved_tree_and_settles_exact_parent_on_landing() {
-    if std::env::var_os("FOUNDRY_RESUME_CLEANUP_CHILD").is_none() {
-        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "chain_tests::work_ledger_test::resume_generated_client_runs_preserved_tree_and_settles_exact_parent_on_landing", "--nocapture"])
-            .env("FOUNDRY_RESUME_CLEANUP_CHILD", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env_remove("GIT_CONFIG_COUNT")
-            .env_remove("GIT_CONFIG_PARAMETERS")
-            .output().await.unwrap();
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        return;
-    }
     for source in ["local", "remote", "bundle"] {
-        assert_resume_landing(source).await;
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        assert_resume_landing(&GitMachine::memory(), dir.path(), source).await;
+    }
+}
+
+/// The same journey on installed Git, whose worktrees, rebase, leases and
+/// bundles the in-memory one only models.
+#[tokio::test]
+#[ignore = "integration: git and a real directory"]
+async fn a_resumed_task_lands_on_installed_git_from_every_preservation_source() {
+    for source in ["local", "remote", "bundle"] {
+        let dir = tempfile::tempdir().unwrap();
+        assert_resume_landing(&GitMachine::installed(), dir.path(), source).await;
     }
 }
 
 fn assert_resume_branch_cleanup(
+    git: &GitMachine,
     checkout: &Path,
     source: &str,
     landed: &WorkItem,
@@ -1002,23 +973,21 @@ fn assert_resume_branch_cleanup(
         "{source}: {child_disposition:?}"
     );
     let task_branch = child_disposition.task_branch.as_deref().unwrap();
-    assert!(!git_ok(
-        Some(checkout),
-        &["show-ref", "--verify", &format!("refs/heads/{task_branch}")]
-    ));
+    assert!(
+        !git.succeeds(checkout, &["show-ref", "--verify", &format!("refs/heads/{task_branch}")])
+    );
     if source == "remote" {
         // The isolated fixture has a pushable origin. The parent's durable ref
         // disappears after the child lands, while the name stays in the ledger.
-        let remote = Command::new("git")
-            .current_dir(checkout)
-            .args([
+        let remaining = git.git(
+            checkout,
+            &[
                 "ls-remote",
                 "--heads",
                 "origin",
                 "refs/heads/foundry-task/preserved-work",
-            ])
-            .output()
-            .unwrap();
+            ],
+        );
         assert!(
             landed
                 .disposition
@@ -1028,26 +997,20 @@ fn assert_resume_branch_cleanup(
                 .iter()
                 .any(|r| r.remote && r.deleted)
         );
-        assert!(remote.status.success());
-        assert!(
-            remote.stdout.is_empty(),
-            "expected `remote.stdout` to be empty: {:?}",
-            remote.stdout
-        );
+        assert_eq!(remaining, "");
     }
 }
 
-async fn assert_resume_landing(source: &str) {
-    let dir = tempfile::tempdir().unwrap();
-    let checkout = task_project(dir.path());
-    let mut parent = preserved_parent(&checkout);
-    let base = preservation_source(&checkout, dir.path(), source);
+async fn assert_resume_landing(git: &GitMachine, dir: &Path, source: &str) {
+    let checkout = git.task_project(dir);
+    let mut parent = preserved_parent(git, &checkout);
+    let base = preservation_source(git, &checkout, dir, source);
     parent.disposition.as_mut().unwrap().preservation_ref = Some(base.clone());
     let mut sibling = parent.clone();
     sibling.id = "wi_unrelated_sibling".to_string();
     sibling.disposition.as_mut().unwrap().preservation_ref =
         Some("unrelated-missing-ref".to_string());
-    let ledger = dir.path().join("work-items.json");
+    let ledger = dir.join("work-items.json");
     WorkItemStore {
         version: 1,
         items: vec![parent.clone(), sibling.clone()],
@@ -1061,8 +1024,8 @@ async fn assert_resume_landing(source: &str) {
         calls: Mutex::new(0),
         verdict: r#"{"verdict":"complete"}"#,
     });
-    let engine = continuation_engine(agent.clone(), registry.clone(), &ledger);
-    let (mut client, mut events) = resume_service(dir.path(), registry, engine);
+    let engine = continuation_engine(git, agent.clone(), registry.clone(), &ledger);
+    let (mut client, mut events) = resume_service(git, dir, registry, engine);
     let watch = client
         .watch(crate::proto::WatchRequest {
             project: parent.project.clone(),
@@ -1103,7 +1066,7 @@ async fn assert_resume_landing(source: &str) {
     let child_item = store.find(&child.id).unwrap();
     assert_eq!(landed.state, WorkItemState::Landed);
     assert_eq!(child_item.state, WorkItemState::Landed);
-    assert_resume_branch_cleanup(&checkout, source, landed, child_item);
+    assert_resume_branch_cleanup(git, &checkout, source, landed, child_item);
     assert_eq!(store.find(&sibling.id), Some(&sibling));
     assert_eq!(landed.origin, parent.origin);
     assert_eq!(
@@ -1112,12 +1075,7 @@ async fn assert_resume_landing(source: &str) {
     );
     let commit = landed.disposition.as_ref().unwrap().landed_commit.as_ref().unwrap();
     assert_eq!(child_item.disposition.as_ref().unwrap().landed_commit.as_ref(), Some(commit));
-    let actual = Command::new("git")
-        .current_dir(&checkout)
-        .args(["rev-parse", "main"])
-        .output()
-        .unwrap();
-    assert_eq!(String::from_utf8(actual.stdout).unwrap().trim(), commit);
+    assert_eq!(&git.hash(&checkout, "main"), commit);
     let dispatch = observed.iter().find(|e| e.event_type == EventType::ExecutionRequested).unwrap();
     assert_eq!(dispatch.payload["base_ref"], base);
     assert_eq!(dispatch.payload["prompt"], parent.objective);
@@ -1131,17 +1089,18 @@ async fn assert_resume_landing(source: &str) {
             .item
             .unwrap();
         assert_eq!(read.landed_commit.as_ref(), Some(commit));
-        assert_lifecycle_log_matches(&dir.path().join("events"), id, &observed);
+        assert_lifecycle_log_matches(&dir.join("events"), id, &observed);
     }
     assert_terminal_redelivery_is_inert(&ledger, &observed).await;
     assert_eq!(*agent.calls.lock().unwrap(), 2);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn resume_generated_client_refuses_every_other_state_and_failed_admission_changes_nothing() {
-    let dir = tempfile::tempdir().unwrap();
-    let checkout = task_project(dir.path());
-    let parent = preserved_parent(&checkout);
+    let dir = foundry_sdk::test_support::MemoryDir::new();
+    let git = GitMachine::memory();
+    let checkout = git.task_project(dir.path());
+    let parent = preserved_parent(&git, &checkout);
     let ledger = dir.path().join("work-items.json");
     let registry = test_helpers::registry_with_project("test-project", checkout.to_str().unwrap());
     let mut items = vec![parent.clone()];
@@ -1178,7 +1137,7 @@ async fn resume_generated_client_refuses_every_other_state_and_failed_admission_
     }
     .save(&ledger)
     .unwrap();
-    let (mut client, mut events) = resume_service(dir.path(), registry, Engine::new());
+    let (mut client, mut events) = resume_service(&git, dir.path(), registry, Engine::new());
     let before = foundry_sdk::files::read(&ledger).unwrap();
     for other in items.iter().skip(1) {
         let error = client
@@ -1232,26 +1191,23 @@ async fn resume_generated_client_refuses_every_other_state_and_failed_admission_
 }
 
 fn continuation_engine(
+    git: &GitMachine,
     agent: Arc<dyn AgentGateway>,
     registry: Arc<RwLock<Registry>>,
     ledger: &Path,
 ) -> Engine {
     let mut engine = Engine::new();
     engine.register(Box::new(foundry_blocks::blocks::CheckCharter::new(registry.clone())));
-    test_helpers::register_gate_scaffold(
-        &mut engine,
-        Arc::new(foundry_blocks::gateway::ProcessShellGateway),
-        registry.clone(),
-    );
+    test_helpers::register_gate_scaffold(&mut engine, git.shell(), registry.clone());
     engine.register(Box::new(foundry_blocks::blocks::DirectPrompt));
-    register_ledger_blocks(&mut engine, ledger, &registry);
-    engine.register(Box::new(execute_plan(agent.clone(), registry.clone(), ledger)));
+    register_ledger_blocks(git, &mut engine, ledger, &registry);
+    engine.register(Box::new(execute_plan(git, agent.clone(), registry.clone(), ledger)));
     engine.register(Box::new(foundry_blocks::blocks::ReviewTask::new(agent, registry.clone())));
-    engine.register(Box::new(finalize_task(registry, ledger)));
+    engine.register(Box::new(finalize_task(git, registry, ledger)));
     engine
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn resume_nonlanding_results_and_pre_agent_failure_keep_parent_open() {
     for (verdict, expected, mode) in [
         (r#"{"verdict":"complete"}"#, WorkItemState::Landed, "no-deliverable"),
@@ -1269,14 +1225,12 @@ async fn resume_nonlanding_results_and_pre_agent_failure_keep_parent_open() {
         ("agent failure", WorkItemState::Failed, "normal"),
         (r#"{"verdict":"complete"}"#, WorkItemState::Failed, "no-charter"),
     ] {
-        let dir = tempfile::tempdir().unwrap();
-        let checkout = task_project(dir.path());
-        let parent = preserved_parent(&checkout);
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        let git = GitMachine::memory();
+        let checkout = git.task_project(dir.path());
+        let parent = preserved_parent(&git, &checkout);
         if mode == "no-deliverable" {
-            assert!(git_ok(
-                Some(&checkout),
-                &["merge", "--ff-only", "foundry-task/preserved-work"]
-            ));
+            git.git(&checkout, &["merge", "--ff-only", "foundry-task/preserved-work"]);
         } else if mode == "dirty-trunk" {
             foundry_sdk::files::write(checkout.join("dirty.txt"), "owner work").unwrap();
         } else if mode == "no-charter" {
@@ -1297,8 +1251,8 @@ async fn resume_nonlanding_results_and_pre_agent_failure_keep_parent_open() {
             calls: Mutex::new(0),
             verdict,
         });
-        let engine = continuation_engine(agent.clone(), registry.clone(), &ledger);
-        let (mut client, mut events) = resume_service(dir.path(), registry, engine);
+        let engine = continuation_engine(&git, agent.clone(), registry.clone(), &ledger);
+        let (mut client, mut events) = resume_service(&git, dir.path(), registry, engine);
         let child = client
             .resume_work_item(crate::proto::ResumeWorkItemRequest {
                 id: parent.id.clone(),
@@ -1400,12 +1354,13 @@ async fn next_settled(events: &mut tokio::sync::broadcast::Receiver<Event>, id: 
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn resume_owner_cancel_before_landing_and_unrelated_settlement_preserve_exact_records_and_history()
  {
-    let dir = tempfile::tempdir().unwrap();
-    let checkout = task_project(dir.path());
-    let parent = preserved_parent(&checkout);
+    let dir = foundry_sdk::test_support::MemoryDir::new();
+    let git = GitMachine::memory();
+    let checkout = git.task_project(dir.path());
+    let parent = preserved_parent(&git, &checkout);
     let ledger = dir.path().join("work-items.json");
     WorkItemStore {
         version: 1,
@@ -1429,15 +1384,15 @@ async fn resume_owner_cancel_before_landing_and_unrelated_settlement_preserve_ex
         .join(format!("{}.jsonl", foundry_sdk::time::UtcDateTime::now().format("%Y-%m")));
     let history = foundry_sdk::files::read(&log_path).unwrap();
     let registry = test_helpers::registry_with_project("test-project", checkout.to_str().unwrap());
-    register_other_repository(dir.path(), &registry);
+    register_other_repository(&git, dir.path(), &registry);
     let agent = Arc::new(HeldContinuationAgent {
         started: tokio::sync::Notify::new(),
         release: tokio::sync::Notify::new(),
         held: std::sync::atomic::AtomicBool::new(false),
         fail_save: None,
     });
-    let engine = continuation_engine(agent.clone(), registry.clone(), &ledger);
-    let (mut client, mut events) = resume_service(dir.path(), registry, engine);
+    let engine = continuation_engine(&git, agent.clone(), registry.clone(), &ledger);
+    let (mut client, mut events) = resume_service(&git, dir.path(), registry, engine);
     let child = client
         .resume_work_item(crate::proto::ResumeWorkItemRequest {
             id: parent.id.clone(),
@@ -1500,23 +1455,23 @@ async fn resume_owner_cancel_before_landing_and_unrelated_settlement_preserve_ex
     assert_eq!(recorded.len(), 2);
 }
 
-fn preservation_source(checkout: &Path, dir: &Path, source: &str) -> String {
+fn preservation_source(git: &GitMachine, checkout: &Path, dir: &Path, source: &str) -> String {
     if source == "bundle" {
         let bundle = dir.join("preserved.bundle");
-        assert!(git_ok(
-            Some(checkout),
+        git.git(
+            checkout,
             &[
                 "bundle",
                 "create",
                 bundle.to_str().unwrap(),
-                "foundry-task/preserved-work"
-            ]
-        ));
+                "foundry-task/preserved-work",
+            ],
+        );
         format!("bundle:{}", bundle.display())
     } else {
         if source == "remote" {
-            assert!(git_ok(Some(checkout), &["push", "origin", "foundry-task/preserved-work"]));
-            assert!(git_ok(Some(checkout), &["branch", "-D", "foundry-task/preserved-work"]));
+            git.git(checkout, &["push", "origin", "foundry-task/preserved-work"]);
+            git.git(checkout, &["branch", "-D", "foundry-task/preserved-work"]);
         }
         "foundry-task/preserved-work".to_string()
     }
@@ -1543,11 +1498,12 @@ async fn assert_watch_matches(
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn resume_settlement_save_failure_emits_no_false_child_or_parent_settlement() {
-    let dir = tempfile::tempdir().unwrap();
-    let checkout = task_project(dir.path());
-    let parent = preserved_parent(&checkout);
+    let dir = foundry_sdk::test_support::MemoryDir::new();
+    let git = GitMachine::memory();
+    let checkout = git.task_project(dir.path());
+    let parent = preserved_parent(&git, &checkout);
     let ledger = dir.path().join("work-items.json");
     WorkItemStore {
         version: 1,
@@ -1562,8 +1518,8 @@ async fn resume_settlement_save_failure_emits_no_false_child_or_parent_settlemen
         held: std::sync::atomic::AtomicBool::new(false),
         fail_save: Some(ledger.with_extension("json.tmp")),
     });
-    let engine = continuation_engine(agent.clone(), registry.clone(), &ledger);
-    let (mut client, mut events) = resume_service(dir.path(), registry, engine);
+    let engine = continuation_engine(&git, agent.clone(), registry.clone(), &ledger);
+    let (mut client, mut events) = resume_service(&git, dir.path(), registry, engine);
     let child = client
         .resume_work_item(crate::proto::ResumeWorkItemRequest {
             id: parent.id.clone(),
@@ -1712,13 +1668,14 @@ impl foundry_sdk::task_block::TaskBlock for BreakResumeLog {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn resume_generated_client_rejects_first_append_and_final_save_persistence_failure() {
     for failure in ["first", "final-ledger-save"] {
         let final_save = failure == "final-ledger-save";
-        let dir = tempfile::tempdir().unwrap();
-        let checkout = task_project(dir.path());
-        let parent = preserved_parent(&checkout);
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        let git = GitMachine::memory();
+        let checkout = git.task_project(dir.path());
+        let parent = preserved_parent(&git, &checkout);
         let mut sibling = parent.clone();
         sibling.id = "wi_unrelated_persistence_sibling".to_string();
         let ledger = dir.path().join("work-items.json");
@@ -1760,7 +1717,7 @@ async fn resume_generated_client_rejects_first_append_and_final_save_persistence
             calls: Mutex::new(0),
             verdict: r#"{"verdict":"complete"}"#,
         });
-        let mut engine = continuation_engine(agent.clone(), registry.clone(), &ledger);
+        let mut engine = continuation_engine(&git, agent.clone(), registry.clone(), &ledger);
         if final_save {
             engine.register(Box::new(BreakResumeLog {
                 events: events_dir.clone(),
@@ -1768,7 +1725,7 @@ async fn resume_generated_client_rejects_first_append_and_final_save_persistence
             }));
         }
         let (mut client, mut events, tracker) =
-            resume_service_tracked(dir.path(), registry, engine);
+            resume_service_tracked(&git, dir.path(), registry, engine);
         let watch = client
             .watch(crate::proto::WatchRequest {
                 project: parent.project.clone(),

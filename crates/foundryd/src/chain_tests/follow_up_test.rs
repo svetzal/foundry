@@ -192,10 +192,13 @@ async fn resuming_a_follow_up_runs_a_task_from_trunk_whose_landing_settles_it() 
     let ctx = runtime_context(Arc::clone(&engine), Arc::clone(&registry), dir.path());
 
     let admitted = crate::service::work_item_ops::resume_item(
-        &store_path,
-        &dir.path().join("campaigns.json"),
+        &crate::service::work_item_ops::ResumeStores {
+            ledger: &store_path,
+            campaigns: &dir.path().join("campaigns.json"),
+            pacing: &pacing_paths_beside(&store_path),
+            commands: &foundry_sdk::test_support::MemoryGit::new().commands(),
+        },
         &ctx,
-        &pacing_paths_beside(&store_path),
         follow_up.id.clone(),
         "desk (follow-up test)".into(),
         crate::service::work_item_ops::ScheduleHints::default(),

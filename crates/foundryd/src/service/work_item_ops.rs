@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use tonic::{Request, Response, Status};
 
 use foundry_sdk::error::StoreError;
+use foundry_sdk::gateway::{CommandResult, RepositoryCommands};
 use foundry_sdk::work_item::{WorkItem, WorkItemKind, WorkItemState, WorkItemStore};
 use foundry_sdk::work_item_events::{WorkItemEventRecord, read_work_item_events};
 use foundry_sdk::work_source::{WorkSource, WorkSourceKind};
@@ -894,64 +895,44 @@ pub(super) fn require_open_continuations(
     Ok(())
 }
 
-/// Admit a continuation to the queue; the pacing scheduler starts it.
+/// The stores a continuation is admitted against, and how its preserved work
+/// is inspected.
+pub(crate) struct ResumeStores<'a> {
+    /// The work-item ledger.
+    pub ledger: &'a Path,
+    /// The campaign store, for work that belongs to an initiative.
+    pub campaigns: &'a Path,
+    pub pacing: &'a foundry_sdk::pacing::PacingPaths,
+    /// Reads the project's repository; production passes real Git.
+    pub commands: &'a std::sync::Arc<RepositoryCommands>,
+}
+
+/// Admit an owner's continuation to the queue; the pacing scheduler starts it.
 ///
 /// `id` is preserved work (resumed from its preservation ref) or an open
-/// follow-up (continued from current trunk); see [`admit_resume_with_campaigns`].
+/// follow-up (continued from current trunk); see [`admit_resume`].
 #[tracing::instrument(skip_all, fields(item_id = %id))]
 pub(crate) async fn resume_item(
-    path: &Path,
-    campaigns_path: &Path,
+    stores: &ResumeStores<'_>,
     ctx: &super::RuntimeContext,
-    pacing: &foundry_sdk::pacing::PacingPaths,
     id: String,
     operator_origin: String,
     hints: ScheduleHints,
 ) -> Result<ProtoWorkItem, Status> {
-    let item = admit_resume_with_campaigns(
-        path,
-        campaigns_path,
-        ctx,
-        pacing,
-        id,
-        ResumeSource::Owner(operator_origin),
-        hints,
-    )
-    .await?;
+    let item = admit_resume(stores, ctx, id, ResumeSource::Owner(operator_origin), hints).await?;
     Ok(item_to_proto(&item))
-}
-
-/// Shared durable admission for owner and nightly continuations: the child
-/// is saved `queued`, holding the continuation root the scheduler will start
-/// it from, with the reason it waits already computed.
-pub(super) async fn admit_resume(
-    path: &Path,
-    ctx: &super::RuntimeContext,
-    pacing: &foundry_sdk::pacing::PacingPaths,
-    id: String,
-    source: ResumeSource,
-    hints: ScheduleHints,
-) -> Result<WorkItem, Status> {
-    admit_resume_with_campaigns(
-        path,
-        &foundry_sdk::paths::campaigns_path(),
-        ctx,
-        pacing,
-        id,
-        source,
-        hints,
-    )
-    .await
 }
 
 /// Durable admission of the task that continues the open item `id`: a
 /// preserved item (resumed from its preservation ref) or an open follow-up
 /// (continued from current trunk). See [`continuation_child`].
-pub(super) async fn admit_resume_with_campaigns(
-    path: &Path,
-    campaigns_path: &Path,
+///
+/// Owner, nightly and executive continuations share it: the child is saved
+/// `queued`, holding the continuation root the scheduler will start it from,
+/// with the reason it waits already computed.
+pub(super) async fn admit_resume(
+    stores: &ResumeStores<'_>,
     ctx: &super::RuntimeContext,
-    pacing: &foundry_sdk::pacing::PacingPaths,
     id: String,
     source: ResumeSource,
     hints: ScheduleHints,
@@ -963,18 +944,19 @@ pub(super) async fn admit_resume_with_campaigns(
     }
     // Atomic store reads do not take the ledger gate. Keep the campaign snapshot
     // before admission, preserving the campaign-store then ledger lock order.
-    let campaigns_path = campaigns_path.to_path_buf();
+    let campaigns_path = stores.campaigns.to_path_buf();
     let campaigns = tokio::task::spawn_blocking(move || {
         foundry_sdk::campaign::CampaignStore::load(&campaigns_path)
     })
     .await
     .map_err(|error| Status::internal(error.to_string()))?
     .map_err(|error| Status::internal(error.to_string()))?;
-    let path = path.to_path_buf();
+    let path = stores.ledger.to_path_buf();
     let admission_path = path.clone();
     let registry = std::sync::Arc::clone(&ctx.registry);
     let reason_registry = std::sync::Arc::clone(&ctx.registry);
-    let pacing = pacing.clone();
+    let pacing = stores.pacing.clone();
+    let commands = std::sync::Arc::clone(stores.commands);
     let (item, admitted) = tokio::task::spawn_blocking(move || {
         let _guard = foundry_sdk::work_item::ledger_write_gate()
             .lock()
@@ -991,7 +973,7 @@ pub(super) async fn admit_resume_with_campaigns(
         if let Some(earlier) = earlier.filter(|child| !is_staged(child)) {
             return Ok((earlier.clone(), true));
         }
-        let mut child = continuation_child(parent, source, &registry)?;
+        let mut child = continuation_child(commands.as_ref(), parent, source, &registry)?;
         if let Some(staged) = earlier {
             child.id.clone_from(&staged.id);
         }
@@ -1060,6 +1042,7 @@ fn is_resumable_follow_up(parent: &WorkItem) -> bool {
 /// landing settles the follow-up through lineage. Only an owner continues a
 /// follow-up; the nightly majors lane resumes preserved upgrades alone.
 fn continuation_child(
+    commands: &RepositoryCommands,
     parent: &WorkItem,
     source: ResumeSource,
     registry: &std::sync::Arc<std::sync::RwLock<foundry_sdk::registry::Registry>>,
@@ -1122,7 +1105,7 @@ fn continuation_child(
         .filter(|reference| !reference.trim().is_empty())
         .ok_or_else(|| Status::failed_precondition("preserved work has no preservation ref"))?
         .clone();
-    validate_preservation(&entry.path, &base)?;
+    validate_preservation(commands, Path::new(&entry.path), &base)?;
     Ok(finish(resume_child(parent, &base, operator_origin)))
 }
 
@@ -1358,57 +1341,78 @@ async fn persist_resume_lifecycle(
     Ok(())
 }
 
-fn validate_preservation(repo: &str, base: &str) -> Result<(), Status> {
-    // Read-only validation mirrors continuation's local/ref/bundle inputs.
-    // Fetching and worktree creation remain the existing task runner's job.
-    let mut git = std::process::Command::new("git");
-    git.current_dir(repo);
+/// Gather what Git knows of the preservation ref `base` and judge it with
+/// [`preservation_verdict`].
+///
+/// Read-only validation mirrors continuation's local/ref/bundle inputs.
+/// Fetching and worktree creation remain the existing task runner's job.
+fn validate_preservation(
+    commands: &RepositoryCommands,
+    repo: &Path,
+    base: &str,
+) -> Result<(), Status> {
+    let git = |subject: &str, args: &[&str]| {
+        commands(repo, "git", args)
+            .map_err(|error| Status::internal(format!("cannot inspect {subject}: {error}")))
+    };
+    let printed = |result: CommandResult| result.success.then_some(result.stdout);
     if let Some(bundle) = base.strip_prefix("bundle:") {
-        git.args(["bundle", "verify", bundle]);
-    } else {
-        git.args([
-            "rev-parse",
-            "--verify",
-            "--end-of-options",
-            &format!("{base}^{{commit}}"),
-        ]);
+        let local_ok = git("preservation", &["bundle", "verify", bundle])?.success;
+        let heads = if local_ok {
+            printed(git("preservation bundle", &["bundle", "list-heads", bundle])?)
+        } else {
+            None
+        };
+        return preservation_verdict(base, local_ok, heads.as_deref(), None);
     }
-    let local = git
-        .output()
-        .map_err(|error| Status::internal(format!("cannot inspect preservation: {error}")))?;
-    if local.status.success()
-        && let Some(bundle) = base.strip_prefix("bundle:")
-    {
-        let heads = std::process::Command::new("git")
-            .current_dir(repo)
-            .args(["bundle", "list-heads", bundle])
-            .output()
-            .map_err(|error| {
-                Status::internal(format!("cannot inspect preservation bundle: {error}"))
-            })?;
-        if !heads.status.success()
-            || !String::from_utf8_lossy(&heads.stdout)
+    let commit = format!("{base}^{{commit}}");
+    let local_ok =
+        git("preservation", &["rev-parse", "--verify", "--end-of-options", &commit])?.success;
+    // `base` is `ls-remote`'s own argument there, so one that reads as an
+    // option is never passed.
+    let remote = if local_ok || base.starts_with('-') {
+        None
+    } else {
+        printed(git("preserved ref", &["ls-remote", "--exit-code", "origin", base])?)
+    };
+    preservation_verdict(base, local_ok, None, remote.as_deref())
+}
+
+/// Whether the preservation ref `base` can still be continued from.
+///
+/// `local_ok` is whether the repository resolves it (for `bundle:<path>`,
+/// whether the bundle verifies). `bundle_heads` is what the bundle lists and
+/// `remote_refs` what origin lists for `base`; each is `None` when Git was not
+/// asked or could not say. A bundle and a ref that starts with `-` are never
+/// looked for on origin.
+fn preservation_verdict(
+    base: &str,
+    local_ok: bool,
+    bundle_heads: Option<&str>,
+    remote_refs: Option<&str>,
+) -> Result<(), Status> {
+    let bundled = base.starts_with("bundle:");
+    if local_ok && bundled {
+        let carries_branch = bundle_heads.is_some_and(|heads| {
+            heads
                 .lines()
                 .filter_map(|line| line.split_whitespace().nth(1))
                 .any(|name| name.starts_with("refs/heads/"))
-        {
-            return Err(Status::failed_precondition("preservation bundle carries no branch ref"));
-        }
+        });
+        return if carries_branch {
+            Ok(())
+        } else {
+            Err(Status::failed_precondition("preservation bundle carries no branch ref"))
+        };
     }
-    if !local.status.success() {
-        if base.starts_with("bundle:") || base.starts_with('-') {
-            return Err(Status::failed_precondition("unusable preservation evidence"));
-        }
-        let remote = std::process::Command::new("git")
-            .current_dir(repo)
-            .args(["ls-remote", "--exit-code", "origin", base])
-            .output()
-            .map_err(|error| Status::internal(format!("cannot inspect preserved ref: {error}")))?;
-        if !remote.status.success() || remote.stdout.is_empty() {
-            return Err(Status::failed_precondition("unusable preservation evidence"));
-        }
+    let on_origin = !bundled
+        && !base.starts_with('-')
+        && remote_refs.is_some_and(|references| !references.is_empty());
+    if local_ok || on_origin {
+        Ok(())
+    } else {
+        Err(Status::failed_precondition("unusable preservation evidence"))
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1708,6 +1712,84 @@ mod tests {
         }))
     }
 
+    /// Continuing a follow-up reads no repository.
+    fn no_commands(
+        _: &std::path::Path,
+        program: &str,
+        args: &[&str],
+    ) -> anyhow::Result<foundry_sdk::gateway::CommandResult> {
+        panic!("no command was expected: {program} {args:?}")
+    }
+
+    const UNUSABLE: &str = "unusable preservation evidence";
+    const NO_BRANCH: &str = "preservation bundle carries no branch ref";
+
+    #[test]
+    fn preserved_work_is_continued_only_from_evidence_git_still_holds() {
+        let heads = Some("a1 HEAD\na1 refs/heads/foundry-task/kept\n");
+        let remote = Some("a1\trefs/heads/foundry-task/kept\n");
+        // What was preserved, whether it resolves here, what its bundle lists,
+        // what origin lists, and the refusal.
+        for (base, local_ok, bundle_heads, remote_refs, refusal) in [
+            ("a1b2c3", true, None, None, None),
+            ("foundry-task/kept", false, None, remote, None),
+            ("foundry-task/kept", false, None, None, Some(UNUSABLE)),
+            ("foundry-task/kept", false, None, Some(""), Some(UNUSABLE)),
+            ("bundle:/kept", true, heads, None, None),
+            ("bundle:/kept", true, Some("a1 HEAD\n"), None, Some(NO_BRANCH)),
+            ("bundle:/kept", true, Some(""), None, Some(NO_BRANCH)),
+            ("bundle:/kept", true, None, None, Some(NO_BRANCH)),
+            ("bundle:/kept", false, None, remote, Some(UNUSABLE)),
+            ("--upload-pack=x", false, None, remote, Some(UNUSABLE)),
+        ] {
+            let verdict = super::preservation_verdict(base, local_ok, bundle_heads, remote_refs);
+            let case = format!("{base} {local_ok} {bundle_heads:?} {remote_refs:?}");
+            match refusal {
+                None => assert!(verdict.is_ok(), "{case}: {verdict:?}"),
+                Some(message) => {
+                    let status = verdict.expect_err(&case);
+                    assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{case}");
+                    assert_eq!(status.message(), message, "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn origin_is_asked_only_for_a_plain_ref_the_checkout_does_not_hold() {
+        let asked = |base: &str, local_ok: bool| {
+            let commands = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = std::sync::Arc::clone(&commands);
+            let git = move |_: &std::path::Path, _: &str, args: &[&str]| {
+                seen.lock().unwrap().push(args[..2].join(" "));
+                Ok(foundry_sdk::gateway::CommandResult {
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    exit_code: i32::from(!local_ok),
+                    success: local_ok,
+                })
+            };
+            let verdict = super::validate_preservation(&git, "/repo".as_ref(), base);
+            assert_eq!(verdict.is_ok(), local_ok && !base.starts_with("bundle:"), "{base}");
+            commands.lock().unwrap().clone()
+        };
+        assert_eq!(asked("kept", true), ["rev-parse --verify"]);
+        assert_eq!(asked("kept", false), ["rev-parse --verify", "ls-remote --exit-code"]);
+        assert_eq!(asked("-kept", false), ["rev-parse --verify"]);
+        assert_eq!(asked("bundle:/kept", false), ["bundle verify"]);
+        assert_eq!(asked("bundle:/kept", true), ["bundle verify", "bundle list-heads"]);
+    }
+
+    #[test]
+    fn git_that_cannot_run_is_an_internal_fault_not_a_verdict() {
+        let absent = |_: &std::path::Path, _: &str, _: &[&str]| anyhow::bail!("no such program");
+        for base in ["kept", "bundle:/kept"] {
+            let status = super::validate_preservation(&absent, "/repo".as_ref(), base).unwrap_err();
+            assert_eq!(status.code(), tonic::Code::Internal);
+            assert_eq!(status.message(), "cannot inspect preservation: no such program");
+        }
+    }
+
     #[test]
     fn a_follow_up_is_never_released_however_it_waits() {
         for state in [WorkItemState::NeedsDecision, WorkItemState::Failed] {
@@ -1725,6 +1807,7 @@ mod tests {
         let open = follow_up(WorkItemState::NeedsDecision);
 
         let child = super::continuation_child(
+            &no_commands,
             &open,
             super::ResumeSource::Owner("desk (picking it up)".into()),
             &registry_with("alpha"),
@@ -1760,6 +1843,7 @@ mod tests {
         let failed = follow_up(WorkItemState::Failed);
         assert!(
             super::continuation_child(
+                &no_commands,
                 &failed,
                 super::ResumeSource::Owner("desk".into()),
                 &registry_with("alpha")
@@ -1773,9 +1857,13 @@ mod tests {
     fn a_settled_follow_up_a_nightly_resume_or_an_unregistered_project_is_refused() {
         let owner = || super::ResumeSource::Owner("desk".into());
         for state in [WorkItemState::Landed, WorkItemState::Cancelled] {
-            let status =
-                super::continuation_child(&follow_up(state), owner(), &registry_with("alpha"))
-                    .expect_err("settled");
+            let status = super::continuation_child(
+                &no_commands,
+                &follow_up(state),
+                owner(),
+                &registry_with("alpha"),
+            )
+            .expect_err("settled");
             assert_eq!(status.code(), tonic::Code::FailedPrecondition);
             assert_eq!(status.message(), "only preserved work or an open follow-up can be resumed");
         }
@@ -1785,6 +1873,7 @@ mod tests {
             target: "2".into(),
         };
         let status = super::continuation_child(
+            &no_commands,
             &follow_up(WorkItemState::NeedsDecision),
             nightly,
             &registry_with("alpha"),
@@ -1792,6 +1881,7 @@ mod tests {
         .expect_err("owners only");
         assert_eq!(status.message(), "only an owner can resume a follow-up");
         let status = super::continuation_child(
+            &no_commands,
             &follow_up(WorkItemState::NeedsDecision),
             owner(),
             &registry_with("beta"),
@@ -1801,7 +1891,7 @@ mod tests {
         let mut task = item("wi_task", "alpha", WorkItemState::NeedsDecision);
         task.objective = "x".into();
         assert_eq!(
-            super::continuation_child(&task, owner(), &registry_with("alpha"))
+            super::continuation_child(&no_commands, &task, owner(), &registry_with("alpha"))
                 .expect_err("not a follow-up")
                 .message(),
             "only preserved work or an open follow-up can be resumed"

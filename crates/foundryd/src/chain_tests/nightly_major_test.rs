@@ -28,8 +28,18 @@ fn major(package: &str) -> PlannedUpdate {
     }
 }
 
+/// What `ResumeStores` borrows.
+struct Stores {
+    ledger: PathBuf,
+    campaigns: PathBuf,
+    pacing: foundry_sdk::pacing::PacingPaths,
+    commands: Arc<foundry_sdk::gateway::RepositoryCommands>,
+}
+
 struct Nightly {
-    dir: tempfile::TempDir,
+    dir: foundry_sdk::test_support::MemoryDir,
+    git: GitMachine,
+    stores: Stores,
     checkout: PathBuf,
     history: Event,
     parent: WorkItem,
@@ -41,6 +51,7 @@ struct Nightly {
 }
 
 struct NightlyAgent {
+    git: GitMachine,
     expected_commit: String,
     heads: Mutex<Vec<String>>,
     verdict: &'static str,
@@ -53,12 +64,7 @@ impl AgentGateway for NightlyAgent {
     ) -> Pin<Box<dyn std::future::Future<Output = anyhow::Result<AgentResponse>> + Send + 'a>> {
         Box::pin(async move {
             if request.access == foundry_sdk::gateway::AgentAccess::Full {
-                let head = Command::new("git")
-                    .current_dir(&request.working_dir)
-                    .args(["rev-parse", "HEAD"])
-                    .output()?;
-                assert!(head.status.success());
-                let head = String::from_utf8(head.stdout)?.trim().to_string();
+                let head = self.git.hash(&request.working_dir, "HEAD");
                 let mut heads = self.heads.lock().unwrap();
                 if heads.is_empty() {
                     assert_eq!(
@@ -118,31 +124,61 @@ fn near_matches(parent: &WorkItem) -> Vec<WorkItem> {
     unrelated
 }
 
+/// The record of the run that left `parent`: its settlement, which is returned,
+/// and its task events.
+fn write_prior_run(writer: &EventWriter, parent: &WorkItem) -> Event {
+    // Actual prior task history would suppress x without the planner change.
+    let history = Event::new(
+        EventType::WorkItemSettled,
+        parent.project.clone(),
+        Throttle::Full,
+        Event::serialize_payload(&foundry_sdk::payload::WorkItemEventPayload::from_item(parent))
+            .unwrap(),
+    )
+    .with_trace_id(parent.trace_id.clone());
+    writer.write(&history).unwrap();
+    for (event_type, payload) in [
+        (
+            EventType::TaskRunStarted,
+            serde_json::json!({"project": parent.project, "objective": parent.objective}),
+        ),
+        (
+            EventType::TaskRunCompleted,
+            serde_json::json!({"project": parent.project, "success": false, "landed": false, "summary": "prior remainder", "verdict": "remainder", "gaps": [], "preservation_ref": "foundry-task/preserved-work"}),
+        ),
+    ] {
+        writer
+            .write(
+                &Event::new(event_type, parent.project.clone(), Throttle::Full, payload)
+                    .with_trace_id(parent.trace_id.clone()),
+            )
+            .unwrap();
+    }
+    history
+}
+
 impl Nightly {
     fn new(verdict: &'static str) -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let checkout = task_project(dir.path());
-        let mut parent = preserved_parent(&checkout);
-        assert!(git_ok(Some(&checkout), &["push", "origin", "foundry-task/preserved-work"]));
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        let git = GitMachine::memory();
+        let checkout = git.task_project(dir.path());
+        let mut parent = preserved_parent(&git, &checkout);
+        git.git(&checkout, &["push", "origin", "foundry-task/preserved-work"]);
         parent.objective =
             objective("test-project", &major("x")) + " Keep the original owner's evidence.";
-        assert!(git_ok(Some(&checkout), &["checkout", "-b", "unrelated-preserved-work"]));
+        git.git(&checkout, &["checkout", "-b", "unrelated-preserved-work"]);
         foundry_sdk::files::write(checkout.join("unrelated.txt"), "unrelated obligation").unwrap();
-        assert!(git_ok(Some(&checkout), &["add", "unrelated.txt"]));
-        assert!(git_ok(Some(&checkout), &["commit", "-m", "unrelated preserved work"]));
-        assert!(git_ok(Some(&checkout), &["checkout", "main"]));
+        git.git(&checkout, &["add", "unrelated.txt"]);
+        git.git(&checkout, &["commit", "-m", "unrelated preserved work"]);
+        git.git(&checkout, &["checkout", "main"]);
         let unrelated = near_matches(&parent);
         let ledger = dir.path().join("work-items.json");
         let mut items = unrelated.clone();
         items.push(parent.clone());
         WorkItemStore { version: 1, items }.save(&ledger).unwrap();
-        let expected = Command::new("git")
-            .current_dir(&checkout)
-            .args(["rev-parse", "foundry-task/preserved-work"])
-            .output()
-            .unwrap();
         let agent = Arc::new(NightlyAgent {
-            expected_commit: String::from_utf8(expected.stdout).unwrap().trim().into(),
+            expected_commit: git.hash(&checkout, "foundry-task/preserved-work"),
+            git: git.clone(),
             heads: Mutex::new(Vec::new()),
             verdict,
         });
@@ -150,38 +186,11 @@ impl Nightly {
             test_helpers::registry_with_project("test-project", checkout.to_str().unwrap());
         let trace_writer = Arc::new(TraceWriter::new(dir.path().join("traces").to_str().unwrap()));
         let writer = Arc::new(EventWriter::new(dir.path().join("events")));
-        // Actual prior task history would suppress x without the planner change.
-        let history = Event::new(
-            EventType::WorkItemSettled,
-            parent.project.clone(),
-            Throttle::Full,
-            Event::serialize_payload(&foundry_sdk::payload::WorkItemEventPayload::from_item(
-                &parent,
-            ))
-            .unwrap(),
-        )
-        .with_trace_id(parent.trace_id.clone());
-        writer.write(&history).unwrap();
-        for (event_type, payload) in [
-            (
-                EventType::TaskRunStarted,
-                serde_json::json!({"project": parent.project, "objective": parent.objective}),
-            ),
-            (
-                EventType::TaskRunCompleted,
-                serde_json::json!({"project": parent.project, "success": false, "landed": false, "summary": "prior remainder", "verdict": "remainder", "gaps": [], "preservation_ref": "foundry-task/preserved-work"}),
-            ),
-        ] {
-            writer
-                .write(
-                    &Event::new(event_type, parent.project.clone(), Throttle::Full, payload)
-                        .with_trace_id(parent.trace_id.clone()),
-                )
-                .unwrap();
-        }
+        let history = write_prior_run(&writer, &parent);
         let (tx, events) = tokio::sync::broadcast::channel(256);
         let engine = with_runtime_admission(
-            continuation_engine(agent.clone(), registry.clone(), &ledger),
+            &git,
+            continuation_engine(&git, agent.clone(), registry.clone(), &ledger),
             &ledger,
             registry.clone(),
             tx.clone(),
@@ -202,7 +211,7 @@ impl Nightly {
         let planner = PlanMajorUpgrades::with_config(
             trace_writer,
             registry,
-            Arc::new(foundry_blocks::gateway::ProcessShellGateway),
+            git.shell(),
             dir.path().join("events"),
             Caps {
                 per_project: 2,
@@ -211,7 +220,14 @@ impl Nightly {
         )
         .with_work_items_path(ledger);
         Self {
+            stores: Stores {
+                ledger: dir.path().join("work-items.json"),
+                campaigns: dir.path().join("campaigns.json"),
+                pacing: pacing_paths_beside(&dir.path().join("work-items.json")),
+                commands: git.commands(),
+            },
             dir,
+            git,
             checkout,
             history,
             parent,
@@ -239,7 +255,8 @@ impl Nightly {
                 scheduler_reload: Arc::new(tokio::sync::Notify::new()),
             },
         )
-        .with_pacing(pacing_paths_beside(&ledger), Arc::new(tokio::sync::Notify::new()));
+        .with_pacing(pacing_paths_beside(&ledger), Arc::new(tokio::sync::Notify::new()))
+        .with_commands(self.git.commands());
         crate::chain_tests::in_process_client(service)
     }
 
@@ -262,6 +279,15 @@ impl Nightly {
 
     fn ledger(&self) -> PathBuf {
         self.dir.path().join("work-items.json")
+    }
+
+    fn stores(&self) -> crate::service::work_item_ops::ResumeStores<'_> {
+        crate::service::work_item_ops::ResumeStores {
+            ledger: &self.stores.ledger,
+            campaigns: &self.stores.campaigns,
+            pacing: &self.stores.pacing,
+            commands: &self.stores.commands,
+        }
     }
 
     fn pacing(&self) -> foundry_sdk::pacing::PacingPaths {
@@ -360,7 +386,7 @@ impl Nightly {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn nightly_real_plan_resumes_exact_parent_and_runs_fresh_task_sequentially() {
     for (verdict, expected) in [
         (r#"{"verdict":"complete"}"#, WorkItemState::Landed),
@@ -390,13 +416,8 @@ async fn nightly_real_plan_resumes_exact_parent_and_runs_fresh_task_sequentially
         assert_eq!(dispatches[0].payload["nightly_resume_item_id"], f.parent.id);
         assert!(dispatches[1].payload.get("nightly_resume_item_id").is_none());
         f.start_scheduler();
-        crate::service::eventing_ops::run_major_upgrades(
-            dispatches,
-            f.ctx.clone(),
-            &f.ledger(),
-            &f.pacing(),
-        )
-        .await;
+        crate::service::eventing_ops::run_major_upgrades(dispatches, f.ctx.clone(), &f.stores())
+            .await;
         let observed = f.observe_until_terminals(2).await;
         assert_watch_matches(watch, &observed).await;
         let store = WorkItemStore::load(&f.dir.path().join("work-items.json")).unwrap();
@@ -479,7 +500,7 @@ fn assert_parent_outcome(parent: &WorkItem, child: &WorkItem, store: &WorkItemSt
     assert_eq!(current.disposition, Some(expected));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn nightly_resume_retains_eligibility_inflight_and_non_dispatch_modes() {
     let f = Nightly::new(r#"{"verdict":"complete"}"#);
     let before = foundry_sdk::files::read(f.dir.path().join("work-items.json")).unwrap();
@@ -559,7 +580,7 @@ async fn nightly_resume_retains_eligibility_inflight_and_non_dispatch_modes() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 #[allow(
     clippy::too_many_lines,
     reason = "One ordered scenario per failure mode keeps the ledger, log and Watch assertions together"
@@ -600,7 +621,8 @@ async fn nightly_selected_resume_failure_never_falls_back_to_fresh_work() {
         } else if failure == "initial-ledger-save" {
             foundry_sdk::files::create_dir(ledger.with_extension("json.tmp")).unwrap();
         } else {
-            let mut engine = continuation_engine(f.agent.clone(), f.ctx.registry.clone(), &ledger);
+            let mut engine =
+                continuation_engine(&f.git, f.agent.clone(), f.ctx.registry.clone(), &ledger);
             engine.register(Box::new(BreakResumeLog {
                 events: f.dir.path().join("events"),
                 ledger: (failure == "final-ledger-save").then(|| ledger.clone()),
@@ -615,14 +637,10 @@ async fn nightly_selected_resume_failure_never_falls_back_to_fresh_work() {
         }
         let (mut client, watch) = f.watching_client().await;
         let before = foundry_sdk::files::read(&ledger).unwrap();
-        let error = crate::service::eventing_ops::prepare_major_dispatch(
-            event,
-            &f.ctx,
-            &ledger,
-            &f.pacing(),
-        )
-        .await
-        .unwrap_err();
+        let error =
+            crate::service::eventing_ops::prepare_major_dispatch(event, &f.ctx, &f.stores())
+                .await
+                .unwrap_err();
         assert_eq!(
             error.code(),
             if matches!(failure, "cancelled" | "missing-ref" | "identity-changed") {
@@ -717,7 +735,7 @@ fn assert_retained_admission(
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn nightly_unmatched_preserved_history_still_suppresses_and_ledger_fault_disables_dispatch() {
     let f = Nightly::new(r#"{"verdict":"complete"}"#);
     let ledger = f.dir.path().join("work-items.json");
@@ -748,35 +766,14 @@ async fn nightly_unmatched_preserved_history_still_suppresses_and_ledger_fault_d
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn nightly_child_landing_respects_owner_cancellation_and_retains_parent_evidence() {
-    // Production disposal reads the ambient Git config, and a Foundry agent
-    // session injects `remote.origin.pushurl` there. Run in a child without it.
-    if std::env::var_os("FOUNDRY_NIGHTLY_CLEANUP_CHILD").is_none() {
-        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "chain_tests::work_ledger_test::nightly_major_test::nightly_child_landing_respects_owner_cancellation_and_retains_parent_evidence", "--nocapture"])
-            .env("FOUNDRY_NIGHTLY_CLEANUP_CHILD", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env_remove("GIT_CONFIG_COUNT")
-            .env_remove("GIT_CONFIG_PARAMETERS")
-            .output()
-            .await
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        return;
-    }
     let mut f = Nightly::new(r#"{"verdict":"complete"}"#);
     let summary = f.plan(Throttle::Full, UpdatePolicy::Major, true).await;
     let event = crate::service::eventing_ops::planned_major_dispatches(&summary).remove(0);
     let ledger = f.dir.path().join("work-items.json");
     let crate::service::eventing_ops::MajorAdmission::Resumed(child) =
-        crate::service::eventing_ops::prepare_major_dispatch(event, &f.ctx, &ledger, &f.pacing())
+        crate::service::eventing_ops::prepare_major_dispatch(event, &f.ctx, &f.stores())
             .await
             .unwrap()
     else {

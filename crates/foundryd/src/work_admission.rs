@@ -35,6 +35,8 @@ pub struct DurableWorkAdmission {
     result_writer: Arc<foundry_blocks::trace_writer::TraceWriter>,
     supply_chain_remediation: bool,
     persistence_failures: Mutex<HashMap<String, String>>,
+    /// Reads the repository evidence a steering action was decided on.
+    commands: Arc<foundry_sdk::gateway::RepositoryCommands>,
 }
 
 impl DurableWorkAdmission {
@@ -60,7 +62,18 @@ impl DurableWorkAdmission {
             result_writer,
             supply_chain_remediation: foundry_blocks::blocks::supply_chain_remediation_enabled(),
             persistence_failures: Mutex::new(HashMap::new()),
+            commands: Arc::new(foundry_sdk::gateway::run_repository_command),
         }
+    }
+
+    /// Read repository evidence through `commands` instead of real processes.
+    #[must_use]
+    pub fn with_commands(
+        mut self,
+        commands: Arc<foundry_sdk::gateway::RepositoryCommands>,
+    ) -> Self {
+        self.commands = commands;
+        self
     }
 
     #[must_use]
@@ -216,7 +229,11 @@ impl DurableWorkAdmission {
         {
             let registry = foundry_sdk::error::read_lock(&self.registry, "registry")?.clone();
             anyhow::ensure!(
-                foundry_blocks::blocks::validate_steering_external_context(context, &registry)?,
+                foundry_blocks::blocks::validate_steering_external_context_with(
+                    self.commands.as_ref(),
+                    context,
+                    &registry,
+                )?,
                 "initiative action context changed before final admission"
             );
         }
@@ -1278,6 +1295,17 @@ mod tests {
             Self::with_blocks(admission, vec![])
         }
         fn with_blocks(admission: bool, blocks: Vec<Box<dyn TaskBlock>>) -> Self {
+            Self::with_commands(
+                admission,
+                blocks,
+                Arc::new(foundry_sdk::gateway::run_repository_command),
+            )
+        }
+        fn with_commands(
+            admission: bool,
+            blocks: Vec<Box<dyn TaskBlock>>,
+            commands: Arc<foundry_sdk::gateway::RepositoryCommands>,
+        ) -> Self {
             let dir = foundry_sdk::test_support::MemoryDir::new();
             let registry = Arc::new(RwLock::new(Registry {
                 version: 2,
@@ -1316,7 +1344,8 @@ mod tests {
                 Arc::new(foundry_blocks::trace_writer::TraceWriter::new(
                     dir.path().join("traces").to_str().expect("utf8"),
                 )),
-            );
+            )
+            .with_commands(commands);
             policy.supply_chain_remediation = true;
             let policy = Arc::new(policy);
             let mut engine =
@@ -3051,35 +3080,13 @@ mod tests {
     }
     #[test]
     fn changed_git_evidence_refuses_and_discards_a_child_before_ledger_admission() {
-        let h = Harness::new(true);
-        // The checkout is real, because Git reads it; the stores stay in memory.
-        let checkout = tempfile::tempdir().unwrap();
-        checkout.path().join("alpha").to_str().unwrap().clone_into(
-            &mut h
-                .policy
-                .registry
-                .write()
-                .unwrap()
-                .projects
-                .iter_mut()
-                .find(|project| project.name == "alpha")
-                .unwrap()
-                .path,
-        );
+        let memory = foundry_sdk::test_support::MemoryGit::new();
+        let h = Harness::with_commands(true, vec![], memory.commands());
         let registry = h.policy.registry.read().unwrap().clone();
         let project = registry.find_project("alpha").unwrap();
         let repo = std::path::Path::new(&project.path);
         foundry_sdk::files::create_dir(repo).unwrap();
-        let git = |args: &[&str]| {
-            let output =
-                std::process::Command::new("git").current_dir(repo).args(args).output().unwrap();
-            assert!(
-                output.status.success(),
-                "git failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            String::from_utf8(output.stdout).unwrap()
-        };
+        let git = |args: &[&str]| memory.run_command(repo, "git", args).unwrap().stdout;
         git(&["init", "-b", "main"]);
         git(&[
             "-c",

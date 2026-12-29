@@ -91,8 +91,8 @@ impl WatchPipeline {
     }
 
     /// Create a `WatchPipeline` with injected registry and shell gateway (for tests).
-    #[cfg(test)]
-    fn with_gateways(registry: Arc<RwLock<Registry>>, shell: Arc<dyn ShellGateway>) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_gateways(registry: Arc<RwLock<Registry>>, shell: Arc<dyn ShellGateway>) -> Self {
         Self { registry, shell }
     }
 }

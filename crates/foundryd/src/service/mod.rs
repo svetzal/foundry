@@ -105,6 +105,10 @@ pub struct FoundryService {
     /// or edits its done evidence. The process shell unless
     /// [`Self::with_shell`] injects another.
     shell: Arc<dyn foundry_blocks::gateway::ShellGateway>,
+    /// Reads repositories for the controls that judge them: resuming
+    /// preserved work, confirming an outcome and deriving an initiative. Real
+    /// Git and Tracker unless [`Self::with_commands`] injects another.
+    commands: Arc<foundry_sdk::gateway::RepositoryCommands>,
 }
 
 impl FoundryService {
@@ -174,6 +178,27 @@ impl FoundryService {
             pacing: PacingPaths::from_env(),
             pacing_wake: Arc::new(Notify::new()),
             shell: Arc::new(foundry_blocks::gateway::ProcessShellGateway),
+            commands: Arc::new(foundry_sdk::gateway::run_repository_command),
+        }
+    }
+
+    /// Read repositories through `commands` instead of real processes.
+    #[must_use]
+    pub fn with_commands(
+        mut self,
+        commands: Arc<foundry_sdk::gateway::RepositoryCommands>,
+    ) -> Self {
+        self.commands = commands;
+        self
+    }
+
+    /// What a continuation admitted by this service is checked against.
+    fn resume_stores(&self) -> work_item_ops::ResumeStores<'_> {
+        work_item_ops::ResumeStores {
+            ledger: &self.work_items_path,
+            campaigns: &self.campaigns_path,
+            pacing: &self.pacing,
+            commands: &self.commands,
         }
     }
 
@@ -290,7 +315,12 @@ pub async fn recover_initiative_actions_on_start(
         .map_err(|_| Status::internal("registry lock poisoned"))?
         .clone();
     let recovered = campaign_ops::blocking(move || {
-        initiative_completion::recover(&campaigns, &work_items, &registry)
+        initiative_completion::recover(initiative_completion::Stores {
+            commands: &foundry_sdk::gateway::run_repository_command,
+            path: &campaigns,
+            ledger: &work_items,
+            registry: &registry,
+        })
     })
     .await?;
     for event in recovered {
@@ -528,11 +558,21 @@ impl Foundry for FoundryService {
         }
         // The intent repository can differ from the registered writable targets.
         // Read it on the daemon host, never under a campaign-store lock.
-        let repo = initiative_ops::canonical_repository(&request.source_repo).await?;
-        let mut definition =
-            foundry_sdk::initiative::derive::derive(&repo, &request.from_ref, request.projects)
-                .await
-                .map_err(initiative_ops::error)?;
+        let commands = Arc::clone(&self.commands);
+        let (source, from, targets) =
+            (request.source_repo, request.from_ref.clone(), request.projects);
+        let (repo, mut definition) = campaign_ops::blocking(move || {
+            let repo = initiative_ops::canonical_repository(commands.as_ref(), &source)?;
+            let definition = foundry_sdk::initiative::derive::derive_with(
+                commands.as_ref(),
+                &repo,
+                &from,
+                targets,
+            )
+            .map_err(initiative_ops::error)?;
+            Ok((repo, definition))
+        })
+        .await?;
         definition.authorized_by = Some(request.authorized_by);
         integration_gates.append(&mut definition.done_evidence);
         definition.done_evidence = integration_gates;
@@ -970,10 +1010,8 @@ impl Foundry for FoundryService {
         let hints =
             work_item_ops::ScheduleHints::from_wire(request.depends_on, &request.not_before)?;
         let item = work_item_ops::resume_item(
-            &self.work_items_path,
-            &self.campaigns_path,
+            &self.resume_stores(),
             &self.ctx,
-            &self.pacing,
             request.id,
             request.operator_origin,
             hints,
@@ -1192,10 +1230,12 @@ impl FoundryService {
             .map_err(|_| Status::invalid_argument("expected a journey execution UUID"))?;
         let reason = request.reason.clone();
         let work_items_path = self.work_items_path.clone();
+        let commands = Arc::clone(&self.commands);
         let (initiative, changed, waiting) = self
             .campaign_operation(move |path, ctx| {
                 let registry = ctx.registry.read().map_err(|_| Status::internal("registry lock poisoned"))?.clone();
-                let (initiative, changed) = initiative_completion::complete(path, &work_items_path, &registry, &request.name, &request.reason, initiative_completion::Evidence {execution:execution.as_deref(), installation:installation.as_deref()})?;
+                let stores = initiative_completion::Stores {commands: commands.as_ref(), path, ledger: &work_items_path, registry: &registry};
+                let (initiative, changed) = initiative_completion::complete(stores, &request.name, &request.reason, initiative_completion::Evidence {execution:execution.as_deref(), installation:installation.as_deref()})?;
                 let members = initiative.members.iter().filter(|member| member.kind == "campaign")
                     .map(|member| member.name.clone()).collect::<Vec<_>>();
                 let waiting = match work_item_ops::cancel_waiting_initiative(&work_items_path, &request.name, &members, &request.reason) {

@@ -107,6 +107,18 @@ fn transcript(root: &Path, run: Run<'_>, write: &dyn Fn(&Path, &str)) -> String 
     // Branches on origin: leases, deletion, tracking refs.
     let remote = "refs/heads/foundry-task/a";
     step(&repo, &["ls-remote", "--heads", "origin", remote]);
+    step(&repo, &["fetch", "-q", "--tags"]);
+    step(&repo, &["rev-list", "--left-right", "--count", "HEAD...origin/main"]);
+    step(
+        &repo,
+        &[
+            "rev-list",
+            "--left-right",
+            "--count",
+            "HEAD...origin/absent",
+        ],
+    );
+    step(&repo, &["tag", "--sort=-v:refname"]);
     let (_, held) = run(&repo, &["rev-parse", "origin/foundry-task/a"]);
     let (_, main) = run(&repo, &["rev-parse", "main"]);
     let delete = format!(":{remote}");
@@ -175,6 +187,15 @@ fn transcript(root: &Path, run: Run<'_>, write: &dyn Fn(&Path, &str)) -> String 
     // A bundle carries a branch to a repository that never saw it.
     step(&repo, &["bundle", "create", &text(&bundle), "HEAD", "foundry-task/c"]);
     step(&repo, &["bundle", "list-heads", &text(&bundle)]);
+    step(&repo, &["bundle", "verify", &text(&bundle)]);
+    let one_ref = root.join("one-ref.bundle");
+    step(&repo, &["bundle", "create", &text(&one_ref), "foundry-task/c"]);
+    step(&repo, &["bundle", "verify", &text(&one_ref)]);
+    let damaged = root.join("damaged.bundle");
+    write(&damaged, "not a bundle\n");
+    step(&repo, &["bundle", "verify", &text(&damaged)]);
+    step(&repo, &["bundle", "verify", &text(&root.join("absent.bundle"))]);
+    step(&repo, &["bundle", "list-heads", &text(&damaged)]);
     let other = root.join("other");
     step(root, &["clone", "-q", &text(&origin), &text(&other)]);
     step(

@@ -1,0 +1,39 @@
+name: Integration
+
+# The tests that need a real tool, process, socket or file system. They are not
+# a gate. GitHub mails a failed scheduled run to whoever last edited the cron
+# expression below.
+on:
+  schedule:
+    - cron: "30 8 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -Dwarnings
+
+jobs:
+  integration:
+    name: Integration tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.101.0"
+      - uses: Swatinem/rust-cache@v2
+      - name: Install protoc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+      # The skipped tests need a signed-in Claude Code or a package registry.
+      - run: >-
+          cargo test --workspace --no-fail-fast --
+          --ignored
+          --skip installed_claude
+          --skip live_bun
+          --skip live_npm
+          --skip live_python

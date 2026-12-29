@@ -2,6 +2,7 @@
 
 use super::*;
 use foundry_sdk::initiative::{DoneEvidence, IntegrationGateResult, OutcomeReview};
+use foundry_sdk::test_support::{MemoryDir, MemoryGit};
 use serde_json::json;
 use std::cell::{Cell, RefCell};
 
@@ -43,7 +44,8 @@ impl Tracker for FakeTracker {
 }
 
 struct Fixture {
-    home: tempfile::TempDir,
+    home: MemoryDir,
+    git: std::sync::Arc<MemoryGit>,
     repo: std::path::PathBuf,
     path: std::path::PathBuf,
     ledger: std::path::PathBuf,
@@ -51,28 +53,8 @@ struct Fixture {
     tracker: FakeTracker,
 }
 
-/// Runs a fixture git command isolated from ambient command-line config.
-///
-/// A Foundry agent session injects `remote.origin.pushurl` through
-/// `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_*`, which would redirect this
-/// fixture's push to its local `origin` into a disabled remote. Git ignores
-/// the numbered keys once the count is removed.
-fn git(repo: &Path, args: &[&str]) {
-    let output = std::process::Command::new("git")
-        .args(args)
-        .current_dir(repo)
-        .env_remove("GIT_CONFIG_COUNT")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "git {args:?} failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
 fn prepared_outcome_store(
+    git: &std::sync::Arc<MemoryGit>,
     repo: &Path,
     registry: &Registry,
     projection: &IntentProjection,
@@ -103,7 +85,8 @@ fn prepared_outcome_store(
             required: true,
             artifacts: vec![],
         });
-    let context = foundry_blocks::blocks::capture_initiative_external_context(
+    let context = foundry_blocks::blocks::capture_initiative_external_context_with(
+        git.commands().as_ref(),
         store.find_initiative("proof").unwrap(),
         registry,
     )
@@ -147,12 +130,13 @@ fn prepared_outcome_store(
 
 impl Fixture {
     fn new(extra: Vec<serde_json::Value>, journey: bool) -> Self {
-        let home = tempfile::tempdir().unwrap();
+        let home = MemoryDir::new();
+        let git = MemoryGit::new();
         let repo = home.path().join("repo");
         foundry_sdk::files::create_dir(&repo).unwrap();
-        git(&repo, &["init", "--quiet", "--initial-branch=main"]);
-        git(&repo, &["config", "user.name", "Test"]);
-        git(&repo, &["config", "user.email", "test@example.invalid"]);
+        git.git(&repo, &["init", "--quiet", "--initial-branch=main"]);
+        git.git(&repo, &["config", "user.name", "Test"]);
+        git.git(&repo, &["config", "user.email", "test@example.invalid"]);
         let mut interactions = vec![
             json!({"id":"contract", "description":"The contract works", "state":"create", "goals":["outcome"]}),
         ];
@@ -164,10 +148,10 @@ impl Fixture {
             serde_json::to_vec(&projection).unwrap(),
         )
         .unwrap();
-        git(&repo, &["add", ".et/projection.json"]);
-        git(&repo, &["commit", "--quiet", "-m", "Seed synthetic intent"]);
+        git.git(&repo, &["add", ".et/projection.json"]);
+        git.git(&repo, &["commit", "--quiet", "-m", "Seed synthetic intent"]);
         let origin = home.path().join("origin.git");
-        git(
+        git.git(
             &repo,
             &[
                 "init",
@@ -177,15 +161,16 @@ impl Fixture {
                 origin.to_str().unwrap(),
             ],
         );
-        git(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]);
-        git(&repo, &["push", "--quiet", "origin", "main"]);
+        git.git(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        git.git(&repo, &["push", "--quiet", "origin", "main"]);
         let registry: Registry = serde_json::from_value(json!({"version":2,"projects":[{"name":"sample", "path":repo, "stack":"rust", "agent":"codex", "repo":"local/sample", "branch":"main"}]})).unwrap();
-        let store = prepared_outcome_store(&repo, &registry, &projection, journey);
+        let store = prepared_outcome_store(&git, &repo, &registry, &projection, journey);
         let path = home.path().join("campaigns.json");
         let ledger = home.path().join("work-items.json");
         store.save(&path).unwrap();
         Self {
             home,
+            git,
             repo,
             path,
             ledger,
@@ -199,15 +184,26 @@ impl Fixture {
         }
     }
     fn complete(&self) -> Result<(crate::proto::Initiative, bool), Status> {
+        let commands = self.git.commands();
         complete_with(
-            &self.path,
-            &self.ledger,
-            &self.registry,
+            self.stores(commands.as_ref()),
             "proof",
             "Owner verified outcome",
             Evidence::default(),
             &self.tracker,
         )
+    }
+    fn recover(&self) -> Result<Vec<foundry_sdk::event::Event>, Status> {
+        let commands = self.git.commands();
+        recover_with(self.stores(commands.as_ref()), &self.tracker)
+    }
+    fn stores<'a>(&'a self, commands: &'a RepositoryCommands) -> Stores<'a> {
+        Stores {
+            commands,
+            path: &self.path,
+            ledger: &self.ledger,
+            registry: &self.registry,
+        }
     }
     fn view(&self) -> Initiative {
         CampaignStore::load(&self.path).unwrap().initiative_view("proof").unwrap()
@@ -247,9 +243,7 @@ fn failed_goal_close_retains_confirmation_and_interaction_receipt_then_retry_fin
 fn restart_resumes_only_owner_confirmed_completion_and_recovers_accepted_close_without_reclosing() {
     let fixture = Fixture::new(vec![], false);
     assert!(
-        recover_with(&fixture.path, &fixture.ledger, &fixture.registry, &fixture.tracker)
-            .unwrap()
-            .is_empty(),
+        fixture.recover().unwrap().is_empty(),
         "a fresh store has no completion to recover"
     );
     assert!(fixture.tracker.calls.borrow().is_empty());
@@ -261,8 +255,7 @@ fn restart_resumes_only_owner_confirmed_completion_and_recovers_accepted_close_w
         fixture.view().completion_receipts
     );
     assert_eq!(fixture.tracker.intent.borrow().interactions[0].state, "created");
-    let recovered =
-        recover_with(&fixture.path, &fixture.ledger, &fixture.registry, &fixture.tracker).unwrap();
+    let recovered = fixture.recover().unwrap();
     assert!(
         recovered
             .iter()
@@ -335,8 +328,8 @@ fn unapproved_and_discarded_children_do_not_block_goal_reality() {
 fn a_new_trunk_invalidates_done_evidence_before_confirmation_or_tracker_writes() {
     let fixture = Fixture::new(vec![], false);
     foundry_sdk::files::write(fixture.repo.join("new.txt"), "A changed trunk").unwrap();
-    git(&fixture.repo, &["add", "new.txt"]);
-    git(&fixture.repo, &["commit", "--quiet", "-m", "Change trunk"]);
+    fixture.git.git(&fixture.repo, &["add", "new.txt"]);
+    fixture.git.git(&fixture.repo, &["commit", "--quiet", "-m", "Change trunk"]);
     assert_eq!(fixture.complete().unwrap_err().code(), tonic::Code::FailedPrecondition);
     assert!(fixture.view().completion_confirmation.is_none());
     assert!(fixture.tracker.calls.borrow().is_empty());
@@ -346,7 +339,7 @@ fn a_new_trunk_invalidates_done_evidence_before_confirmation_or_tracker_writes()
 fn origin_advancing_after_the_gate_cannot_be_hidden_by_an_unchanged_local_trunk() {
     let fixture = Fixture::new(vec![], false);
     let peer = fixture.home.path().join("peer");
-    git(
+    fixture.git.git(
         fixture.home.path(),
         &[
             "clone",
@@ -355,12 +348,12 @@ fn origin_advancing_after_the_gate_cannot_be_hidden_by_an_unchanged_local_trunk(
             peer.to_str().unwrap(),
         ],
     );
-    git(&peer, &["config", "user.name", "Other author"]);
-    git(&peer, &["config", "user.email", "other@example.invalid"]);
+    fixture.git.git(&peer, &["config", "user.name", "Other author"]);
+    fixture.git.git(&peer, &["config", "user.email", "other@example.invalid"]);
     foundry_sdk::files::write(peer.join("changed.txt"), "Remote changed").unwrap();
-    git(&peer, &["add", "changed.txt"]);
-    git(&peer, &["commit", "--quiet", "-m", "Advance remote trunk"]);
-    git(&peer, &["push", "--quiet", "origin", "main"]);
+    fixture.git.git(&peer, &["add", "changed.txt"]);
+    fixture.git.git(&peer, &["commit", "--quiet", "-m", "Advance remote trunk"]);
+    fixture.git.git(&peer, &["push", "--quiet", "origin", "main"]);
     assert_eq!(fixture.complete().unwrap_err().code(), tonic::Code::FailedPrecondition);
     assert!(fixture.view().completion_confirmation.is_none());
     assert!(fixture.tracker.calls.borrow().is_empty());
@@ -369,7 +362,7 @@ fn origin_advancing_after_the_gate_cannot_be_hidden_by_an_unchanged_local_trunk(
 #[test]
 fn unavailable_origin_prevents_completion_with_saved_gate_evidence() {
     let fixture = Fixture::new(vec![], false);
-    git(&fixture.repo, &["remote", "remove", "origin"]);
+    fixture.git.git(&fixture.repo, &["remote", "remove", "origin"]);
     assert_eq!(fixture.complete().unwrap_err().code(), tonic::Code::Unavailable);
     assert!(fixture.view().completion_confirmation.is_none());
     assert!(fixture.tracker.calls.borrow().is_empty());
@@ -434,7 +427,8 @@ fn ad_hoc_completion_requires_review_and_gates_but_never_invokes_tracker() {
     initiative.completion_proposal = None;
     store.save(&fixture.path).unwrap();
     assert_eq!(fixture.complete().unwrap_err().code(), tonic::Code::FailedPrecondition);
-    let context = foundry_blocks::blocks::capture_initiative_external_context(
+    let context = foundry_blocks::blocks::capture_initiative_external_context_with(
+        fixture.git.commands().as_ref(),
         store.find_initiative("proof").unwrap(),
         &fixture.registry,
     )
@@ -462,6 +456,40 @@ fn ad_hoc_completion_requires_review_and_gates_but_never_invokes_tracker() {
     store.save(&fixture.path).unwrap();
     assert_eq!(fixture.complete().unwrap().0.status, "completed");
     assert!(fixture.tracker.calls.borrow().is_empty());
+}
+
+#[test]
+fn a_trunk_is_current_only_when_a_fresh_origin_names_the_same_revision() {
+    use tonic::Code::{FailedPrecondition, Unavailable};
+    let refusal = |fetched, local, origin| {
+        current_trunk(fetched, local, origin)
+            .err()
+            .map(|status| (status.code(), status.message().to_owned()))
+    };
+    let absent = "initiative origin does not contain its registered trunk";
+
+    assert_eq!(refusal(true, Some("a\n"), Some("a\n")), None);
+    let unfetched = "initiative origin fetch failed; completion requires current trunk evidence";
+    for revisions in [None, Some("a\n")] {
+        assert_eq!(
+            refusal(false, revisions, revisions),
+            Some((Unavailable, unfetched.into())),
+            "revisions read before a failed fetch prove nothing"
+        );
+    }
+    for (local, origin) in [(None, Some("a\n")), (Some("a\n"), None), (None, None)] {
+        assert_eq!(
+            refusal(true, local, origin),
+            Some((FailedPrecondition, absent.into())),
+            "{local:?} {origin:?}"
+        );
+    }
+    let changed =
+        "initiative origin has changed since outcome review; update the trunk and steer again";
+    assert_eq!(
+        refusal(true, Some("a\n"), Some("b\n")),
+        Some((FailedPrecondition, changed.into()))
+    );
 }
 
 #[test]

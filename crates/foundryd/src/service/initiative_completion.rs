@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use foundry_sdk::campaign::{CampaignStore, Transition};
+use foundry_sdk::gateway::RepositoryCommands;
 use foundry_sdk::initiative::derive::{IntentProjection, derive_from_projection};
 use foundry_sdk::initiative::{Initiative, InitiativeStatus, OutcomeSnapshot};
 use foundry_sdk::registry::Registry;
@@ -120,35 +121,40 @@ impl<'a> Evidence<'a> {
     }
 }
 
+/// What a completion reads and writes.
+#[derive(Clone, Copy)]
+pub(super) struct Stores<'a> {
+    /// Reads the initiative's repositories; production passes real Git.
+    pub commands: &'a RepositoryCommands,
+    /// The campaign store.
+    pub path: &'a Path,
+    /// The work-item ledger.
+    pub ledger: &'a Path,
+    pub registry: &'a Registry,
+}
+
 pub(super) fn complete(
-    path: &Path,
-    ledger: &Path,
-    registry: &Registry,
+    stores: Stores<'_>,
     name: &str,
     reason: &str,
     evidence: Evidence<'_>,
 ) -> Result<(crate::proto::Initiative, bool), Status> {
-    complete_with(path, ledger, registry, name, reason, evidence, &TrackerCli)
+    complete_with(stores, name, reason, evidence, &TrackerCli)
 }
 
 /// Confirmation is durable before any external mutation. Restart may resume
 /// only those proposals the owner already confirmed, and retains failed ones.
-pub(super) fn recover(
-    path: &Path,
-    ledger: &Path,
-    registry: &Registry,
-) -> Result<Vec<foundry_sdk::event::Event>, Status> {
-    recover_with(path, ledger, registry, &TrackerCli)
+pub(super) fn recover(stores: Stores<'_>) -> Result<Vec<foundry_sdk::event::Event>, Status> {
+    recover_with(stores, &TrackerCli)
 }
 
 fn recover_with(
-    path: &Path,
-    ledger: &Path,
-    registry: &Registry,
+    stores: Stores<'_>,
     tracker: &dyn Tracker,
 ) -> Result<Vec<foundry_sdk::event::Event>, Status> {
     use foundry_sdk::event::{Event, EventType};
-    let store = CampaignStore::load(path).map_err(|error| Status::internal(error.to_string()))?;
+    let store =
+        CampaignStore::load(stores.path).map_err(|error| Status::internal(error.to_string()))?;
     let mut events = Vec::new();
     for initiative in &store.initiatives {
         let Some(confirmation) = &initiative.completion_confirmation else {
@@ -158,9 +164,7 @@ fn recover_with(
             continue;
         }
         match complete_with(
-            path,
-            ledger,
-            registry,
+            stores,
             &initiative.name,
             &confirmation.reason,
             Evidence::default(),
@@ -177,7 +181,7 @@ fn recover_with(
                     .map(|member| member.name.clone())
                     .collect::<Vec<_>>();
                 let cancelled = super::work_item_ops::cancel_waiting_initiative(
-                    ledger,
+                    stores.ledger,
                     &initiative.name,
                     &members,
                     &confirmation.reason,
@@ -205,14 +209,18 @@ fn recover_with(
 }
 
 fn complete_with(
-    path: &Path,
-    ledger: &Path,
-    registry: &Registry,
+    stores: Stores<'_>,
     name: &str,
     reason: &str,
     evidence: Evidence<'_>,
     tracker: &dyn Tracker,
 ) -> Result<(crate::proto::Initiative, bool), Status> {
+    let Stores {
+        commands,
+        path,
+        ledger,
+        registry,
+    } = stores;
     let initial = CampaignStore::load(path).map_err(|error| Status::internal(error.to_string()))?;
     let initiative = initial.initiative_view(name).map_err(initiative_ops::error)?;
     let evidence = evidence.resolve(&initiative)?;
@@ -227,10 +235,13 @@ fn complete_with(
             "initiative has no done proposal awaiting owner confirmation; advance it to review outcome evidence",
         ));
     }
-    require_origin_trunks(&initiative, registry)?;
-    let context =
-        foundry_blocks::blocks::capture_initiative_external_context(&initiative, registry)
-            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+    require_origin_trunks(commands, &initiative, registry)?;
+    let context = foundry_blocks::blocks::capture_initiative_external_context_with(
+        commands,
+        &initiative,
+        registry,
+    )
+    .map_err(|error| Status::failed_precondition(error.to_string()))?;
     if initiative.completion_confirmation.is_none()
         && let Some(intent) = &context.intent
     {
@@ -279,7 +290,7 @@ fn complete_with(
     confirmation.deployment_installation = evidence.installation.map(str::to_owned);
     guard.save().map_err(|error| Status::internal(error.to_string()))?;
     drop(guard);
-    let result = close_and_finish(path, ledger, registry, name, reason, &snapshot, tracker);
+    let result = close_and_finish(stores, name, reason, &snapshot, tracker);
     if let Err(failure) = &result {
         let mut guard = CampaignStore::lock_exclusive(path)
             .map_err(|error| Status::internal(error.to_string()))?;
@@ -342,14 +353,13 @@ fn check_journey(
 }
 
 fn close_and_finish(
-    path: &Path,
-    ledger: &Path,
-    registry: &Registry,
+    stores: Stores<'_>,
     name: &str,
     reason: &str,
     snapshot: &OutcomeSnapshot,
     tracker: &dyn Tracker,
 ) -> Result<(crate::proto::Initiative, bool), Status> {
+    let Stores { path, ledger, .. } = stores;
     let store = CampaignStore::load(path).map_err(|error| Status::internal(error.to_string()))?;
     let initiative = store.initiative_view(name).map_err(initiative_ops::error)?;
     // A publication is immutable. Closing a live item by ID could close a later edit.
@@ -381,7 +391,7 @@ fn close_and_finish(
         };
         let targets = close_targets(&initiative, &baseline)?;
         for reference in &targets {
-            ensure_current(path, ledger, registry, name, snapshot)?;
+            ensure_current(stores, name, snapshot)?;
             let current = tracker.read(repo)?;
             validate_retry_intent(&baseline, &current, &targets)?;
             let (kind, id) = close_reference(reference)?;
@@ -423,7 +433,7 @@ fn close_and_finish(
             guard.save().map_err(|error| Status::internal(error.to_string()))?;
         }
     }
-    ensure_current(path, ledger, registry, name, snapshot)?;
+    ensure_current(stores, name, snapshot)?;
     let mut guard =
         CampaignStore::lock_exclusive(path).map_err(|error| Status::internal(error.to_string()))?;
     require_no_live_work(&guard.store, ledger, name)?;
@@ -439,18 +449,25 @@ fn close_and_finish(
 }
 
 fn ensure_current(
-    path: &Path,
-    ledger: &Path,
-    registry: &Registry,
+    stores: Stores<'_>,
     name: &str,
     expected: &OutcomeSnapshot,
 ) -> Result<(), Status> {
+    let Stores {
+        commands,
+        path,
+        ledger,
+        registry,
+    } = stores;
     let store = CampaignStore::load(path).map_err(|error| Status::internal(error.to_string()))?;
     let initiative = store.initiative_view(name).map_err(initiative_ops::error)?;
-    require_origin_trunks(&initiative, registry)?;
-    let context =
-        foundry_blocks::blocks::capture_initiative_external_context(&initiative, registry)
-            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+    require_origin_trunks(commands, &initiative, registry)?;
+    let context = foundry_blocks::blocks::capture_initiative_external_context_with(
+        commands,
+        &initiative,
+        registry,
+    )
+    .map_err(|error| Status::failed_precondition(error.to_string()))?;
     let actual = store
         .outcome_snapshot(name, context.repositories)
         .map_err(initiative_ops::error)?;
@@ -526,48 +543,58 @@ fn require_trunk_checkouts(snapshot: &OutcomeSnapshot) -> Result<(), Status> {
     Ok(())
 }
 
-fn require_origin_trunks(initiative: &Initiative, registry: &Registry) -> Result<(), Status> {
+/// Fetch each project's origin and require its registered trunk to be the one
+/// the outcome was reviewed on. The rule is [`current_trunk`].
+fn require_origin_trunks(
+    commands: &RepositoryCommands,
+    initiative: &Initiative,
+    registry: &Registry,
+) -> Result<(), Status> {
     for name in &initiative.projects {
         let project = registry.find_project(name).ok_or_else(|| {
             Status::failed_precondition("initiative project is no longer registered")
         })?;
         let root = Path::new(&project.path);
-        let fetched = std::process::Command::new("git")
-            .args(["fetch", "--quiet", "origin"])
-            .current_dir(root)
-            .output()
-            .map_err(|_| {
-                Status::unavailable(
-                    "cannot fetch initiative origin to verify current outcome evidence",
-                )
-            })?;
-        if !fetched.status.success() {
-            return Err(Status::unavailable(
-                "initiative origin fetch failed; completion requires current trunk evidence",
-            ));
-        }
-        let rev = |reference: String| -> Result<Vec<u8>, Status> {
-            let output = std::process::Command::new("git")
-                .args(["rev-parse", "--verify", "--end-of-options", &reference])
-                .current_dir(root)
-                .output()
-                .map_err(|_| {
+        let fetched = commands(root, "git", &["fetch", "--quiet", "origin"]).map_err(|_| {
+            Status::unavailable("cannot fetch initiative origin to verify current outcome evidence")
+        })?;
+        let revision = |reference: String| -> Result<Option<String>, Status> {
+            // Nothing read after a failed fetch would be current.
+            if !fetched.success {
+                return Ok(None);
+            }
+            let found =
+                commands(root, "git", &["rev-parse", "--verify", "--end-of-options", &reference])
+                    .map_err(|_| {
                     Status::failed_precondition("cannot inspect current initiative trunk")
                 })?;
-            if !output.status.success() {
-                return Err(Status::failed_precondition(
-                    "initiative origin does not contain its registered trunk",
-                ));
-            }
-            Ok(output.stdout)
+            Ok(found.success.then_some(found.stdout))
         };
-        if rev(format!("refs/heads/{}", project.branch))?
-            != rev(format!("refs/remotes/origin/{}", project.branch))?
-        {
-            return Err(Status::failed_precondition(
-                "initiative origin has changed since outcome review; update the trunk and steer again",
-            ));
-        }
+        let local = revision(format!("refs/heads/{}", project.branch))?;
+        let origin = revision(format!("refs/remotes/origin/{}", project.branch))?;
+        current_trunk(fetched.success, local.as_deref(), origin.as_deref())?;
+    }
+    Ok(())
+}
+
+/// Whether a trunk is still the one the outcome was reviewed on: origin was
+/// `fetched`, and the registered branch names the same revision here (`local`)
+/// and there (`origin`). A revision is `None` when the ref does not exist.
+fn current_trunk(fetched: bool, local: Option<&str>, origin: Option<&str>) -> Result<(), Status> {
+    if !fetched {
+        return Err(Status::unavailable(
+            "initiative origin fetch failed; completion requires current trunk evidence",
+        ));
+    }
+    let (Some(local), Some(origin)) = (local, origin) else {
+        return Err(Status::failed_precondition(
+            "initiative origin does not contain its registered trunk",
+        ));
+    };
+    if local != origin {
+        return Err(Status::failed_precondition(
+            "initiative origin has changed since outcome review; update the trunk and steer again",
+        ));
     }
     Ok(())
 }

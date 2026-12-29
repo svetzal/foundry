@@ -174,8 +174,7 @@ pub(crate) enum MajorAdmission {
 pub(crate) async fn prepare_major_dispatch(
     event: Event,
     ctx: &super::RuntimeContext,
-    path: &std::path::Path,
-    pacing: &foundry_sdk::pacing::PacingPaths,
+    stores: &super::work_item_ops::ResumeStores<'_>,
 ) -> Result<MajorAdmission, tonic::Status> {
     let Some(id) = event.payload.get("nightly_resume_item_id").and_then(serde_json::Value::as_str)
     else {
@@ -196,9 +195,8 @@ pub(crate) async fn prepare_major_dispatch(
         target,
     };
     let child = super::work_item_ops::admit_resume(
-        path,
+        stores,
         ctx,
-        pacing,
         id.to_string(),
         source,
         super::work_item_ops::ScheduleHints::default(),
@@ -233,12 +231,18 @@ fn dispatch_major_upgrades(dispatches: Vec<Event>, ctx: super::RuntimeContext) {
         return;
     }
     tracing::info!(count = dispatches.len(), "admitting major-upgrade tasks");
+    let commands: Arc<foundry_sdk::gateway::RepositoryCommands> =
+        Arc::new(foundry_sdk::gateway::run_repository_command);
     tokio::spawn(async move {
         run_major_upgrades(
             dispatches,
             ctx,
-            &foundry_sdk::paths::work_items_path(),
-            &foundry_sdk::pacing::PacingPaths::from_env(),
+            &super::work_item_ops::ResumeStores {
+                ledger: &foundry_sdk::paths::work_items_path(),
+                campaigns: &foundry_sdk::paths::campaigns_path(),
+                pacing: &foundry_sdk::pacing::PacingPaths::from_env(),
+                commands: &commands,
+            },
         )
         .await;
     });
@@ -247,13 +251,12 @@ fn dispatch_major_upgrades(dispatches: Vec<Event>, ctx: super::RuntimeContext) {
 pub(crate) async fn run_major_upgrades(
     dispatches: Vec<Event>,
     ctx: super::RuntimeContext,
-    path: &std::path::Path,
-    pacing: &foundry_sdk::pacing::PacingPaths,
+    stores: &super::work_item_ops::ResumeStores<'_>,
 ) {
     for event in dispatches {
         let project = event.project.clone();
         let parent = event.payload.get("nightly_resume_item_id").cloned();
-        match prepare_major_dispatch(event, &ctx, path, pacing).await {
+        match prepare_major_dispatch(event, &ctx, stores).await {
             Ok(MajorAdmission::Fresh(event)) => {
                 tracing::info!(project = %event.project, event_id = %event.id, "admitting a major-upgrade task");
                 super::track_workflow(&event, &ctx.workflow_tracker);

@@ -4,6 +4,8 @@
 //! per-block fixtures live in `foundry_blocks::blocks::test_helpers`.
 #![allow(dead_code)]
 
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 
 use foundry_engine::engine::Engine;
@@ -160,4 +162,134 @@ pub fn register_iterate_chain(
         shell,
     )));
     engine.register(Box::new(b::SummarizeResult::new(agent, registry)));
+}
+
+/// The Git a task chain runs on: what its blocks run commands through, and
+/// what a test sets up and inspects its repositories with.
+#[derive(Clone)]
+pub struct GitMachine {
+    shell: Arc<dyn ShellGateway>,
+    commands: Arc<foundry_sdk::gateway::RepositoryCommands>,
+}
+
+impl GitMachine {
+    /// Git in memory. Its clock starts half an hour ago and moves on one second
+    /// for each command, so a commit made in a test predates anything stamped
+    /// with the current time, and postdates anything stamped an hour ago.
+    pub fn memory() -> Self {
+        let started = foundry_sdk::time::UtcDateTime::now()
+            - foundry_sdk::time::SignedDuration::from_mins(30);
+        let git = foundry_sdk::test_support::MemoryGit::starting_at(started.timestamp());
+        Self {
+            commands: git.commands(),
+            shell: git,
+        }
+    }
+
+    /// The installed Git, without the host's configuration. A Foundry agent
+    /// session injects `remote.origin.pushurl` into its environment, which
+    /// would refuse a fixture's pushes. For integration tests only.
+    pub fn installed() -> Self {
+        Self {
+            shell: Arc::new(CleanProcesses),
+            commands: Arc::new(|dir, program, args| run_clean(dir, program, args, None)),
+        }
+    }
+
+    /// The gateway to give a block.
+    pub fn shell(&self) -> Arc<dyn ShellGateway> {
+        Arc::clone(&self.shell)
+    }
+
+    /// The gateway to give a service or the admission boundary.
+    pub fn commands(&self) -> Arc<foundry_sdk::gateway::RepositoryCommands> {
+        Arc::clone(&self.commands)
+    }
+
+    /// Run `git args` in `dir`, which must succeed, and return its output.
+    pub fn git(&self, dir: &Path, args: &[&str]) -> String {
+        let result = (self.commands)(dir, "git", args).unwrap();
+        assert!(result.success, "git {args:?}: {}", result.stderr);
+        result.stdout.trim_end().to_string()
+    }
+
+    /// Whether `git args` succeeds in `dir`.
+    pub fn succeeds(&self, dir: &Path, args: &[&str]) -> bool {
+        (self.commands)(dir, "git", args).unwrap().success
+    }
+
+    /// The commit that `reference` names.
+    pub fn hash(&self, checkout: &Path, reference: &str) -> String {
+        self.git(checkout, &["rev-parse", reference])
+    }
+
+    /// A project checkout under `dir` with a pushable origin, a charter and one
+    /// trivially passing gate.
+    pub fn task_project(&self, dir: &Path) -> PathBuf {
+        let remote = dir.join("remote.git");
+        let checkout = dir.join("checkout");
+        self.git(dir, &["init", "--bare", remote.to_str().unwrap()]);
+        self.git(dir, &["init", "-b", "main", checkout.to_str().unwrap()]);
+        self.git(&checkout, &["config", "user.email", "foundry-test@example.com"]);
+        self.git(&checkout, &["config", "user.name", "Foundry Test"]);
+        foundry_sdk::files::write(checkout.join("CHARTER.md"), "a".repeat(100)).unwrap();
+        foundry_sdk::files::write(
+            checkout.join(".hone-gates.json"),
+            r#"{"gates":[{"name":"fmt","command":"true","required":true}]}"#,
+        )
+        .unwrap();
+        self.git(&checkout, &["add", "CHARTER.md", ".hone-gates.json"]);
+        self.git(&checkout, &["commit", "-m", "initial"]);
+        self.git(
+            &checkout,
+            &[
+                "remote",
+                "add",
+                "origin",
+                &format!("file://{}", remote.display()),
+            ],
+        );
+        self.git(&checkout, &["push", "-u", "origin", "main"]);
+        checkout
+    }
+}
+
+/// Runs real processes without the host's Git configuration.
+struct CleanProcesses;
+
+impl ShellGateway for CleanProcesses {
+    fn run<'a>(
+        &'a self,
+        working_dir: &'a Path,
+        command: &'a str,
+        args: &'a [&'a str],
+        env: Option<&'a [(String, String)]>,
+        _timeout: Option<std::time::Duration>,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<CommandResult>> + Send + 'a>> {
+        Box::pin(async move { run_clean(working_dir, command, args, env) })
+    }
+}
+
+fn run_clean(
+    dir: &Path,
+    program: &str,
+    args: &[&str],
+    env: Option<&[(String, String)]>,
+) -> anyhow::Result<CommandResult> {
+    let mut command = std::process::Command::new(program);
+    command
+        .current_dir(dir)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .envs(env.unwrap_or_default().iter().map(|(name, value)| (name, value)));
+    let output = command.output()?;
+    Ok(CommandResult {
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        exit_code: output.status.code().unwrap_or(1),
+        success: output.status.success(),
+    })
 }

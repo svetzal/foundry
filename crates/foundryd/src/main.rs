@@ -120,12 +120,14 @@ impl std::fmt::Display for StartRefusal {
 ///
 /// This runs before any recovery sweep, store write, scheduler start or event
 /// emission. Binding first means an address clash writes nothing at all; the
-/// lock is only rewritten (with this pid) once it is held.
-fn claim_instance(
+/// lock is only rewritten (with this pid) once it is held. `bind` opens the
+/// listener; production passes [`bind_listener`].
+fn claim_instance<L>(
     addr: std::net::SocketAddr,
     lock_path: &std::path::Path,
-) -> Result<(TcpIncoming, instance_lock::InstanceLock), StartRefusal> {
-    let incoming = bind_listener(addr).map_err(|error| {
+    bind: impl FnOnce(std::net::SocketAddr) -> std::io::Result<L>,
+) -> Result<(L, instance_lock::InstanceLock), StartRefusal> {
+    let incoming = bind(addr).map_err(|error| {
         if error.kind() == std::io::ErrorKind::AddrInUse {
             StartRefusal::AddressInUse {
                 addr,
@@ -170,7 +172,7 @@ fn init_tracing() -> Result<()> {
 fn claim_instance_or_exit()
 -> Result<(std::net::SocketAddr, TcpIncoming, instance_lock::InstanceLock)> {
     let addr = resolve_listen_addr(foundry_sdk::paths::daemon_listen_addr().as_deref())?;
-    match claim_instance(addr, &foundry_sdk::paths::daemon_lock_path()) {
+    match claim_instance(addr, &foundry_sdk::paths::daemon_lock_path(), bind_listener) {
         Ok((incoming, lock)) => {
             tracing::info!(
                 lock = %lock.path().display(),
@@ -297,7 +299,8 @@ async fn main() -> Result<()> {
         },
     )
     .with_pacing(pacing, pacing_wake)
-    .with_shell(Arc::new(foundry_blocks::gateway::ProcessShellGateway));
+    .with_shell(Arc::new(foundry_blocks::gateway::ProcessShellGateway))
+    .with_commands(Arc::new(foundry_sdk::gateway::run_repository_command));
 
     service.start_executive(executive_agent);
     service.start_publication_reports();
@@ -319,6 +322,7 @@ mod tests {
     use super::{Cli, StartRefusal, bind_listener, claim_instance, resolve_listen_addr};
     use clap::Parser as _;
     use foundry_sdk::files::FileProbe as _;
+    use foundry_sdk::test_support::MemoryDir;
 
     #[test]
     fn resolve_listen_addr_uses_historical_loopback_default() {
@@ -351,6 +355,8 @@ mod tests {
             assert_eq!(err.kind(), kind, "{arg}");
             assert_eq!(err.exit_code(), 0, "{arg}");
         }
+        let version = Cli::try_parse_from(["foundryd", "--version"]).unwrap_err();
+        assert_eq!(version.to_string(), format!("foundryd {}\n", env!("CARGO_PKG_VERSION")));
     }
 
     #[test]
@@ -358,31 +364,47 @@ mod tests {
         for arg in ["--verison", "--foreground", "start"] {
             let err = Cli::try_parse_from(["foundryd", arg]).unwrap_err();
             assert_ne!(err.exit_code(), 0, "{arg} must be a usage error");
+            assert!(err.to_string().contains("Usage"), "{arg}: {err}");
         }
     }
 
-    #[tokio::test]
-    async fn claim_instance_refuses_a_held_lock_and_names_the_holder() {
-        let dir = tempfile::tempdir().unwrap();
+    fn addr() -> std::net::SocketAddr {
+        "127.0.0.1:50051".parse().unwrap()
+    }
+
+    /// A listener that binds: the address it was asked for.
+    #[allow(clippy::unnecessary_wraps, reason = "stands in for `bind_listener`")]
+    fn free(addr: std::net::SocketAddr) -> std::io::Result<std::net::SocketAddr> {
+        Ok(addr)
+    }
+
+    /// The refusal of an address another process is bound to.
+    fn in_use(_: std::net::SocketAddr) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::AddrInUse.into())
+    }
+
+    #[test]
+    fn claim_instance_refuses_a_held_lock_and_names_the_holder() {
+        let dir = MemoryDir::new();
         let lock_path = dir.path().join("foundryd.lock");
         let _held = super::instance_lock::acquire(&lock_path).unwrap();
+        let before = foundry_sdk::files::read(&lock_path).unwrap();
 
-        let refusal = claim_instance("127.0.0.1:0".parse().unwrap(), &lock_path).unwrap_err();
+        let refusal = claim_instance(addr(), &lock_path, free).unwrap_err();
 
         assert!(matches!(refusal, StartRefusal::AlreadyRunning { pid: Some(_), .. }));
         let line = refusal.to_string();
         assert!(line.contains(&format!("pid {}", std::process::id())), "{line}");
         assert!(!line.contains('\n'), "one line: {line}");
+        assert_eq!(foundry_sdk::files::read(&lock_path).unwrap(), before);
     }
 
-    #[tokio::test]
-    async fn claim_instance_refuses_a_bound_address_without_creating_the_lock() {
-        let dir = foundry_sdk::test_support::MemoryDir::new();
+    #[test]
+    fn claim_instance_refuses_a_bound_address_without_creating_the_lock() {
+        let dir = MemoryDir::new();
         let lock_path = dir.path().join("foundryd.lock");
-        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = taken.local_addr().unwrap();
 
-        let refusal = claim_instance(addr, &lock_path).unwrap_err();
+        let refusal = claim_instance(addr(), &lock_path, in_use).unwrap_err();
 
         assert!(matches!(
             refusal,
@@ -395,14 +417,13 @@ mod tests {
         assert!(!lock_path.present(), "an address clash writes nothing");
     }
 
-    #[tokio::test]
-    async fn claim_instance_names_the_running_daemon_when_its_address_is_taken() {
-        let dir = tempfile::tempdir().unwrap();
+    #[test]
+    fn claim_instance_names_the_running_daemon_when_its_address_is_taken() {
+        let dir = MemoryDir::new();
         let lock_path = dir.path().join("foundryd.lock");
         let _held = super::instance_lock::acquire(&lock_path).unwrap();
-        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
 
-        let refusal = claim_instance(taken.local_addr().unwrap(), &lock_path).unwrap_err();
+        let refusal = claim_instance(addr(), &lock_path, in_use).unwrap_err();
 
         assert!(
             refusal
@@ -412,13 +433,38 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn claim_instance_holds_the_lock_and_the_address() {
-        let dir = tempfile::tempdir().unwrap();
+    #[test]
+    fn claim_instance_reports_any_other_bind_failure_without_creating_the_lock() {
+        let dir = MemoryDir::new();
+        let lock_path = dir.path().join("foundryd.lock");
+        let denied = |_| Err::<(), _>(std::io::ErrorKind::PermissionDenied.into());
+
+        let refusal = claim_instance(addr(), &lock_path, denied).unwrap_err();
+
+        assert!(matches!(refusal, StartRefusal::CannotListen { .. }));
+        assert!(refusal.to_string().contains("cannot listen on 127.0.0.1:50051"), "{refusal}");
+        assert!(!lock_path.present());
+    }
+
+    #[test]
+    fn claim_instance_reports_a_lock_file_it_cannot_open() {
+        let dir = MemoryDir::new();
+        dir.refuse_writes(dir.path());
+
+        let refusal = claim_instance(addr(), &dir.path().join("foundryd.lock"), free).unwrap_err();
+
+        assert!(matches!(refusal, StartRefusal::LockUnavailable { .. }));
+        assert!(refusal.to_string().contains("nothing was changed"), "{refusal}");
+    }
+
+    #[test]
+    fn claim_instance_holds_the_lock_and_the_address() {
+        let dir = MemoryDir::new();
         let lock_path = dir.path().join("foundryd.lock");
 
-        let (_incoming, lock) = claim_instance("127.0.0.1:0".parse().unwrap(), &lock_path).unwrap();
+        let (bound, lock) = claim_instance(addr(), &lock_path, free).unwrap();
 
+        assert_eq!(bound, addr());
         assert_eq!(lock.path(), lock_path);
         assert!(matches!(
             super::instance_lock::acquire(&lock_path),
@@ -429,13 +475,14 @@ mod tests {
     /// A plain accepted socket has `TCP_NODELAY` off; the daemon's listener
     /// must turn it on, as `Server::builder().serve(addr)` used to.
     #[tokio::test]
+    #[ignore = "integration: a local socket"]
     async fn claim_instance_listener_sets_nodelay_on_accepted_connections() {
         use tokio_stream::StreamExt as _;
 
         let dir = tempfile::tempdir().unwrap();
         let lock_path = dir.path().join("foundryd.lock");
         let (mut incoming, _lock) =
-            claim_instance("127.0.0.1:0".parse().unwrap(), &lock_path).unwrap();
+            claim_instance("127.0.0.1:0".parse().unwrap(), &lock_path, bind_listener).unwrap();
         let addr = incoming.local_addr().unwrap();
 
         let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -445,6 +492,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "integration: a local socket"]
     async fn bind_listener_sets_nodelay_where_a_bare_bind_does_not() {
         use tokio_stream::StreamExt as _;
 

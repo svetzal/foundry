@@ -183,6 +183,8 @@ impl Store {
             "show-ref" => self.show_ref(at, args),
             "status" => self.status(at, args),
             "symbolic-ref" => self.symbolic_ref(at, args),
+            // Nothing here can make a tag, so a listing is empty.
+            "tag" if args[1..].iter().all(|arg| arg.starts_with("--sort=")) => Ok(String::new()),
             "update-ref" => self.update_ref(at, args),
             "worktree" => self.worktree(at, &directory, args),
             _ => panic!("MemoryGit does not model `git {}`", args.join(" ")),
@@ -1202,6 +1204,12 @@ impl Store {
     }
 
     fn rev_list(&self, at: Place, args: &[&str]) -> Answer {
+        if let ["--left-right", "--count", range] = args[1..] {
+            let (left, right) = range.split_once("...").expect("two sides to compare");
+            let only =
+                |side: &str, other: &str| Ok(self.selected(at, &[side, "--not", other])?.len());
+            return Ok(format!("{}\t{}\n", only(left, right)?, only(right, left)?));
+        }
         let (options, revisions): (Vec<&str>, Vec<&str>) = args[1..]
             .iter()
             .partition(|arg| matches!(**arg, "--count" | "--merges" | "--reverse" | "--no-merges"));
@@ -1738,6 +1746,8 @@ impl Store {
                 "--verbose",
                 "--no-write-fetch-head",
                 "--no-tags",
+                // No repository here has a tag to bring.
+                "--tags",
                 "--no-prune-tags",
                 "--no-prune",
                 "--prune",
@@ -1974,9 +1984,28 @@ impl Store {
 
     fn bundle(&mut self, at: Place, directory: &Path, args: &[&str]) -> Answer {
         let path = absolute(directory, args[2]);
+        // `git bundle` itself reports a file it cannot read with exit code 1.
+        let heads_in = |store: &Self| {
+            store.bundle_heads(&path).map_err(|Failure(_, message)| Failure(1, message))
+        };
         match args[1] {
+            "verify" => {
+                let heads = heads_in(self)?;
+                let contains = match heads.len() {
+                    1 => "The bundle contains this ref:".to_string(),
+                    count => format!("The bundle contains these {count} refs:"),
+                };
+                let listed =
+                    listed(heads.iter().map(|(name, commit)| format!("{commit} {name}")), '\n');
+                // `create` records every commit, never a range, so no bundle
+                // here has a prerequisite.
+                Ok(format!(
+                    "{contains}\n{listed}The bundle records a complete history.\n\
+                     The bundle uses this hash algorithm: sha1\n"
+                ))
+            }
             "list-heads" => {
-                let heads = self.bundle_heads(&path)?;
+                let heads = heads_in(self)?;
                 Ok(listed(heads.iter().map(|(name, commit)| format!("{commit} {name}")), '\n'))
             }
             "create" => {

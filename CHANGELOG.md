@@ -9,12 +9,15 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
-- Most tests of the build suite that started processes, opened sockets or used
+- Tests of the build suite that started processes, opened sockets or used
   real directories now run in memory: every CLI command against the real
   service in process, and task landing, disposal and reconciliation against
   `MemoryGit`, an in-memory Git in `foundry_sdk::test_support`. What only a real
-  tool can show moved to the integration suite. 82 tests in `foundryd` still
-  need one; `AGENTS.md` names them and the command that finds them.
+  tool can show moved to the integration suite. CI now fails when a build test
+  needs a temporary directory or a program on `PATH`, and a nightly workflow
+  runs the integration suite.
+- When Git prints something other than UTF-8 while Foundry checks preserved work,
+  `queue resume` reports that it cannot inspect the work instead of guessing.
 - A CLI command that watches, emits and polls does so over one connection to the
   daemon instead of opening one for each.
 

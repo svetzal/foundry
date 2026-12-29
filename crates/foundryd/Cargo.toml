@@ -24,7 +24,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
-fs2 = { workspace = true }
 async-stream = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -37,6 +36,8 @@ tonic-prost-build = { workspace = true }
 
 [dev-dependencies]
 prost-types = { workspace = true }
+# `tests/single_instance.rs` holds the lock a real second daemon must refuse.
+fs2 = { workspace = true }
 tempfile = { workspace = true }
 tokio = { version = "1", features = ["test-util"] }
 # Gateway fakes + block test constructors for engine↔block integration tests.

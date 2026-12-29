@@ -165,6 +165,54 @@ impl MemoryGit {
         self.answer(directory, args, None).success
     }
 
+    /// Run one command as a [`RepositoryCommands`](crate::gateway::RepositoryCommands)
+    /// gateway does, recording it among the [`invocations`](Self::invocations).
+    /// Every program other than `git` succeeds and prints nothing.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `directory` does not exist.
+    pub fn run_command(
+        &self,
+        directory: &Path,
+        program: &str,
+        args: &[&str],
+    ) -> Result<CommandResult> {
+        self.serve(directory, program, args, None, None)
+    }
+
+    /// [`run_command`](Self::run_command) on this machine, for whatever takes a
+    /// [`RepositoryCommands`](crate::gateway::RepositoryCommands) gateway.
+    #[must_use]
+    pub fn commands(self: &Arc<Self>) -> Arc<crate::gateway::RepositoryCommands> {
+        let git = Arc::clone(self);
+        Arc::new(move |directory: &Path, program: &str, args: &[&str]| {
+            git.run_command(directory, program, args)
+        })
+    }
+
+    fn serve(
+        &self,
+        directory: &Path,
+        program: &str,
+        args: &[&str],
+        env: Option<&[(String, String)]>,
+        timeout: Option<Duration>,
+    ) -> Result<CommandResult> {
+        self.invocations.lock().unwrap().push(ShellInvocation {
+            command: program.to_string(),
+            args: args.iter().map(ToString::to_string).collect(),
+            working_dir: directory.display().to_string(),
+            env: env.map_or_default(<[_]>::to_vec),
+            timeout,
+        });
+        anyhow::ensure!(directory.present(), "failed to spawn command: {program}");
+        if program != "git" {
+            return Ok(crate::gateway::fakes::printed(""));
+        }
+        Ok(self.answer(directory, args, None))
+    }
+
     fn answer(&self, directory: &Path, args: &[&str], time: Option<i64>) -> CommandResult {
         // Held throughout: no command sees another half done.
         let mut store = self.store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -196,20 +244,7 @@ impl ShellGateway for MemoryGit {
         env: Option<&'a [(String, String)]>,
         timeout: Option<Duration>,
     ) -> Pin<Box<dyn Future<Output = Result<CommandResult>> + Send + 'a>> {
-        Box::pin(async move {
-            self.invocations.lock().unwrap().push(ShellInvocation {
-                command: command.to_string(),
-                args: args.iter().map(ToString::to_string).collect(),
-                working_dir: working_dir.display().to_string(),
-                env: env.map_or_default(<[_]>::to_vec),
-                timeout,
-            });
-            anyhow::ensure!(working_dir.present(), "failed to spawn command: {command}");
-            if command != "git" {
-                return Ok(crate::gateway::fakes::printed(""));
-            }
-            Ok(self.answer(working_dir, args, None))
-        })
+        Box::pin(async move { self.serve(working_dir, command, args, env, timeout) })
     }
 }
 

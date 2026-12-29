@@ -69,10 +69,11 @@ fn continued(id: &str, state: WorkItemState) -> WorkItem {
 }
 
 async fn run_follow_up(
+    git: &GitMachine,
     dir: &Path,
     agent: FollowUpAgent,
 ) -> (PathBuf, WorkItemStore, [WorkItem; 3], Option<String>) {
-    let checkout = task_project(dir);
+    let checkout = git.task_project(dir);
     let store_path = dir.join("work-items.json");
     let mut owner_closed = continued("wi_owner_closed", WorkItemState::Preserved);
     let evidence = owner_closed.disposition.clone();
@@ -89,7 +90,7 @@ async fn run_follow_up(
     .save(&store_path)
     .unwrap();
     let registry = test_helpers::registry_with_project("test-project", checkout.to_str().unwrap());
-    let engine = Arc::new(task_engine(Arc::new(agent), registry.clone(), &store_path));
+    let engine = Arc::new(task_engine(git, Arc::new(agent), registry.clone(), &store_path));
     let root = task_dispatch(
         "test-project",
         "Fix the review findings on the earlier branches.",
@@ -101,16 +102,17 @@ async fn run_follow_up(
     (checkout, store, items, trace)
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_landed_follow_up_settles_the_open_items_it_continues() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
+    let git = GitMachine::memory();
     let agent = FollowUpAgent {
         calls: Mutex::new(0),
         deliver: true,
         verdict: r#"{"verdict":"complete"}"#,
     };
     let (checkout, store, [preserved, needs_decision, owner_closed], trace) =
-        run_follow_up(dir.path(), agent).await;
+        run_follow_up(&git, dir.path(), agent).await;
 
     let follow_up = store.items.iter().find(|item| item.trace_id == trace).unwrap();
     assert_eq!(follow_up.state, WorkItemState::Landed, "{}", follow_up.reason);
@@ -120,9 +122,7 @@ async fn a_landed_follow_up_settles_the_open_items_it_continues() {
         "the lineage is recorded on the follow-up"
     );
     let commit = follow_up.disposition.as_ref().unwrap().landed_commit.clone().unwrap();
-    let mut trunk = std::process::Command::new("git");
-    trunk.current_dir(&checkout).args(["rev-parse", "main"]);
-    assert_eq!(String::from_utf8(trunk.output().unwrap().stdout).unwrap().trim(), commit);
+    assert_eq!(git.hash(&checkout, "main"), commit);
     let reason = format!("superseded by {commit} via {}", follow_up.id);
     let logged = super::campaign_carry_test::logged_events(&dir.path().join("events"));
     for before in [&preserved, &needs_decision] {
@@ -155,15 +155,16 @@ async fn a_landed_follow_up_settles_the_open_items_it_continues() {
     assert_eq!(store.find(&owner_closed.id), Some(&owner_closed), "the owner's close stands");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_follow_up_that_does_not_land_leaves_the_continued_items_open() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
+    let git = GitMachine::memory();
     let agent = FollowUpAgent {
         calls: Mutex::new(0),
         deliver: false,
         verdict: r#"{"verdict":"remainder","gaps":["still open"]}"#,
     };
-    let (_, store, continued, trace) = run_follow_up(dir.path(), agent).await;
+    let (_, store, continued, trace) = run_follow_up(&git, dir.path(), agent).await;
 
     let follow_up = store.items.iter().find(|item| item.trace_id == trace).unwrap();
     assert_eq!(follow_up.state, WorkItemState::Preserved, "{}", follow_up.reason);

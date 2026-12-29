@@ -728,25 +728,22 @@ mod tests {
 }
 
 /// Canonical repository supplying intent. It need not be a writable target.
-pub(super) async fn canonical_repository(path: &str) -> Result<std::path::PathBuf, Status> {
+/// Reads files and runs Git, so async callers must use `spawn_blocking`.
+pub(super) fn canonical_repository(
+    commands: &foundry_sdk::gateway::RepositoryCommands,
+    path: &str,
+) -> Result<std::path::PathBuf, Status> {
     if path.is_empty() {
         return Err(Status::invalid_argument("Tracker source repository is required"));
     }
-    let path = foundry_sdk::files::nonblocking::canonicalize(path)
-        .await
+    let path = foundry_sdk::files::canonicalize(path)
         .map_err(|error| Status::invalid_argument(format!("Tracker source repository: {error}")))?;
-    let output = tokio::process::Command::new("git")
-        .args(["rev-parse", "--show-toplevel"])
-        .current_dir(&path)
-        .output()
-        .await
+    let output = commands(&path, "git", &["rev-parse", "--show-toplevel"])
         .map_err(|error| Status::internal(format!("inspect Tracker repository: {error}")))?;
-    if !output.status.success() {
+    if !output.success {
         return Err(Status::invalid_argument("Tracker source must be a Git repository"));
     }
-    let root = std::path::PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-    foundry_sdk::files::nonblocking::canonicalize(root)
-        .await
+    foundry_sdk::files::canonicalize(output.stdout.trim())
         .map_err(|error| Status::invalid_argument(format!("Tracker repository root: {error}")))
 }
 

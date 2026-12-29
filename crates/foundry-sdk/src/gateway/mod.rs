@@ -12,11 +12,13 @@
 //! stable SDK contract.
 
 mod agent;
+mod repository;
 mod scanner;
 mod shell;
 mod sleeper;
 
 pub use agent::*;
+pub use repository::*;
 pub use scanner::*;
 pub use shell::*;
 pub use sleeper::*;

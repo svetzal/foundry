@@ -8,7 +8,6 @@
 
 use foundry_sdk::files::FileProbe as _;
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::{Arc, RwLock};
 
 use foundry_sdk::campaign::{
@@ -22,23 +21,6 @@ use super::test_helpers;
 use foundry_blocks::gateway::{AgentGateway, ShellGateway};
 use foundry_engine::engine::Engine;
 use foundry_sdk::gateway::fakes::FakeAgentGateway;
-
-fn git_ok(cwd: Option<&std::path::Path>, args: &[&str]) -> bool {
-    let mut command = Command::new("git");
-    command
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .args(args);
-    for index in 0..8 {
-        command.env_remove(format!("GIT_CONFIG_KEY_{index}"));
-        command.env_remove(format!("GIT_CONFIG_VALUE_{index}"));
-    }
-    if let Some(cwd) = cwd {
-        command.current_dir(cwd);
-    }
-    command.status().unwrap().success()
-}
 
 /// The prompt and task chain, keeping its worktrees and bundles under `home`.
 #[allow(clippy::needless_pass_by_value)]
@@ -61,7 +43,7 @@ fn prompt_engine(
         registry.clone(),
     )));
     engine.register(Box::new(
-        foundry_blocks::blocks::FinalizeTask::new(registry.clone())
+        foundry_blocks::blocks::FinalizeTask::with_gateways(registry.clone(), shell.clone())
             .with_preserved(home.join("preserved")),
     ));
     // Assessment blocks — should NOT fire for prompt workflow
@@ -77,23 +59,27 @@ fn prompt_engine(
         agent.clone(),
         registry.clone(),
     )));
-    // Execution blocks use ProcessShellGateway (::new) rather than the fake shell because
-    // task_workflow_happy_path relies on real worktree change-detection in an isolated git repo.
     engine.register(Box::new(
-        foundry_blocks::blocks::ExecutePlan::new(agent.clone(), registry.clone())
-            .with_worktrees(home.join("worktrees")),
+        foundry_blocks::blocks::ExecutePlan::with_gateways(
+            agent.clone(),
+            registry.clone(),
+            shell.clone(),
+        )
+        .with_worktrees(home.join("worktrees")),
     ));
     // Retry (sinks on RetryRequested)
-    engine.register(Box::new(foundry_blocks::blocks::RetryExecution::new(
+    engine.register(Box::new(foundry_blocks::blocks::RetryExecution::with_gateways(
         agent.clone(),
         registry.clone(),
+        shell.clone(),
     )));
     // Terminal blocks
     engine.register(Box::new(foundry_blocks::blocks::SummarizeResult::new(
         Arc::clone(&agent),
         registry.clone(),
     )));
-    engine.register(Box::new(foundry_blocks::blocks::CommitAndPush::new(registry)));
+    engine
+        .register(Box::new(foundry_blocks::blocks::CommitAndPush::with_gateways(registry, shell)));
 
     engine
 }
@@ -252,32 +238,9 @@ async fn prompt_workflow_happy_path() {
 // `workflow: "task"` routes through `DirectPrompt` exactly like `workflow: "prompt"`,
 // skipping assessment/triage/plan blocks.
 async fn task_workflow_happy_path() {
-    let dir = tempfile::tempdir().unwrap();
-    let remote = dir.path().join("remote.git");
-    let remote_url = format!("file://{}", remote.display());
-    let checkout = dir.path().join("checkout");
-    assert!(git_ok(None, &["init", "--bare", remote.to_str().unwrap()]));
-    assert!(git_ok(None, &["init", "-b", "main", checkout.to_str().unwrap()]));
-    assert!(git_ok(Some(&checkout), &["config", "user.email", "foundry-test@example.com"]));
-    assert!(git_ok(Some(&checkout), &["config", "user.name", "Foundry Test"]));
-    foundry_sdk::files::write(checkout.join("CHARTER.md"), "a".repeat(100)).unwrap();
-    foundry_sdk::files::write(
-        checkout.join(".hone-gates.json"),
-        r#"{"gates":[{"name":"fmt","command":"true","required":true}]}"#,
-    )
-    .unwrap();
-    assert!(git_ok(Some(&checkout), &["add", "CHARTER.md", ".hone-gates.json"]));
-    assert!(git_ok(Some(&checkout), &["commit", "-m", "initial"]));
-    assert!(git_ok(Some(&checkout), &["remote", "add", "origin", &remote_url]));
-    let _ = Command::new("git")
-        .current_dir(&checkout)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .args(["config", "--unset-all", "remote.origin.pushurl"])
-        .status();
-    assert!(git_ok(Some(&checkout), &["remote", "set-url", "--push", "origin", &remote_url],));
-    assert!(git_ok(Some(&checkout), &["push", "-u", "origin", "main"]));
+    let dir = foundry_sdk::test_support::MemoryDir::new();
+    let git = test_helpers::GitMachine::memory();
+    let checkout = git.task_project(dir.path());
 
     let registry = test_helpers::registry_with_project("test-project", checkout.to_str().unwrap());
 
@@ -286,7 +249,7 @@ async fn task_workflow_happy_path() {
         foundry_blocks::gateway::AgentResponse::success("```json\n{\"verdict\":\"complete\"}\n```"),
     ]);
 
-    let engine = prompt_engine(test_helpers::passing_shell(), agent.clone(), registry, dir.path());
+    let engine = prompt_engine(git.shell(), agent.clone(), registry, dir.path());
 
     // The started root, as the pacing scheduler emits it: it names its ledger
     // item, which is what lets the task chain run from it.

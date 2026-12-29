@@ -7,6 +7,11 @@
 //! real binary against a temporary Foundry home holding a running ledger item,
 //! an interrupted maintenance cycle in the event log and a campaign store, and
 //! check every byte of that home before and after.
+//!
+//! These are integration tests. The rules they show in the shipped program are
+//! proved without a process by the tests of `main.rs` (the arguments, and what
+//! a claim refuses and leaves alone), `instance_lock.rs`, and the recovery
+//! sweeps' own tests.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -203,6 +208,7 @@ fn stderr_line(output: &Output) -> String {
 }
 
 #[test]
+#[ignore = "integration: the foundryd binary and a local socket"]
 fn a_second_start_while_the_lock_is_held_exits_non_zero_and_changes_nothing() {
     let home = Home::new();
     let _live = hold_lock(&home.lock_path(), 1_519_730);
@@ -227,6 +233,7 @@ fn a_second_start_while_the_lock_is_held_exits_non_zero_and_changes_nothing() {
 }
 
 #[test]
+#[ignore = "integration: the foundryd binary and a local socket"]
 fn a_second_start_on_a_bound_address_exits_non_zero_and_changes_nothing() {
     let home = Home::new();
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -242,6 +249,7 @@ fn a_second_start_on_a_bound_address_exits_non_zero_and_changes_nothing() {
 
 /// The incident exactly: a live daemon holds both the lock and the address.
 #[test]
+#[ignore = "integration: the foundryd binary and a local socket"]
 fn a_second_start_beside_a_live_daemon_names_its_pid() {
     let home = Home::new();
     let _live = hold_lock(&home.lock_path(), 1_519_730);
@@ -257,6 +265,7 @@ fn a_second_start_beside_a_live_daemon_names_its_pid() {
 }
 
 #[test]
+#[ignore = "integration: the foundryd binary and a local socket"]
 fn version_and_help_exit_zero_and_change_nothing_beside_a_live_daemon() {
     let home = Home::new();
     let _live = hold_lock(&home.lock_path(), 1_519_730);
@@ -282,6 +291,7 @@ fn version_and_help_exit_zero_and_change_nothing_beside_a_live_daemon() {
 }
 
 #[test]
+#[ignore = "integration: the foundryd binary and a local socket"]
 fn version_on_a_fresh_machine_creates_no_foundry_home() {
     let home = Home::fresh();
 
@@ -294,6 +304,7 @@ fn version_on_a_fresh_machine_creates_no_foundry_home() {
 }
 
 #[test]
+#[ignore = "integration: the foundryd binary and a local socket"]
 fn unknown_flags_are_a_usage_error_and_change_nothing() {
     let home = Home::new();
     let before = home.snapshot();
@@ -344,6 +355,7 @@ fn is_session_end(event: &serde_json::Value) -> bool {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "integration: the foundryd binary and a local socket"]
 async fn a_normal_start_runs_each_recovery_sweep_exactly_once() {
     let home = Home::new();
     let addr = free_listen_addr();

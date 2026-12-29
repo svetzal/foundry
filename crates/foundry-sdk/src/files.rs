@@ -485,12 +485,7 @@ pub fn lock_exclusive(path: impl AsRef<Path>) -> io::Result<ExclusiveLock> {
         tree.lock(path)?;
         Ok(ExclusiveLock { held: HeldLock::Memory(tree), path: path.to_owned() })
     });
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(path)?;
+    let file = lock_file(path)?;
     file.lock_exclusive()?;
     Ok(ExclusiveLock {
         held: HeldLock::Disk(file),
@@ -498,7 +493,92 @@ pub fn lock_exclusive(path: impl AsRef<Path>) -> io::Result<ExclusiveLock> {
     })
 }
 
+/// Take the exclusive advisory lock on `path` if nobody holds it, creating the
+/// lock file when it is missing. `None` when it is held elsewhere. Neither
+/// outcome changes what the file holds.
+///
+/// To record something in the file, write it in place ([`write()`] or
+/// [`write_synced`]): a [`rename`] onto it would leave the lock on a file that
+/// `path` no longer names.
+///
+/// # Errors
+///
+/// Fails when the lock file cannot be opened or locked.
+pub fn try_lock_exclusive(path: impl AsRef<Path>) -> io::Result<Option<ExclusiveLock>> {
+    let path = path.as_ref();
+    in_memory!(path, tree => {
+        Ok(tree.try_lock(path)?.then(|| ExclusiveLock {
+            held: HeldLock::Memory(tree.clone()),
+            path: path.to_owned(),
+        }))
+    });
+    let file = lock_file(path)?;
+    // Called through the trait path: newer std has inherent `File` lock
+    // methods with different signatures.
+    match fs2::FileExt::try_lock_exclusive(&file) {
+        Ok(()) => Ok(Some(ExclusiveLock {
+            held: HeldLock::Disk(file),
+            path: path.to_owned(),
+        })),
+        Err(error) if is_contended(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether somebody holds the exclusive advisory lock on `path`. A read-only
+/// probe: it never creates the file.
+///
+/// # Errors
+///
+/// Fails when the file is missing or cannot be probed.
+pub fn is_locked(path: impl AsRef<Path>) -> io::Result<bool> {
+    let path = path.as_ref();
+    in_memory!(path, tree => tree.is_locked(path));
+    let file = std::fs::File::open(path)?;
+    match fs2::FileExt::try_lock_shared(&file) {
+        Ok(()) => {
+            // Best-effort: the probe's shared lock is released when `file`
+            // drops anyway; an explicit unlock failure changes nothing.
+            if let Err(error) = fs2::FileExt::unlock(&file) {
+                tracing::debug!(path = %path.display(), %error, "releasing a lock probe failed");
+            }
+            Ok(false)
+        }
+        Err(error) if is_contended(&error) => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+/// Open a lock file as it is, creating it when it is missing.
+fn lock_file(path: &Path) -> io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
+}
+
+fn is_contended(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::WouldBlock
+        || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+}
+
+impl ExclusiveLock {
+    /// The lock file.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
 impl Drop for ExclusiveLock {
+    /// Release the lock explicitly rather than relying on the descriptor
+    /// closing. A `flock` belongs to the open file description, and a child
+    /// process spawned on another thread holds a duplicate of every descriptor
+    /// between its fork and its exec (close-on-exec only takes effect at the
+    /// exec). Closing ours then leaves the lock held until that child execs;
+    /// `LOCK_UN` frees it at once, whoever shares the description.
     fn drop(&mut self) {
         match &self.held {
             HeldLock::Disk(file) => {
@@ -600,5 +680,34 @@ pub mod nonblocking {
     pub async fn remove_file(path: impl AsRef<Path>) -> io::Result<()> {
         let path = path.as_ref().to_owned();
         off_thread(move || super::remove_file(path)).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_locked, lock_exclusive, try_lock_exclusive, write_synced};
+
+    /// The one thing the in-memory lock cannot show: that the operating
+    /// system's lock behaves as the in-memory one does.
+    #[test]
+    #[ignore = "integration: a real advisory lock"]
+    fn a_real_lock_is_refused_seen_and_released_and_leaves_the_file_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.lock");
+        assert!(is_locked(&path).is_err(), "nothing to probe");
+        assert!(!path.exists(), "a probe creates nothing");
+
+        let held = try_lock_exclusive(&path).unwrap().expect("nobody holds it");
+        write_synced(&path, "4242\n").unwrap();
+        assert!(try_lock_exclusive(&path).unwrap().is_none(), "writing in place keeps the lock");
+        assert!(is_locked(&path).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "4242\n");
+
+        drop(held);
+        assert!(!is_locked(&path).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "4242\n");
+        let waited = lock_exclusive(&path).unwrap();
+        assert!(try_lock_exclusive(&path).unwrap().is_none(), "both ways take the same lock");
+        assert_eq!(waited.path(), path);
     }
 }

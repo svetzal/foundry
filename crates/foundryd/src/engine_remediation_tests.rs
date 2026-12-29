@@ -10,111 +10,66 @@
 
 use std::path::Path;
 use std::pin::Pin;
-use std::process::Command;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use foundry_engine::engine::Engine;
 use foundry_sdk::event::{Event, EventType};
-use foundry_sdk::gateway::{CommandResult, ShellGateway};
+use foundry_sdk::gateway::AuditResult;
+use foundry_sdk::gateway::fakes::{FakeAgentGateway, FakeScannerGateway};
+use foundry_sdk::test_support::MemoryDir;
 use foundry_sdk::throttle::Throttle;
 
-fn clean_git_env(command: &mut Command) {
-    command.env("GIT_CONFIG_GLOBAL", "/dev/null");
-    command.env_remove("GIT_CONFIG_COUNT");
-    command.env_remove("GIT_CONFIG_PARAMETERS");
-    for index in 0..8 {
-        command.env_remove(format!("GIT_CONFIG_KEY_{index}"));
-        command.env_remove(format!("GIT_CONFIG_VALUE_{index}"));
-    }
-}
-
-fn git_ok(cwd: &Path, args: &[&str]) -> bool {
-    let mut command = Command::new("git");
-    command.current_dir(cwd).args(args);
-    clean_git_env(&mut command);
-    command.status().unwrap().success()
-}
-
-struct CleanProcessShellGateway;
-
-impl ShellGateway for CleanProcessShellGateway {
-    fn run<'a>(
-        &'a self,
-        working_dir: &'a Path,
-        command: &'a str,
-        args: &'a [&'a str],
-        env: Option<&'a [(String, String)]>,
-        _timeout: Option<Duration>,
-    ) -> Pin<Box<dyn std::future::Future<Output = Result<CommandResult>> + Send + 'a>> {
-        Box::pin(async move {
-            let mut child = Command::new(command);
-            child.current_dir(working_dir).args(args);
-            clean_git_env(&mut child);
-            if let Some(env) = env {
-                child.envs(env.iter().map(|(k, v)| (k, v)));
-            }
-            let output = child.output()?;
-            Ok(CommandResult {
-                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-                exit_code: output.status.code().unwrap_or(1),
-                success: output.status.success(),
-            })
-        })
-    }
-}
+use crate::chain_tests::test_helpers::GitMachine;
 
 // -- Vulnerability remediation integration tests --
 
-fn vuln_engine() -> Engine {
-    vuln_engine_with(foundry_sdk::gateway::fakes::FakeAgentGateway::success()).engine
+fn vuln_chain() -> VulnChain {
+    vuln_chain_with(&GitMachine::memory(), FakeAgentGateway::success())
 }
 
-/// The remediation chain wired to a real checkout and a real bare `origin`.
+/// The remediation chain wired to a checkout and its bare `origin`.
 struct VulnChain {
     engine: Engine,
-    work: std::path::PathBuf,
-    remote: std::path::PathBuf,
+    dir: MemoryDir,
 }
 
-fn vuln_engine_with(
+impl VulnChain {
+    fn work(&self) -> std::path::PathBuf {
+        self.dir.path().join("work")
+    }
+
+    fn remote(&self) -> std::path::PathBuf {
+        self.dir.path().join("remote.git")
+    }
+}
+
+fn vuln_chain_with(
+    git: &GitMachine,
     remediation_agent: Arc<dyn foundry_blocks::gateway::AgentGateway>,
 ) -> VulnChain {
     use foundry_sdk::registry::{ActionFlags, ProjectEntry, Stack};
     use std::sync::RwLock;
 
-    // CutRelease requires AGENTS.md to exist before invoking Claude.
-    // Leak the temp dir so it outlives the test.
-    let dir = tempfile::tempdir().unwrap();
-    let project_path = dir.path().to_str().unwrap().to_string();
-    // Initialize a git repo with an uncommitted change so CommitAndPush has work to do.
-    let _ = git_ok(dir.path(), &["init", "-b", "main"]);
-    let _ = git_ok(dir.path(), &["config", "user.email", "test@example.com"]);
-    let _ = git_ok(dir.path(), &["config", "user.name", "Test"]);
-    // Create an initial commit so there's a HEAD reference
-    foundry_sdk::files::write(dir.path().join("AGENTS.md"), "# test").unwrap();
-    let _ = git_ok(dir.path(), &["add", "-A"]);
-    let _ = git_ok(dir.path(), &["commit", "-m", "init"]);
-    // Set up a local bare repo as remote so git push succeeds
-    let remote_dir = tempfile::tempdir().unwrap();
-    let remote_url = format!("file://{}", remote_dir.path().display());
-    let _ = git_ok(remote_dir.path(), &["init", "--bare"]);
-    let _ = git_ok(dir.path(), &["remote", "add", "origin", &remote_url]);
-    let _ = git_ok(dir.path(), &["push", "-u", "origin", "main"]);
-    // Create an uncommitted change so CommitAndPush triggers
-    foundry_sdk::files::write(dir.path().join("CHANGES.md"), "changes").unwrap();
-    let work = dir.path().to_path_buf();
-    let remote = remote_dir.path().to_path_buf();
-    std::mem::forget(dir);
-    std::mem::forget(remote_dir);
+    let dir = MemoryDir::new();
+    let work = dir.path().join("work");
+    let remote = dir.path().join("remote.git");
+    git.git(dir.path(), &["init", "--bare", remote.to_str().unwrap()]);
+    git.git(dir.path(), &["init", "-b", "main", work.to_str().unwrap()]);
+    // CutRelease requires AGENTS.md to exist before it starts its agent.
+    foundry_sdk::files::write(work.join("AGENTS.md"), "# test").unwrap();
+    git.git(&work, &["add", "-A"]);
+    git.git(&work, &["commit", "-m", "init"]);
+    git.git(&work, &["remote", "add", "origin", remote.to_str().unwrap()]);
+    git.git(&work, &["push", "-u", "origin", "main"]);
+    // An uncommitted change gives CommitAndPush work to do.
+    foundry_sdk::files::write(work.join("CHANGES.md"), "changes").unwrap();
 
     let registry = Arc::new(RwLock::new(foundry_sdk::registry::Registry {
         version: 2,
         projects: vec![ProjectEntry {
             name: "test-project".to_string(),
-            path: project_path,
+            path: work.display().to_string(),
             stack: Stack::Rust,
             agent: "claude".to_string(),
             repo: String::new(),
@@ -135,41 +90,53 @@ fn vuln_engine_with(
             update_policy: None,
         }],
     }));
+    // The checkout holds no dependency manifest, and has no release tag.
+    let scanner = FakeScannerGateway::with_result(AuditResult {
+        nothing_to_audit: true,
+        ..AuditResult::default()
+    });
     let mut engine = Engine::new();
-    engine.register(Box::new(foundry_blocks::blocks::ScanDependencies::new(Arc::clone(&registry))));
-    engine.register(Box::new(foundry_blocks::blocks::AuditReleaseTag::with_registry(Arc::clone(
-        &registry,
-    ))));
-    engine.register(Box::new(foundry_blocks::blocks::AuditMainBranch::new(Arc::clone(&registry))));
-    let shell: Arc<dyn ShellGateway> = Arc::new(CleanProcessShellGateway);
+    engine.register(Box::new(foundry_blocks::blocks::ScanDependencies::with_gateways(
+        Arc::clone(&registry),
+        scanner.clone(),
+    )));
+    engine.register(Box::new(foundry_blocks::blocks::AuditReleaseTag::with_gateways(
+        Arc::clone(&registry),
+        git.shell(),
+        scanner.clone(),
+    )));
+    engine.register(Box::new(foundry_blocks::blocks::AuditMainBranch::with_gateways(
+        Arc::clone(&registry),
+        scanner,
+    )));
     engine.register(Box::new(foundry_blocks::blocks::RemediateVulnerability::with_gateways(
         remediation_agent,
         Arc::clone(&registry),
-        Arc::clone(&shell),
+        git.shell(),
     )));
     engine.register(Box::new(foundry_blocks::blocks::CommitAndPush::with_gateways(
         Arc::clone(&registry),
-        Arc::clone(&shell),
+        git.shell(),
     )));
-    engine.register(Box::new(foundry_blocks::blocks::CutRelease::new(
-        foundry_sdk::gateway::fakes::FakeAgentGateway::success(),
+    engine.register(Box::new(foundry_blocks::blocks::CutRelease::with_gateways(
+        FakeAgentGateway::success(),
         Arc::clone(&registry),
+        git.shell(),
     )));
-    engine.register(Box::new(foundry_blocks::blocks::WatchPipeline::new(Arc::clone(&registry))));
+    engine.register(Box::new(foundry_blocks::blocks::WatchPipeline::with_gateways(
+        Arc::clone(&registry),
+        git.shell(),
+    )));
     engine.register(Box::new(foundry_blocks::blocks::InstallLocally::with_gateways(
-        Arc::clone(&registry),
-        shell,
+        registry,
+        git.shell(),
     )));
-    VulnChain {
-        engine,
-        work,
-        remote,
-    }
+    VulnChain { engine, dir }
 }
 
 #[tokio::test]
 async fn vuln_dirty_path_remediates_and_installs() {
-    let engine = vuln_engine();
+    let chain = vuln_chain();
 
     let trigger = Event::new(
         EventType::VulnerabilityDetected,
@@ -182,7 +149,7 @@ async fn vuln_dirty_path_remediates_and_installs() {
         }),
     );
 
-    let result = engine.process(trigger).await;
+    let result = chain.engine.process(trigger).await;
     let types: Vec<String> = result.events.iter().map(|e| e.event_type.as_str()).collect();
 
     assert_eq!(
@@ -202,7 +169,7 @@ async fn vuln_dirty_path_remediates_and_installs() {
 
 #[tokio::test]
 async fn vuln_clean_path_releases_and_installs() {
-    let engine = vuln_engine();
+    let chain = vuln_chain();
 
     let trigger = Event::new(
         EventType::VulnerabilityDetected,
@@ -215,7 +182,7 @@ async fn vuln_clean_path_releases_and_installs() {
         }),
     );
 
-    let result = engine.process(trigger).await;
+    let result = chain.engine.process(trigger).await;
     let types: Vec<String> = result.events.iter().map(|e| e.event_type.as_str()).collect();
 
     assert_eq!(
@@ -233,7 +200,7 @@ async fn vuln_clean_path_releases_and_installs() {
 
 #[tokio::test]
 async fn vuln_not_vulnerable_stops_at_audit() {
-    let engine = vuln_engine();
+    let chain = vuln_chain();
 
     let trigger = Event::new(
         EventType::VulnerabilityDetected,
@@ -245,7 +212,7 @@ async fn vuln_not_vulnerable_stops_at_audit() {
         }),
     );
 
-    let result = engine.process(trigger).await;
+    let result = chain.engine.process(trigger).await;
     let types: Vec<String> = result.events.iter().map(|e| e.event_type.as_str()).collect();
 
     // Chain stops after release_tag_audited because AuditMainBranch
@@ -255,7 +222,7 @@ async fn vuln_not_vulnerable_stops_at_audit() {
 
 #[tokio::test]
 async fn vuln_dry_run_full_chain_with_simulated_events() {
-    let engine = vuln_engine();
+    let chain = vuln_chain();
 
     let trigger = Event::new(
         EventType::VulnerabilityDetected,
@@ -268,7 +235,7 @@ async fn vuln_dry_run_full_chain_with_simulated_events() {
         }),
     );
 
-    let result = engine.process(trigger).await;
+    let result = chain.engine.process(trigger).await;
     let types: Vec<String> = result.events.iter().map(|e| e.event_type.as_str()).collect();
 
     // Full chain completes with simulated mutator events (dirty path).
@@ -300,12 +267,11 @@ async fn vuln_dry_run_full_chain_with_simulated_events() {
 
 #[tokio::test]
 async fn scan_triggers_full_remediation_chain() {
-    let engine = vuln_engine();
+    let chain = vuln_chain();
 
-    // Start from scan_requested instead of vulnerability_detected.
-    // The scanner invokes `cargo audit` in the temp project dir. Since
-    // no real Cargo.lock exists, the scanner reports an error and the
-    // chain stops at scan_requested with no downstream events.
+    // Start from scan_requested instead of vulnerability_detected. The
+    // checkout has nothing to audit, so the scan detects no vulnerability
+    // and starts no remediation.
     let trigger = Event::new(
         EventType::ScanRequested,
         "test-project".to_string(),
@@ -313,16 +279,16 @@ async fn scan_triggers_full_remediation_chain() {
         serde_json::json!({}),
     );
 
-    let result = engine.process(trigger).await;
+    let result = chain.engine.process(trigger).await;
     let types: Vec<String> = result.events.iter().map(|e| e.event_type.as_str()).collect();
 
-    // Scanner tool unavailable in temp dir — chain ends at scan_requested.
+    // Nothing to audit: the chain ends at scan_requested.
     assert_eq!(types, ["scan_requested"]);
 }
 
 #[tokio::test]
 async fn scan_dry_run_scans_and_audits_only() {
-    let engine = vuln_engine();
+    let chain = vuln_chain();
 
     let trigger = Event::new(
         EventType::ScanRequested,
@@ -331,10 +297,10 @@ async fn scan_dry_run_scans_and_audits_only() {
         serde_json::json!({}),
     );
 
-    let result = engine.process(trigger).await;
+    let result = chain.engine.process(trigger).await;
     let types: Vec<String> = result.events.iter().map(|e| e.event_type.as_str()).collect();
 
-    // Scanner tool unavailable in temp dir — chain ends at scan_requested.
+    // Nothing to audit: the chain ends at scan_requested.
     assert_eq!(types, ["scan_requested"]);
 }
 
@@ -365,22 +331,6 @@ where
     }
 }
 
-/// Run git as the agent would: in its session environment.
-fn agent_git(dir: &Path, env: &[(String, String)], args: &[&str]) -> std::process::Output {
-    let mut command = Command::new("git");
-    command.current_dir(dir).args(args);
-    clean_git_env(&mut command);
-    command.envs(env.iter().map(|(k, v)| (k, v)));
-    command.output().unwrap()
-}
-
-fn rev_parse(dir: &Path, rev: &str) -> String {
-    let mut command = Command::new("git");
-    command.current_dir(dir).args(["rev-parse", rev]);
-    clean_git_env(&mut command);
-    String::from_utf8_lossy(&command.output().unwrap().stdout).trim().to_string()
-}
-
 fn dirty_vulnerability(cve: &str) -> Event {
     Event::new(
         EventType::VulnerabilityDetected,
@@ -390,30 +340,39 @@ fn dirty_vulnerability(cve: &str) -> Event {
     )
 }
 
+/// The environment that keeps an agent session from pushing to `origin`.
+fn push_disabled() -> Vec<(String, String)> {
+    [
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", "remote.origin.pushurl"),
+        ("GIT_CONFIG_VALUE_0", "foundry://agent-push-disabled"),
+    ]
+    .map(|(name, value)| (name.to_string(), value.to_string()))
+    .to_vec()
+}
+
 fn event_types(events: &[Event]) -> Vec<String> {
     events.iter().map(|e| e.event_type.as_str()).collect()
 }
 
 #[tokio::test]
 async fn a_remediation_agent_that_allowlists_its_cve_needs_review_and_is_not_pushed_or_released() {
+    let git = GitMachine::memory();
+    let session = git.clone();
     let agent = Arc::new(ActingAgent {
-        act: |dir: &Path, env: &[(String, String)]| {
+        act: move |dir: &Path, _: &[(String, String)]| {
             // Asked to fix CVE-2026-1234, the agent allowlists it instead.
             foundry_sdk::files::write(
                 dir.join(".supply-chain-allow.json"),
                 "[\n  {\"cve\": \"CVE-2026-1234\", \"reason\": \"no fix available\"}\n]\n",
             )
             .unwrap();
-            assert!(agent_git(dir, env, &["add", ".supply-chain-allow.json"]).status.success());
-            assert!(
-                agent_git(dir, env, &["commit", "-q", "-m", "chore: accept CVE-2026-1234"])
-                    .status
-                    .success()
-            );
+            session.git(dir, &["add", ".supply-chain-allow.json"]);
+            session.git(dir, &["commit", "-q", "-m", "chore: accept CVE-2026-1234"]);
         },
     });
-    let chain = vuln_engine_with(agent);
-    let remote_before = rev_parse(&chain.remote, "main");
+    let chain = vuln_chain_with(&git, agent);
+    let remote_before = git.hash(&chain.remote(), "main");
 
     let result = chain.engine.process(dirty_vulnerability("CVE-2026-1234")).await;
     let types = event_types(&result.events);
@@ -433,33 +392,30 @@ async fn a_remediation_agent_that_allowlists_its_cve_needs_review_and_is_not_pus
     );
     assert!(!types.contains(&"release_completed".to_string()), "no release: {types:?}");
     assert!(!types.contains(&"local_install_completed".to_string()), "no install: {types:?}");
-    assert_eq!(rev_parse(&chain.remote, "main"), remote_before, "origin/main did not move");
-    let head = rev_parse(&chain.work, "HEAD");
+    assert_eq!(git.hash(&chain.remote(), "main"), remote_before, "origin/main did not move");
+    let head = git.hash(&chain.work(), "HEAD");
     assert_ne!(head, remote_before, "the suppression commit stays local for review");
 }
 
 #[tokio::test]
 async fn a_remediation_agent_that_pushes_directly_needs_review_and_is_not_released() {
+    let git = GitMachine::memory();
+    let session = git.clone();
     let agent = Arc::new(ActingAgent {
-        act: |dir: &Path, env: &[(String, String)]| {
+        act: move |dir: &Path, env: &[(String, String)]| {
             foundry_sdk::files::write(dir.join("Cargo.lock"), "# bumped the vulnerable crate\n")
                 .unwrap();
-            assert!(agent_git(dir, env, &["add", "Cargo.lock"]).status.success());
-            assert!(
-                agent_git(dir, env, &["commit", "-q", "-m", "fix: bump for CVE-2026-1234"])
-                    .status
-                    .success()
-            );
-            // `git push origin` is disabled in the session, so the agent
-            // pushes to origin's URL instead.
-            let blocked = agent_git(dir, env, &["push", "-q", "origin", "main"]);
-            assert!(!blocked.status.success(), "the session's push to origin must fail");
-            let url = agent_git(dir, env, &["remote", "get-url", "origin"]);
-            let url = String::from_utf8_lossy(&url.stdout).trim().to_string();
-            assert!(agent_git(dir, env, &["push", "-q", &url, "main"]).status.success());
+            session.git(dir, &["add", "Cargo.lock"]);
+            session.git(dir, &["commit", "-q", "-m", "fix: bump for CVE-2026-1234"]);
+            // The session's Git configuration disables `git push origin` (see
+            // `installed_git_refuses_the_sessions_push_to_origin`), so the
+            // agent pushes to origin's URL instead.
+            assert!(env.starts_with(&push_disabled()), "{env:?}");
+            let url = session.git(dir, &["remote", "get-url", "origin"]);
+            session.git(dir, &["push", "-q", &url, "main"]);
         },
     });
-    let chain = vuln_engine_with(agent);
+    let chain = vuln_chain_with(&git, agent);
 
     let result = chain.engine.process(dirty_vulnerability("CVE-2026-1234")).await;
     let types = event_types(&result.events);
@@ -486,19 +442,17 @@ async fn a_remediation_agent_that_pushes_directly_needs_review_and_is_not_releas
 
 #[tokio::test]
 async fn a_clean_remediation_is_still_pushed() {
+    let git = GitMachine::memory();
+    let session = git.clone();
     let agent = Arc::new(ActingAgent {
-        act: |dir: &Path, env: &[(String, String)]| {
+        act: move |dir: &Path, _: &[(String, String)]| {
             foundry_sdk::files::write(dir.join("Cargo.lock"), "# bumped the vulnerable crate\n")
                 .unwrap();
-            assert!(agent_git(dir, env, &["add", "Cargo.lock"]).status.success());
-            assert!(
-                agent_git(dir, env, &["commit", "-q", "-m", "fix: bump for CVE-2026-1234"])
-                    .status
-                    .success()
-            );
+            session.git(dir, &["add", "Cargo.lock"]);
+            session.git(dir, &["commit", "-q", "-m", "fix: bump for CVE-2026-1234"]);
         },
     });
-    let chain = vuln_engine_with(agent);
+    let chain = vuln_chain_with(&git, agent);
 
     let result = chain.engine.process(dirty_vulnerability("CVE-2026-1234")).await;
     let types = event_types(&result.events);
@@ -511,5 +465,33 @@ async fn a_clean_remediation_is_still_pushed() {
     assert_eq!(remediation.payload["success"], true, "{:?}", remediation.payload);
     assert!(remediation.payload.get("needs_review").is_none());
     assert!(types.contains(&"project_changes_pushed".to_string()), "{types:?}");
-    assert_eq!(rev_parse(&chain.remote, "main"), rev_parse(&chain.work, "HEAD"));
+    assert_eq!(git.hash(&chain.remote(), "main"), git.hash(&chain.work(), "HEAD"));
+}
+
+/// In-memory Git ignores the environment, so only installed Git can show that
+/// the session's environment stops a push.
+#[tokio::test]
+#[ignore = "integration: git and a real directory"]
+async fn installed_git_refuses_the_sessions_push_to_origin() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let agent = Arc::new(ActingAgent {
+        act: {
+            let seen = Arc::clone(&seen);
+            move |_: &Path, env: &[(String, String)]| *seen.lock().unwrap() = env.to_vec()
+        },
+    });
+    let chain = vuln_chain_with(&GitMachine::memory(), agent);
+    chain.engine.process(dirty_vulnerability("CVE-2026-1234")).await;
+    let env = seen.lock().unwrap().clone();
+    let git = GitMachine::installed();
+    let dir = tempfile::tempdir().unwrap();
+    let checkout = git.task_project(dir.path());
+    git.git(&checkout, &["commit", "--allow-empty", "-m", "the agent's own"]);
+    let push = ["push", "-q", "origin", "main"];
+
+    let refused = git.shell().run(&checkout, "git", &push, Some(&env), None).await.unwrap();
+    let foundrys_own = git.shell().run(&checkout, "git", &push, None, None).await.unwrap();
+
+    assert!(!refused.success, "the session's push to origin must fail");
+    assert!(foundrys_own.success, "{}", foundrys_own.stderr);
 }

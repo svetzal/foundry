@@ -9,7 +9,8 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
+
+use crate::gateway::{RepositoryCommands, run_repository_command};
 
 use super::{
     DoneEvidence, Initiative, InitiativeBudget, InitiativeError, InitiativeMember,
@@ -70,37 +71,38 @@ impl<'a> PublicationRef<'a> {
     }
 }
 
+/// Read the intent `from` names, off the async runtime.
 pub async fn read_source(repo: &Path, from: &str) -> Result<Checkpoint, InitiativeError> {
-    if !from.starts_with("et:publication:") {
+    let (repo, from) = (repo.to_owned(), from.to_owned());
+    tokio::task::spawn_blocking(move || read_source_with(&run_repository_command, &repo, &from))
+        .await
+        .map_err(|error| InitiativeError::Persistence(error.to_string()))?
+}
+
+/// [`read_source`], running Git and Tracker through `commands`.
+fn read_source_with(
+    commands: &RepositoryCommands,
+    repo: &Path,
+    from: &str,
+) -> Result<Checkpoint, InitiativeError> {
+    let Some(pin) = PublicationRef::parse(from)? else {
         return Ok(Checkpoint {
-            projection: read_projection(repo).await?,
+            projection: read_projection_with(commands, repo)?,
             stop: None,
         });
-    }
-    let repo = repo.to_owned();
-    let from = from.to_owned();
-    tokio::task::spawn_blocking(move || {
-        let pin = PublicationRef::parse(&from)?
-            .ok_or_else(|| InitiativeError::Invalid("missing publication".into()))?;
-        pin.inspect(|args| {
-            let output = std::process::Command::new("et")
-                .args(args)
-                .current_dir(&repo)
-                .output()
-                .map_err(|e| {
-                    InitiativeError::Persistence(format!("read Tracker publication: {e}"))
-                })?;
-            if !output.status.success() {
-                return Err(InitiativeError::Persistence(format!(
-                    "cannot read Tracker {}",
-                    args.join(" ")
-                )));
-            }
-            Ok(output.stdout)
-        })
+    };
+    pin.inspect(|args| {
+        let output = commands(repo, "et", args).map_err(|error| {
+            InitiativeError::Persistence(format!("read Tracker publication: {error}"))
+        })?;
+        if !output.success {
+            return Err(InitiativeError::Persistence(format!(
+                "cannot read Tracker {}",
+                args.join(" ")
+            )));
+        }
+        Ok(output.stdout.into_bytes())
     })
-    .await
-    .map_err(|error| InitiativeError::Persistence(error.to_string()))?
 }
 
 /// Neutral committed projection accepted before consulting the et CLI.
@@ -149,7 +151,48 @@ pub async fn derive(
     from: &str,
     projects: Vec<String>,
 ) -> Result<Initiative, InitiativeError> {
-    let projection = read_source(repo, from).await?.current()?;
+    let (repo, from) = (repo.to_owned(), from.to_owned());
+    tokio::task::spawn_blocking(move || {
+        derive_with(&run_repository_command, &repo, &from, projects)
+    })
+    .await
+    .map_err(|error| InitiativeError::Persistence(error.to_string()))?
+}
+
+/// [`derive()`], running Git and Tracker through `commands`. It waits for each
+/// command, so async callers must use `spawn_blocking`.
+///
+/// ```
+/// use foundry_sdk::gateway::CommandResult;
+/// use foundry_sdk::initiative::derive::derive_with;
+///
+/// // A repository that commits its intent, so Tracker is never asked.
+/// let committed = |_: &std::path::Path, program: &str, args: &[&str]| {
+///     assert_eq!((program, args), ("git", &["show", "HEAD:.et/projection.json"][..]));
+///     Ok(CommandResult {
+///         stdout: r#"{"goals":[{"id":"ship","description":"It ships","success_criteria":"Users have it"}],
+///             "interactions":[{"id":"build","description":"Build it","state":"create","goals":["ship"]}],
+///             "journeys":[]}"#.into(),
+///         stderr: String::new(),
+///         exit_code: 0,
+///         success: true,
+///     })
+/// };
+/// let initiative =
+///     derive_with(&committed, "/repo".as_ref(), "et:goal:ship", vec!["app".into()]).unwrap();
+/// assert_eq!(initiative.members[0].name, "build");
+/// ```
+///
+/// # Errors
+///
+/// Fails when intent cannot be read or does not name what `from` asks for.
+pub fn derive_with(
+    commands: &RepositoryCommands,
+    repo: &Path,
+    from: &str,
+    projects: Vec<String>,
+) -> Result<Initiative, InitiativeError> {
+    let projection = read_source_with(commands, repo, from)?.current()?;
     let mut initiative = derive_from_projection(&projection, from, projects)?;
     initiative.derive_source = Some(super::DeriveSource {
         repo: repo.to_string_lossy().into_owned(),
@@ -197,42 +240,40 @@ fn listed_entities<T: serde::de::DeserializeOwned>(
 
 /// Read current intent without changing Tracker state or exposing its credentials.
 pub async fn read_projection(repo: &Path) -> Result<IntentProjection, InitiativeError> {
-    let mut projection = None;
-    for path in PROJECTION_PATHS {
-        let output = Command::new("git")
-            .args(["show", &format!("HEAD:{path}")])
-            .current_dir(repo)
-            .output()
-            .await
-            .map_err(|e| InitiativeError::Persistence(format!("inspect intent projection: {e}")))?;
-        projection = committed_projection(path, output.status.success(), &output.stdout)?;
-        if projection.is_some() {
-            break;
-        }
-    }
-    let projection = match projection {
-        Some(projection) => projection,
-        None => IntentProjection {
-            goals: read_entities(repo, "goals").await?,
-            interactions: read_entities(repo, "interactions").await?,
-            journeys: read_entities(repo, "journeys").await?,
-        },
-    };
-    Ok(projection)
+    let repo = repo.to_owned();
+    tokio::task::spawn_blocking(move || read_projection_with(&run_repository_command, &repo))
+        .await
+        .map_err(|error| InitiativeError::Persistence(error.to_string()))?
 }
 
-async fn read_entities<T: serde::de::DeserializeOwned>(
+fn read_projection_with(
+    commands: &RepositoryCommands,
+    repo: &Path,
+) -> Result<IntentProjection, InitiativeError> {
+    for path in PROJECTION_PATHS {
+        let output = commands(repo, "git", &["show", &format!("HEAD:{path}")])
+            .map_err(|e| InitiativeError::Persistence(format!("inspect intent projection: {e}")))?;
+        let committed = committed_projection(path, output.success, output.stdout.as_bytes())?;
+        if let Some(projection) = committed {
+            return Ok(projection);
+        }
+    }
+    Ok(IntentProjection {
+        goals: read_entities(commands, repo, "goals")?,
+        interactions: read_entities(commands, repo, "interactions")?,
+        journeys: read_entities(commands, repo, "journeys")?,
+    })
+}
+
+fn read_entities<T: serde::de::DeserializeOwned>(
+    commands: &RepositoryCommands,
     repo: &Path,
     kind: &str,
 ) -> Result<Vec<T>, InitiativeError> {
-    let output = Command::new("et")
-        .args(["list", kind, "--all", "--json"])
-        .current_dir(repo)
-        .output()
-        .await
+    let output = commands(repo, "et", &["list", kind, "--all", "--json"])
         .map_err(|e| InitiativeError::Persistence(format!("read et {kind}: {e}")))?;
-    let failure = (!output.status.success()).then(|| output.status.to_string());
-    listed_entities(kind, failure.as_deref(), &output.stdout)
+    let failure = (!output.success).then(|| format!("exit status: {}", output.exit_code));
+    listed_entities(kind, failure.as_deref(), output.stdout.as_bytes())
 }
 
 fn parse_reference(from: &str) -> Result<Vec<&str>, InitiativeError> {
@@ -408,6 +449,8 @@ fn derived_definition(
 
 #[cfg(test)]
 mod tests {
+    use tokio::process::Command;
+
     use super::*;
 
     fn projection() -> IntentProjection {

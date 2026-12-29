@@ -20,6 +20,7 @@ fn at_capacity() -> AgentResponse {
 
 /// The task chain `task_engine` builds, with `sleeper` in the execution block.
 fn outage_task_engine(
+    git: &GitMachine,
     agent: Arc<dyn AgentGateway>,
     sleeper: Arc<dyn Sleeper>,
     registry: Arc<RwLock<Registry>>,
@@ -30,12 +31,12 @@ fn outage_task_engine(
     engine.register(Box::new(foundry_blocks::blocks::CheckCharter::new(registry.clone())));
     test_helpers::register_gate_scaffold(&mut engine, shell, registry.clone());
     engine.register(Box::new(foundry_blocks::blocks::DirectPrompt));
-    register_ledger_blocks(&mut engine, store_path, &registry);
+    register_ledger_blocks(git, &mut engine, store_path, &registry);
     engine.register(Box::new(
-        execute_plan(agent.clone(), registry.clone(), store_path).with_sleeper(sleeper),
+        execute_plan(git, agent.clone(), registry.clone(), store_path).with_sleeper(sleeper),
     ));
     engine.register(Box::new(foundry_blocks::blocks::ReviewTask::new(agent, registry.clone())));
-    engine.register(Box::new(finalize_task(registry, store_path)));
+    engine.register(Box::new(finalize_task(git, registry, store_path)));
     engine
 }
 
@@ -48,10 +49,11 @@ fn only(events: &[Event], event_type: &EventType) -> Event {
 /// Scenario 1: the provider is at capacity for the first attempt only. The
 /// execution block pauses and tries again, and the run is reviewed and
 /// settles `landed` as if nothing had happened.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_capacity_refusal_that_clears_within_the_execution_backoff_lands_the_task() {
-    let dir = tempfile::tempdir().unwrap();
-    let checkout = task_project(dir.path());
+    let dir = foundry_sdk::test_support::MemoryDir::new();
+    let git = GitMachine::memory();
+    let checkout = git.task_project(dir.path());
     let store_path = dir.path().join("work-items.json");
     let registry = test_helpers::registry_with_project("test-project", checkout.to_str().unwrap());
     let agent = FakeAgentGateway::sequence(vec![
@@ -61,6 +63,7 @@ async fn a_capacity_refusal_that_clears_within_the_execution_backoff_lands_the_t
     ]);
     let sleeper = RecordingSleeper::new();
     let engine = Arc::new(outage_task_engine(
+        &git,
         agent.clone(),
         sleeper.clone(),
         registry.clone(),
@@ -87,7 +90,7 @@ async fn a_capacity_refusal_that_clears_within_the_execution_backoff_lands_the_t
 /// A campaign at its last authorized cycle (2 of 2), whose cycle 2 runs
 /// through the real task chain over `agent`.
 struct CampaignCycle {
-    _dir: tempfile::TempDir,
+    _dir: foundry_sdk::test_support::MemoryDir,
     registry: Arc<RwLock<Registry>>,
     campaigns: std::path::PathBuf,
     store_path: std::path::PathBuf,
@@ -97,8 +100,9 @@ struct CampaignCycle {
 
 impl CampaignCycle {
     async fn run(agent: Arc<FakeAgentGateway>) -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let checkout = task_project(dir.path());
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        let git = GitMachine::memory();
+        let checkout = git.task_project(dir.path());
         let store_path = dir.path().join("work-items.json");
         let campaigns = dir.path().join("campaigns.json");
         let mut campaign: Campaign = serde_json::from_value(serde_json::json!({
@@ -120,8 +124,13 @@ impl CampaignCycle {
         let registry =
             test_helpers::registry_with_project("test-project", checkout.to_str().unwrap());
         let sleeper = RecordingSleeper::new();
-        let engine =
-            Arc::new(outage_task_engine(agent, sleeper.clone(), registry.clone(), &store_path));
+        let engine = Arc::new(outage_task_engine(
+            &git,
+            agent,
+            sleeper.clone(),
+            registry.clone(),
+            &store_path,
+        ));
         let root = task_dispatch(
             "test-project",
             OBJECTIVE,
@@ -226,7 +235,7 @@ fn assert_redispatched_without_anyone_acting(
 /// The campaign then repeats the same objective under the same cycle number
 /// after a pause: no formation agent, no cycle budget, no recovery for a
 /// person, and no `capability_unavailable` anywhere.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_campaign_cycle_the_provider_keeps_refusing_is_repeated_without_anyone_acting() {
     let agent = FakeAgentGateway::always(at_capacity());
     let cycle = CampaignCycle::run(agent.clone()).await;
@@ -272,7 +281,7 @@ async fn a_campaign_cycle_the_provider_keeps_refusing_is_repeated_without_anyone
 /// could not run at all with it as its error. Execution recognises the
 /// wording, so the run ends `provider unavailable` and the campaign pauses
 /// and repeats the cycle rather than escalating.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_unclassified_capacity_refusal_is_repeated_like_a_classified_one() {
     for agent in [
         FakeAgentGateway::failure(CAPACITY),
@@ -299,7 +308,7 @@ async fn an_unclassified_capacity_refusal_is_repeated_like_a_classified_one() {
 /// session's message rather than a missing-proof defect, and the campaign
 /// records a `runner_unavailable` recovery. Formation is not asked, so it
 /// cannot invent a capability blocker.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_failed_session_that_did_no_work_records_runner_unavailable_not_a_defect() {
     let agent = FakeAgentGateway::failure("unexpected error event from the model stream");
     let cycle = CampaignCycle::run(agent.clone()).await;

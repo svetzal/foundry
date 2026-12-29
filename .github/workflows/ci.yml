@@ -27,7 +27,12 @@ jobs:
           sudo apt-get install -y protobuf-compiler
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      # Every test but the doctests, where neither a temporary directory nor a
+      # program on PATH exists. A test that needs one is an integration test.
+      - run: cargo test --workspace --lib --bins --tests --no-fail-fast
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: env TMPDIR=/nonexistent PATH=/nonexistent
+      - run: cargo test --workspace --doc
       - name: Check documentation compiles
         run: cargo doc --workspace --no-deps
         env:

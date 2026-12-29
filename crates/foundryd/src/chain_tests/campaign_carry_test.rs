@@ -51,6 +51,25 @@ fn cycle(number: u64, state: WorkItemState) -> WorkItem {
     )
 }
 
+/// A preserved cycle that its owner closed.
+fn owner_cancelled_cycle() -> WorkItem {
+    let mut owner_cancelled = cycle(8, WorkItemState::Preserved);
+    owner_cancelled.operator_action = Some(WorkItemOperatorAction {
+        command: "close".into(),
+        origin: "owner host".into(),
+        previous_state: WorkItemState::Preserved,
+        previous_reason: owner_cancelled.reason.clone(),
+        previous_settled_at: owner_cancelled.settled_at,
+    });
+    let evidence = owner_cancelled.disposition.clone();
+    owner_cancelled.settle_cancelled(
+        "owner closed",
+        evidence,
+        foundry_sdk::time::UtcDateTime::now(),
+    );
+    owner_cancelled
+}
+
 fn carry_block(store_path: &Path, campaigns: &Path) -> Box<dyn foundry_sdk::task_block::TaskBlock> {
     Box::new(foundry_blocks::blocks::SettleCarriedCampaignWork::new(
         store_path.to_path_buf(),
@@ -105,10 +124,11 @@ pub(super) fn logged_events(events_dir: &Path) -> Vec<Event> {
         .collect()
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_dispatched_campaign_cycle_carries_the_campaigns_earlier_open_cycles() {
-    let dir = tempfile::tempdir().unwrap();
-    let checkout = task_project(dir.path());
+    let dir = foundry_sdk::test_support::MemoryDir::new();
+    let git = GitMachine::memory();
+    let checkout = git.task_project(dir.path());
     let store_path = dir.path().join("work-items.json");
     let campaigns = dir.path().join("campaigns.json");
     let carried = [
@@ -117,22 +137,8 @@ async fn a_dispatched_campaign_cycle_carries_the_campaigns_earlier_open_cycles()
         cycle(10, WorkItemState::Failed),
         cycle(11, WorkItemState::Preserved),
     ];
-    let mut owner_cancelled = cycle(8, WorkItemState::Preserved);
-    owner_cancelled.operator_action = Some(WorkItemOperatorAction {
-        command: "close".into(),
-        origin: "owner host".into(),
-        previous_state: WorkItemState::Preserved,
-        previous_reason: owner_cancelled.reason.clone(),
-        previous_settled_at: owner_cancelled.settled_at,
-    });
-    let evidence = owner_cancelled.disposition.clone();
-    owner_cancelled.settle_cancelled(
-        "owner closed",
-        evidence,
-        foundry_sdk::time::UtcDateTime::now(),
-    );
     let untouched = [
-        owner_cancelled,
+        owner_cancelled_cycle(),
         open_item(
             "wi_other_campaign",
             Some(WorkSource::campaign("another-campaign", 3)),
@@ -157,13 +163,16 @@ async fn a_dispatched_campaign_cycle_carries_the_campaigns_earlier_open_cycles()
             "```json\n{\"verdict\":\"complete\"}\n```",
         ],
     );
-    let mut engine = task_engine(agent.clone(), registry.clone(), &store_path);
+    let mut engine = task_engine(&git, agent.clone(), registry.clone(), &store_path);
     engine.register(carry_block(&store_path, &campaigns));
-    engine.register(Box::new(foundry_blocks::blocks::DisposeCancelledWork::new(
-        registry.clone(),
-        store_path.clone(),
-        dir.path().join("worktrees"),
-    )));
+    engine.register(Box::new(
+        foundry_blocks::blocks::DisposeCancelledWork::new(
+            registry.clone(),
+            store_path.clone(),
+            dir.path().join("worktrees"),
+        )
+        .with_shell(git.shell()),
+    ));
     let engine = Arc::new(engine);
     let root = task_dispatch(
         "test-project",
@@ -226,7 +235,7 @@ fn terminal_payload(reason: &str) -> CampaignTerminalPayload {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_gracefully_cancelled_campaigns_in_flight_cycle_settles_when_it_finishes() {
     let dir = foundry_sdk::test_support::MemoryDir::new();
     let store_path = dir.path().join("work-items.json");

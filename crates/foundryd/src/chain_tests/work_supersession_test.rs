@@ -2,16 +2,6 @@
 use super::*;
 use foundry_sdk::files::FileProbe as _;
 
-fn hash(checkout: &Path, reference: &str) -> String {
-    let output = Command::new("git")
-        .current_dir(checkout)
-        .args(["rev-parse", reference])
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    String::from_utf8(output.stdout).unwrap().trim().to_string()
-}
-
 struct LandingAgent(Mutex<usize>);
 
 impl AgentGateway for LandingAgent {
@@ -37,7 +27,7 @@ impl AgentGateway for LandingAgent {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn actual_landing_supersedes_ancestry_and_distinct_cherry_pick_on_registered_trunk() {
     for proof in ["ancestry", "cherry"] {
         for source in ["local", "remote", "bundle"] {
@@ -47,29 +37,27 @@ async fn actual_landing_supersedes_ancestry_and_distinct_cherry_pick_on_register
 }
 
 fn supersession_fixture(
+    git: &GitMachine,
     dir: &Path,
     proof: &str,
     source: &str,
 ) -> (PathBuf, WorkItem, Vec<WorkItem>, String, String) {
-    let checkout = task_project(dir);
-    let mut preserved = preserved_parent(&checkout);
+    let checkout = git.task_project(dir);
+    let mut preserved = preserved_parent(git, &checkout);
     preserved.resumes = Some("wi_prior_parent".into());
-    let preserved_hash = hash(&checkout, "foundry-task/preserved-work");
+    let preserved_hash = git.hash(&checkout, "foundry-task/preserved-work");
     if proof == "ancestry" {
-        assert!(git_ok(Some(&checkout), &["merge", "--ff-only", "foundry-task/preserved-work"]));
+        git.git(&checkout, &["merge", "--ff-only", "foundry-task/preserved-work"]);
     } else {
-        assert!(git_ok(
-            Some(&checkout),
-            &["cherry-pick", "--no-commit", "foundry-task/preserved-work"]
-        ));
-        assert!(git_ok(Some(&checkout), &["commit", "-m", "equivalent patch, distinct commit"]));
-        assert_ne!(hash(&checkout, "HEAD"), preserved_hash);
+        git.git(&checkout, &["cherry-pick", "--no-commit", "foundry-task/preserved-work"]);
+        git.git(&checkout, &["commit", "-m", "equivalent patch, distinct commit"]);
+        assert_ne!(git.hash(&checkout, "HEAD"), preserved_hash);
     }
-    assert!(git_ok(Some(&checkout), &["branch", "-m", "integration-trunk"]));
-    assert!(git_ok(Some(&checkout), &["push", "-u", "origin", "integration-trunk"]));
-    let before_landing = hash(&checkout, "integration-trunk");
+    git.git(&checkout, &["branch", "-m", "integration-trunk"]);
+    git.git(&checkout, &["push", "-u", "origin", "integration-trunk"]);
+    let before_landing = git.hash(&checkout, "integration-trunk");
     preserved.disposition.as_mut().unwrap().preservation_ref =
-        Some(preservation_source(&checkout, dir, source));
+        Some(preservation_source(git, &checkout, dir, source));
     let mut untouched = Vec::new();
     let mut other_project = preserved.clone();
     other_project.id = "wi_other_project".into();
@@ -105,28 +93,25 @@ fn supersession_fixture(
         untouched.push(item);
     }
     // An edited squash is similar work, but git cherry cannot prove it equivalent.
-    assert!(git_ok(
-        Some(&checkout),
-        &["checkout", "-b", "edited-squash", "integration-trunk~1"]
-    ));
+    git.git(&checkout, &["checkout", "-b", "edited-squash", "integration-trunk~1"]);
     foundry_sdk::files::write(checkout.join("preserved.txt"), "preserved change with edits")
         .unwrap();
-    assert!(git_ok(Some(&checkout), &["add", "preserved.txt"]));
-    assert!(git_ok(Some(&checkout), &["commit", "-m", "edited squash"]));
+    git.git(&checkout, &["add", "preserved.txt"]);
+    git.git(&checkout, &["commit", "-m", "edited squash"]);
     let mut edited = preserved.clone();
     edited.id = "wi_edited_squash".into();
     edited.disposition.as_mut().unwrap().preservation_ref = Some("edited-squash".into());
     untouched.push(edited);
     // Independent unmatched patches must remain obligations too.
-    assert!(git_ok(Some(&checkout), &["checkout", "-b", "unmatched", "integration-trunk"]));
+    git.git(&checkout, &["checkout", "-b", "unmatched", "integration-trunk"]);
     foundry_sdk::files::write(checkout.join("unmatched.txt"), "still owed").unwrap();
-    assert!(git_ok(Some(&checkout), &["add", "unmatched.txt"]));
-    assert!(git_ok(Some(&checkout), &["commit", "-m", "unmatched work"]));
+    git.git(&checkout, &["add", "unmatched.txt"]);
+    git.git(&checkout, &["commit", "-m", "unmatched work"]);
     let mut unmatched = preserved.clone();
     unmatched.id = "wi_unmatched".into();
     unmatched.disposition.as_mut().unwrap().preservation_ref = Some("unmatched".into());
     untouched.push(unmatched);
-    assert!(git_ok(Some(&checkout), &["checkout", "integration-trunk"]));
+    git.git(&checkout, &["checkout", "integration-trunk"]);
 
     (checkout, preserved, untouched, before_landing, preserved_hash)
 }
@@ -182,9 +167,10 @@ fn two_repositories(
 }
 
 async fn assert_supersession(proof: &str, source: &str) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
+    let git = GitMachine::memory();
     let (checkout, preserved, untouched, before_landing, preserved_hash) =
-        supersession_fixture(dir.path(), proof, source);
+        supersession_fixture(&git, dir.path(), proof, source);
     let ledger = dir.path().join("work-items.json");
     let mut items = untouched.clone();
     items.push(preserved.clone());
@@ -193,8 +179,8 @@ async fn assert_supersession(proof: &str, source: &str) {
     let untouched: Vec<WorkItem> =
         items.iter().filter(|item| item.id != preserved.id).cloned().collect();
     let agent = Arc::new(LandingAgent(Mutex::new(0)));
-    let engine = continuation_engine(agent.clone(), registry.clone(), &ledger);
-    let (mut client, mut events) = resume_service(dir.path(), registry.clone(), engine);
+    let engine = continuation_engine(&git, agent.clone(), registry.clone(), &ledger);
+    let (mut client, mut events) = resume_service(&git, dir.path(), registry.clone(), engine);
     let watch = client
         .watch(crate::proto::WatchRequest {
             project: preserved.project.clone(),
@@ -234,7 +220,7 @@ async fn assert_supersession(proof: &str, source: &str) {
     assert_watch_matches(watch, &observed).await;
     let terminal = observed.iter().find(|e| e.event_type == EventType::TaskRunCompleted).unwrap();
     assert_eq!(terminal.payload["landed"], true);
-    let commit = hash(&checkout, "integration-trunk");
+    let commit = git.hash(&checkout, "integration-trunk");
     assert_ne!(commit, before_landing);
     assert_ne!(commit, preserved_hash);
     assert_eq!(terminal.payload["preservation_ref"], commit);
@@ -261,7 +247,8 @@ async fn assert_supersession(proof: &str, source: &str) {
         .await;
     assert!(foundry_sdk::files::read(history_path).unwrap().starts_with(&history));
     let bytes = foundry_sdk::files::read(&ledger).unwrap();
-    let repeat = foundry_blocks::blocks::SettleWorkItem::with_registry(ledger.clone(), registry);
+    let repeat = foundry_blocks::blocks::SettleWorkItem::with_registry(ledger.clone(), registry)
+        .with_shell(git.shell());
     let unexpected = repeat.execute(terminal).await.unwrap().events;
     assert!(
         unexpected.is_empty(),
@@ -323,44 +310,50 @@ fn terminal(item: &WorkItem, landed: bool, commit: &str) -> Event {
     .with_trace_id(item.trace_id.clone())
 }
 
-fn unresolved_evidence(checkout: &Path, dir: &Path, fault: &str, preserved: &mut WorkItem) {
+fn unresolved_evidence(
+    git: &GitMachine,
+    checkout: &Path,
+    dir: &Path,
+    fault: &str,
+    preserved: &mut WorkItem,
+) {
     if fault == "ambiguous-bundle" {
         let bundle = dir.join("ambiguous.bundle");
-        assert!(git_ok(
-            Some(checkout),
+        git.git(
+            checkout,
             &[
                 "bundle",
                 "create",
                 bundle.to_str().unwrap(),
                 "main",
-                "foundry-task/preserved-work"
-            ]
-        ));
+                "foundry-task/preserved-work",
+            ],
+        );
         preserved.disposition.as_mut().unwrap().preservation_ref =
             Some(format!("bundle:{}", bundle.display()));
     } else if fault == "missing-bundle" {
         preserved.disposition.as_mut().unwrap().preservation_ref =
             Some(format!("bundle:{}", dir.join("missing.bundle").display()));
     } else if fault == "divergent-remote" {
-        assert!(git_ok(Some(checkout), &["checkout", "-b", "remote-diverged"]));
+        git.git(checkout, &["checkout", "-b", "remote-diverged"]);
         foundry_sdk::files::write(checkout.join("remote-only.txt"), "not on trunk").unwrap();
-        assert!(git_ok(Some(checkout), &["add", "remote-only.txt"]));
-        assert!(git_ok(Some(checkout), &["commit", "-m", "remote-only preserved work"]));
-        assert!(git_ok(
-            Some(checkout),
+        git.git(checkout, &["add", "remote-only.txt"]);
+        git.git(checkout, &["commit", "-m", "remote-only preserved work"]);
+        git.git(
+            checkout,
             &[
                 "push",
                 "origin",
-                "remote-diverged:refs/heads/foundry-task/preserved-work"
-            ]
-        ));
-        assert!(git_ok(Some(checkout), &["checkout", "main"]));
+                "remote-diverged:refs/heads/foundry-task/preserved-work",
+            ],
+        );
+        git.git(checkout, &["checkout", "main"]);
     } else if fault == "checkout-head" {
         preserved.disposition.as_mut().unwrap().preservation_ref = Some("HEAD".into());
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn supersession_git_failures_no_landing_and_failed_save_are_not_proof() {
     for fault in [
         "no-landing",
@@ -372,12 +365,13 @@ async fn supersession_git_failures_no_landing_and_failed_save_are_not_proof() {
         "checkout-head",
         "divergent-remote",
     ] {
-        let dir = tempfile::tempdir().unwrap();
-        let checkout = task_project(dir.path());
-        let mut preserved = preserved_parent(&checkout);
-        assert!(git_ok(Some(&checkout), &["merge", "--ff-only", "foundry-task/preserved-work"]));
-        let commit = hash(&checkout, "main");
-        unresolved_evidence(&checkout, dir.path(), fault, &mut preserved);
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        let git = GitMachine::memory();
+        let checkout = git.task_project(dir.path());
+        let mut preserved = preserved_parent(&git, &checkout);
+        git.git(&checkout, &["merge", "--ff-only", "foundry-task/preserved-work"]);
+        let commit = git.hash(&checkout, "main");
+        unresolved_evidence(&git, &checkout, dir.path(), fault, &mut preserved);
         let mut running = preserved.clone();
         running.id = "wi_actual_task".into();
         running.state = WorkItemState::Running;
@@ -407,10 +401,10 @@ async fn supersession_git_failures_no_landing_and_failed_save_are_not_proof() {
         let mut engine = Engine::new().with_event_broadcaster(tx).with_event_writer(Arc::new(
             foundry_engine::event_writer::EventWriter::new(events_dir.clone()),
         ));
-        engine.register(Box::new(foundry_blocks::blocks::SettleWorkItem::with_registry(
-            ledger.clone(),
-            registry,
-        )));
+        engine.register(Box::new(
+            foundry_blocks::blocks::SettleWorkItem::with_registry(ledger.clone(), registry)
+                .with_shell(git.shell()),
+        ));
         let outcome = engine.process(terminal(&running, fault != "no-landing", &commit)).await;
         let after = WorkItemStore::load(&ledger).unwrap();
         assert_eq!(after.find(&preserved.id), Some(&preserved), "{fault}");
@@ -449,36 +443,35 @@ async fn supersession_git_failures_no_landing_and_failed_save_are_not_proof() {
 }
 
 /// Commit `files` on the current branch of `checkout`.
-fn commit_files(checkout: &Path, files: &[(&str, &str)], message: &str) {
+fn commit_files(git: &GitMachine, checkout: &Path, files: &[(&str, &str)], message: &str) {
     for (name, content) in files {
         foundry_sdk::files::write(checkout.join(name), content).unwrap();
     }
-    assert!(git_ok(Some(checkout), &["add", "--all"]));
-    assert!(git_ok(Some(checkout), &["commit", "-m", message]));
+    git.git(checkout, &["add", "--all"]);
+    git.git(checkout, &["commit", "-m", message]);
 }
 
 /// A landing settles every open item whose preserved work trunk already
 /// holds, whatever the item's open state, by ancestry or, for a squashed
 /// continuation, by content containment. Owner-cancelled items and runs that
 /// stopped before committing keep their state.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn landing_settles_needs_decision_and_failed_items_whose_work_reached_trunk() {
     for shape in ["ancestry", "squash"] {
-        let dir = tempfile::tempdir().unwrap();
-        let checkout = task_project(dir.path());
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        let git = GitMachine::memory();
+        let checkout = git.task_project(dir.path());
         // A run that blocked before committing preserves its base unchanged.
-        assert!(git_ok(Some(&checkout), &["branch", "no-commits", "main"]));
-        let parent = preserved_parent(&checkout);
-        assert!(git_ok(Some(&checkout), &["checkout", "foundry-task/preserved-work"]));
-        commit_files(&checkout, &[("extra.txt", "second half")], "second preserved commit");
-        assert!(git_ok(Some(&checkout), &["checkout", "main"]));
+        git.git(&checkout, &["branch", "no-commits", "main"]);
+        let parent = preserved_parent(&git, &checkout);
+        git.git(&checkout, &["checkout", "foundry-task/preserved-work"]);
+        commit_files(&git, &checkout, &[("extra.txt", "second half")], "second preserved commit");
+        git.git(&checkout, &["checkout", "main"]);
         if shape == "ancestry" {
-            assert!(git_ok(
-                Some(&checkout),
-                &["merge", "--ff-only", "foundry-task/preserved-work"]
-            ));
+            git.git(&checkout, &["merge", "--ff-only", "foundry-task/preserved-work"]);
         } else {
             commit_files(
+                &git,
                 &checkout,
                 &[
                     ("preserved.txt", "preserved change"),
@@ -487,8 +480,8 @@ async fn landing_settles_needs_decision_and_failed_items_whose_work_reached_trun
                 "squashed continuation",
             );
         }
-        commit_files(&checkout, &[("later.txt", "unrelated")], "later cycle");
-        let commit = hash(&checkout, "main");
+        commit_files(&git, &checkout, &[("later.txt", "unrelated")], "later cycle");
+        let commit = git.hash(&checkout, "main");
         let earlier = foundry_sdk::time::UtcDateTime::now()
             - foundry_sdk::time::SignedDuration::from_hours(1);
         let open = |id: &str, state: WorkItemState| {
@@ -521,10 +514,10 @@ async fn landing_settles_needs_decision_and_failed_items_whose_work_reached_trun
         let registry =
             test_helpers::registry_with_project("test-project", checkout.to_str().unwrap());
         let mut engine = Engine::new();
-        engine.register(Box::new(foundry_blocks::blocks::SettleWorkItem::with_registry(
-            ledger.clone(),
-            registry,
-        )));
+        engine.register(Box::new(
+            foundry_blocks::blocks::SettleWorkItem::with_registry(ledger.clone(), registry)
+                .with_shell(git.shell()),
+        ));
 
         let outcome = engine.process(terminal(&running, true, &commit)).await;
 
@@ -589,11 +582,12 @@ impl AgentGateway for HeldLandingAgent {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn automatic_supersession_respects_concurrent_owner_cancellation_and_unrelated_close() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = foundry_sdk::test_support::MemoryDir::new();
+    let git = GitMachine::memory();
     let (checkout, preserved, untouched, _, _) =
-        supersession_fixture(dir.path(), "ancestry", "local");
+        supersession_fixture(&git, dir.path(), "ancestry", "local");
     let unrelated = untouched
         .iter()
         .find(|item| item.state == WorkItemState::Failed)
@@ -613,8 +607,8 @@ async fn automatic_supersession_respects_concurrent_owner_cancellation_and_unrel
         started: tokio::sync::Notify::new(),
         release: tokio::sync::Notify::new(),
     });
-    let engine = continuation_engine(agent.clone(), registry.clone(), &ledger);
-    let (mut client, mut events) = resume_service(dir.path(), registry.clone(), engine);
+    let engine = continuation_engine(&git, agent.clone(), registry.clone(), &ledger);
+    let (mut client, mut events) = resume_service(&git, dir.path(), registry.clone(), engine);
     let watch = client
         .watch(crate::proto::WatchRequest {
             project: preserved.project.clone(),
@@ -681,7 +675,8 @@ async fn automatic_supersession_respects_concurrent_owner_cancellation_and_unrel
     assert_eq!(recorded[1].payload.state, WorkItemState::Cancelled);
     assert_eq!(recorded[1].trace_id, preserved.trace_id);
     assert!(foundry_sdk::files::read(log_path).unwrap().starts_with(&history));
-    let repeat = foundry_blocks::blocks::SettleWorkItem::with_registry(ledger, registry);
+    let repeat = foundry_blocks::blocks::SettleWorkItem::with_registry(ledger, registry)
+        .with_shell(git.shell());
     let unexpected = repeat.execute(terminal).await.unwrap().events;
     assert!(
         unexpected.is_empty(),
@@ -689,7 +684,7 @@ async fn automatic_supersession_respects_concurrent_owner_cancellation_and_unrel
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 #[allow(
     clippy::too_many_lines,
     reason = "One ordered integration scenario keeps preservation snapshots and exact boundary assertions together"
@@ -699,25 +694,24 @@ async fn scheduled_reconciliation_proves_registered_trunk_and_preserves_history(
     use foundry_sdk::payload::WorkReconcileCompletedPayload;
     for proof in ["ancestry", "cherry"] {
         for source in ["local", "remote", "bundle"] {
-            // Git reports canonical worktree paths, including /private/var on macOS.
-            let temp_root = foundry_sdk::files::canonicalize(std::env::temp_dir()).unwrap();
-            let dir = tempfile::tempdir_in(temp_root).unwrap();
+            let dir = foundry_sdk::test_support::MemoryDir::new();
+            let git = GitMachine::memory();
             let (checkout, preserved, mut untouched, trunk, _) =
-                supersession_fixture(dir.path(), proof, source);
+                supersession_fixture(&git, dir.path(), proof, source);
             // A running item's identity is obtained from durable trace evidence, not its name.
             let active_root = dir.path().join("worktrees/test-project/active-work");
             foundry_sdk::files::create_dir_all(active_root.parent().unwrap()).unwrap();
-            assert!(git_ok(
-                Some(&checkout),
+            git.git(
+                &checkout,
                 &[
                     "worktree",
                     "add",
                     "-b",
                     "foundry-task/active",
                     active_root.to_str().unwrap(),
-                    "integration-trunk"
-                ]
-            ));
+                    "integration-trunk",
+                ],
+            );
             let running = untouched.iter_mut().find(|i| i.state == WorkItemState::Running).unwrap();
             running.disposition = None;
             let active_event = Event::new(EventType::ExecutionRequested, "test-project".into(), Throttle::Full,
@@ -727,48 +721,51 @@ async fn scheduled_reconciliation_proves_registered_trunk_and_preserves_history(
             let orphan = dir.path().join("worktrees/test-project/orphan-directory");
             foundry_sdk::files::create_dir_all(&orphan).unwrap();
             foundry_sdk::files::write(orphan.join("keep.txt"), "valuable orphan content").unwrap();
+            // Written today, so too young for the orphan sweep.
+            foundry_sdk::test_support::set_modified(
+                &orphan.join("keep.txt"),
+                std::time::SystemTime::now(),
+            )
+            .unwrap();
             let informational = dir.path().join("personal worktree");
-            assert!(git_ok(
-                Some(&checkout),
+            git.git(
+                &checkout,
                 &[
                     "worktree",
                     "add",
                     "--detach",
                     informational.to_str().unwrap(),
-                    "integration-trunk"
-                ]
-            ));
-            assert!(git_ok(
-                Some(&checkout),
-                &["branch", "foundry-task/local-only", "integration-trunk"]
-            ));
-            assert!(git_ok(
-                Some(&checkout),
+                    "integration-trunk",
+                ],
+            );
+            git.git(&checkout, &["branch", "foundry-task/local-only", "integration-trunk"]);
+            git.git(
+                &checkout,
                 &[
                     "push",
                     "origin",
-                    "integration-trunk:refs/heads/foundry-task/remote-only"
-                ]
-            ));
-            assert!(git_ok(
-                Some(&checkout),
+                    "integration-trunk:refs/heads/foundry-task/remote-only",
+                ],
+            );
+            git.git(
+                &checkout,
                 &[
                     "update-ref",
                     "refs/remotes/origin/foundry-task/stale",
-                    &trunk
-                ]
-            ));
+                    &trunk,
+                ],
+            );
             foundry_sdk::files::write(checkout.join("dirty.txt"), "keep dirty checkout").unwrap();
-            assert!(git_ok(Some(&checkout), &["branch", "foundry-task/unlanded", "unmatched"]));
-            assert!(git_ok(
-                Some(&checkout),
+            git.git(&checkout, &["branch", "foundry-task/unlanded", "unmatched"]);
+            git.git(
+                &checkout,
                 &[
                     "push",
                     "origin",
-                    "integration-trunk:refs/heads/ambiguous-head"
-                ]
-            ));
-            assert!(git_ok(Some(&checkout), &["branch", "ambiguous-head", "unmatched"]));
+                    "integration-trunk:refs/heads/ambiguous-head",
+                ],
+            );
+            git.git(&checkout, &["branch", "ambiguous-head", "unmatched"]);
             let mut ambiguous = preserved.clone();
             ambiguous.id = "wi_ambiguous_exact".into();
             ambiguous.disposition.as_mut().unwrap().preservation_ref =
@@ -794,13 +791,16 @@ async fn scheduled_reconciliation_proves_registered_trunk_and_preserves_history(
                 test_helpers::registry_with_project("test-project", checkout.to_str().unwrap());
             registry.write().unwrap().projects[0].branch = "integration-trunk".into();
             let mut engine = Engine::new();
-            engine.register(Box::new(ReconcileWork::new(
-                registry.clone(),
-                ledger.clone(),
-                dir.path().join("worktrees"),
-                dir.path().join("events"),
-                dir.path().join("reconcile"),
-            )));
+            engine.register(Box::new(
+                ReconcileWork::new(
+                    registry.clone(),
+                    ledger.clone(),
+                    dir.path().join("worktrees"),
+                    dir.path().join("events"),
+                    dir.path().join("reconcile"),
+                )
+                .with_shell(git.shell()),
+            ));
             engine.register(Box::new(
                 ObserveEvents::new(dir.path().join("intake"), dir.path().join("watermark"))
                     .with_disk(
@@ -813,10 +813,10 @@ async fn scheduled_reconciliation_proves_registered_trunk_and_preserves_history(
             ));
             let content_snapshots = [&checkout, &active_root, &informational, &orphan]
                 .map(|path| (path.clone(), content_snapshot(path)));
-            let index_snapshot = foundry_sdk::files::read(checkout.join(".git/index")).unwrap();
-            let local_before = git_text(&checkout, &["for-each-ref", "refs/heads"]);
-            let remote_before = git_text(&checkout, &["ls-remote", "--heads", "origin"]);
-            let (mut client, mut events) = resume_service(dir.path(), registry, engine);
+            let status_before = git.git(&checkout, &["status", "--porcelain"]);
+            let local_before = git.git(&checkout, &["for-each-ref", "refs/heads"]);
+            let remote_before = git.git(&checkout, &["ls-remote", "--heads", "origin"]);
+            let (mut client, mut events) = resume_service(&git, dir.path(), registry, engine);
             let watch = client
                 .watch(crate::proto::WatchRequest {
                     project: String::new(),
@@ -891,7 +891,7 @@ async fn scheduled_reconciliation_proves_registered_trunk_and_preserves_history(
                     && f.detail.contains("unmatched patches"))
             );
             assert!(has("orphan_branch", "refs/remotes/origin/foundry-task/stale"));
-            assert_eq!(hash(&checkout, "refs/remotes/origin/foundry-task/stale"), trunk);
+            assert_eq!(git.hash(&checkout, "refs/remotes/origin/foundry-task/stale"), trunk);
             assert!(!report.findings.iter().any(|f| f.identity == active_root.to_str().unwrap()
                 || f.identity == active_id));
             assert!(
@@ -977,8 +977,8 @@ async fn scheduled_reconciliation_proves_registered_trunk_and_preserves_history(
                 .len(),
                 2
             );
-            assert_eq!(git_text(&checkout, &["for-each-ref", "refs/heads"]), local_before);
-            assert_eq!(git_text(&checkout, &["ls-remote", "--heads", "origin"]), remote_before);
+            assert_eq!(git.git(&checkout, &["for-each-ref", "refs/heads"]), local_before);
+            assert_eq!(git.git(&checkout, &["ls-remote", "--heads", "origin"]), remote_before);
             assert_eq!(
                 foundry_sdk::files::read_to_string(orphan.join("keep.txt")).unwrap(),
                 "valuable orphan content"
@@ -990,10 +990,7 @@ async fn scheduled_reconciliation_proves_registered_trunk_and_preserves_history(
             for (path, snapshot) in content_snapshots {
                 assert_eq!(content_snapshot(&path), snapshot, "{}", path.display());
             }
-            assert_eq!(
-                foundry_sdk::files::read(checkout.join(".git/index")).unwrap(),
-                index_snapshot
-            );
+            assert_eq!(git.git(&checkout, &["status", "--porcelain"]), status_before);
             if let Some((path, bytes)) = bundle_snapshot {
                 assert_eq!(foundry_sdk::files::read(path).unwrap(), bytes);
             }
@@ -1003,21 +1000,23 @@ async fn scheduled_reconciliation_proves_registered_trunk_and_preserves_history(
     }
 }
 
-fn git_text(checkout: &Path, args: &[&str]) -> String {
-    let result = Command::new("git").current_dir(checkout).args(args).output().unwrap();
-    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
-    String::from_utf8(result.stdout).unwrap()
-}
-
-fn reconciliation_engine(dir: &Path, registry: Arc<RwLock<Registry>>, output: PathBuf) -> Engine {
+fn reconciliation_engine(
+    shell: Arc<dyn foundry_sdk::gateway::ShellGateway>,
+    dir: &Path,
+    registry: Arc<RwLock<Registry>>,
+    output: PathBuf,
+) -> Engine {
     let mut engine = Engine::new();
-    engine.register(Box::new(foundry_blocks::blocks::ReconcileWork::new(
-        registry,
-        dir.join("work-items.json"),
-        dir.join("worktrees"),
-        dir.join("events"),
-        output,
-    )));
+    engine.register(Box::new(
+        foundry_blocks::blocks::ReconcileWork::new(
+            registry,
+            dir.join("work-items.json"),
+            dir.join("worktrees"),
+            dir.join("events"),
+            output,
+        )
+        .with_shell(shell),
+    ));
     engine.register(Box::new(
         foundry_blocks::blocks::ObserveEvents::new(dir.join("intake"), dir.join("watermark"))
             .with_disk(
@@ -1031,12 +1030,14 @@ fn reconciliation_engine(dir: &Path, registry: Arc<RwLock<Registry>>, output: Pa
     engine
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn reconcile_service_surfaces_fetch_git_ledger_and_digest_failures() {
     use foundry_sdk::payload::WorkReconcileCompletedPayload;
     for failure in ["fetch", "git", "ledger", "digest"] {
-        let dir = tempfile::tempdir().unwrap();
-        let (checkout, preserved, _, _, _) = supersession_fixture(dir.path(), "ancestry", "local");
+        let dir = foundry_sdk::test_support::MemoryDir::new();
+        let git = GitMachine::memory();
+        let (checkout, preserved, _, _, _) =
+            supersession_fixture(&git, dir.path(), "ancestry", "local");
         let ledger = dir.path().join("work-items.json");
         WorkItemStore {
             version: 1,
@@ -1050,8 +1051,8 @@ async fn reconcile_service_surfaces_fetch_git_ledger_and_digest_failures() {
         registry.write().unwrap().projects[0].branch = "integration-trunk".into();
         let output = dir.path().join("reconcile");
         match failure {
-            "fetch" => assert!(git_ok(
-                Some(&checkout),
+            "fetch" => assert!(git.succeeds(
+                &checkout,
                 &[
                     "remote",
                     "set-url",
@@ -1067,8 +1068,8 @@ async fn reconcile_service_surfaces_fetch_git_ledger_and_digest_failures() {
             "digest" => foundry_sdk::files::write(&output, "block directory creation").unwrap(),
             _ => unreachable!(),
         }
-        let engine = reconciliation_engine(dir.path(), registry.clone(), output);
-        let (mut client, mut events) = resume_service(dir.path(), registry, engine);
+        let engine = reconciliation_engine(git.shell(), dir.path(), registry.clone(), output);
+        let (mut client, mut events) = resume_service(&git, dir.path(), registry, engine);
         let error = client
             .reconcile_work(crate::proto::ReconcileWorkRequest::default())
             .await
@@ -1110,12 +1111,43 @@ async fn reconcile_service_surfaces_fetch_git_ledger_and_digest_failures() {
     }
 }
 
-#[cfg(unix)]
-#[tokio::test]
+/// `git`, with the first `fetch` held until the test releases it.
+struct HeldFetch {
+    git: Arc<dyn foundry_sdk::gateway::ShellGateway>,
+    held: std::sync::atomic::AtomicBool,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl foundry_sdk::gateway::ShellGateway for HeldFetch {
+    fn run<'a>(
+        &'a self,
+        working_dir: &'a Path,
+        command: &'a str,
+        args: &'a [&'a str],
+        env: Option<&'a [(String, String)]>,
+        timeout: Option<std::time::Duration>,
+    ) -> Pin<
+        Box<dyn Future<Output = anyhow::Result<foundry_sdk::gateway::CommandResult>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            if args.contains(&"fetch") && !self.held.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            self.git.run(working_dir, command, args, env, timeout).await
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn reconcile_reloads_under_owner_gate_and_keeps_concurrent_cancellation_and_unrelated_writes()
 {
-    let dir = tempfile::tempdir().unwrap();
-    let (checkout, preserved, _, _, _) = supersession_fixture(dir.path(), "ancestry", "local");
+    let dir = foundry_sdk::test_support::MemoryDir::new();
+    let git = GitMachine::memory();
+    let (checkout, preserved, _, _, _) =
+        supersession_fixture(&git, dir.path(), "ancestry", "local");
     let ledger = dir.path().join("work-items.json");
     WorkItemStore {
         version: 1,
@@ -1123,33 +1155,28 @@ async fn reconcile_reloads_under_owner_gate_and_keeps_concurrent_cancellation_an
     }
     .save(&ledger)
     .unwrap();
-    let entered = dir.path().join("fetch-entered");
-    let release = dir.path().join("release-fetch");
-    let script = dir.path().join("upload-pack");
-    foundry_sdk::test_support::write_executable(&script, &format!("#!/bin/sh\ntouch '{}'\nwhile [ ! -f '{}' ]; do sleep 0.05; done\nexec git-upload-pack \"$@\"\n", entered.display(), release.display())).unwrap();
-    assert!(git_ok(
-        Some(&checkout),
-        &[
-            "config",
-            "remote.origin.uploadpack",
-            script.to_str().unwrap()
-        ]
-    ));
     let registry = test_helpers::registry_with_project("test-project", checkout.to_str().unwrap());
     registry.write().unwrap().projects[0].branch = "integration-trunk".into();
-    let engine = reconciliation_engine(dir.path(), registry.clone(), dir.path().join("reconcile"));
-    let (mut client, mut events) = resume_service(dir.path(), registry, engine);
+    let fetch = Arc::new(HeldFetch {
+        git: git.shell(),
+        held: std::sync::atomic::AtomicBool::new(false),
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    let engine = reconciliation_engine(
+        fetch.clone(),
+        dir.path(),
+        registry.clone(),
+        dir.path().join("reconcile"),
+    );
+    let (mut client, mut events) = resume_service(&git, dir.path(), registry, engine);
     let mut runner = client.clone();
     let invocation = tokio::spawn(async move {
         runner.reconcile_work(crate::proto::ReconcileWorkRequest::default()).await
     });
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while !entered.present() {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), fetch.entered.notified())
+        .await
+        .unwrap();
     let cancelled = client
         .close_work_item(crate::proto::CloseWorkItemRequest {
             id: preserved.id.clone(),
@@ -1171,7 +1198,7 @@ async fn reconcile_reloads_under_owner_gate_and_keeps_concurrent_cancellation_an
         store.upsert(unrelated.clone());
         store.save(&ledger).unwrap();
     }
-    foundry_sdk::files::write(&release, "continue").unwrap();
+    fetch.release.notify_one();
     let response = tokio::time::timeout(std::time::Duration::from_secs(15), invocation)
         .await
         .unwrap()

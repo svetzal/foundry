@@ -46,8 +46,8 @@ impl AuditReleaseTag {
         }
     }
 
-    #[cfg(test)]
-    fn with_gateways(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_gateways(
         registry: Arc<RwLock<Registry>>,
         shell: Arc<dyn ShellGateway>,
         scanner: Arc<dyn ScannerGateway>,

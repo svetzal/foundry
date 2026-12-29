@@ -2,8 +2,11 @@ mod action;
 mod admission;
 mod external;
 mod integration;
-pub use external::capture as capture_initiative_external_context;
-pub use external::validate_steering_external_context;
+pub use external::{
+    capture as capture_initiative_external_context,
+    capture_with as capture_initiative_external_context_with, validate_steering_external_context,
+    validate_with as validate_steering_external_context_with,
+};
 mod packet;
 mod request;
 mod task_result;

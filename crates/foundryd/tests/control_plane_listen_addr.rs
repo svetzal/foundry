@@ -1,5 +1,6 @@
 //! Binary-level proof that foundryd honors a configured non-default listen
-//! address and serves plaintext tonic traffic there.
+//! address and serves plaintext tonic traffic there. An integration test: the
+//! tests of `main.rs` prove without a process how the address is chosen.
 
 use std::error::Error;
 use std::io;
@@ -45,6 +46,7 @@ fn spawn_foundryd(home: &tempfile::TempDir, listen_addr: &str) -> Result<ChildGu
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "integration: the foundryd binary and a local socket"]
 async fn foundryd_serves_status_from_configured_non_default_listen_addr()
 -> Result<(), Box<dyn Error>> {
     let home = tempfile::tempdir()?;

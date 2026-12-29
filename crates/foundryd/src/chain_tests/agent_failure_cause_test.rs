@@ -17,6 +17,7 @@ const EXPIRED: &str = "Failed to authenticate: OAuth session expired and could n
 
 /// The maintain chain with durable admission and settlement.
 fn maintain_engine(
+    git: &GitMachine,
     agent: Arc<dyn AgentGateway>,
     registry: Arc<RwLock<Registry>>,
     store_path: &Path,
@@ -27,7 +28,7 @@ fn maintain_engine(
         test_helpers::passing_shell(),
         registry.clone(),
     );
-    register_ledger_blocks(&mut engine, store_path, &registry);
+    register_ledger_blocks(git, &mut engine, store_path, &registry);
     engine.register(Box::new(foundry_blocks::blocks::ClassifyDependencyUpdates::with_source(
         Arc::new(foundry_blocks::dependency_updates::fakes::FakeVersionSource::with(&[])),
         registry.clone(),
@@ -52,11 +53,12 @@ fn maintenance_request() -> Event {
 }
 
 async fn run_maintenance(agent: Arc<FakeAgentGateway>) -> (Vec<Event>, WorkItem) {
-    let dir = tempfile::tempdir().unwrap();
-    let checkout = task_project(dir.path());
+    let dir = foundry_sdk::test_support::MemoryDir::new();
+    let git = GitMachine::memory();
+    let checkout = git.task_project(dir.path());
     let store_path = dir.path().join("work-items.json");
     let registry = test_helpers::registry_with_project("test-project", checkout.to_str().unwrap());
-    let engine = Arc::new(maintain_engine(agent, registry.clone(), &store_path));
+    let engine = Arc::new(maintain_engine(&git, agent, registry.clone(), &store_path));
 
     let events = admit_and_run(&engine, &registry, &store_path, maintenance_request()).await;
 
@@ -95,7 +97,7 @@ fn expired_login() -> AgentResponse {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_expired_login_stops_maintenance_once_and_names_the_cause_everywhere() {
     let agent = FakeAgentGateway::always(expired_login());
 
@@ -126,7 +128,7 @@ async fn an_expired_login_stops_maintenance_once_and_names_the_cause_everywhere(
 /// A provider error no rule classifies (the Claude gateway reports its result
 /// text as the failure message) still reaches the summary and the work item,
 /// and is retried as before.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_unclassified_provider_error_reaches_the_work_item() {
     let agent = FakeAgentGateway::always(AgentResponse {
         stdout: "Error: workspace is locked by another session".to_string(),
