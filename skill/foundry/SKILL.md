@@ -20,7 +20,7 @@ compatibility:
   Requires foundryd daemon running locally (Rust binary, gRPC on
   127.0.0.1:50051)
 metadata:
-  version: "0.71.1"
+  version: "0.72.0"
   author: Stacey Vetzal
 ---
 
@@ -309,6 +309,7 @@ foundry campaign advance <name> [--origin "<note>"]
 foundry campaign pause <name>
 foundry campaign decide <name> --decision "Use the generated tonic client path." [--add-cycles N]  # --add-cycles: escalated only
 foundry campaign edit <name> --done-evidence ./gates.json --reason "The grep matched README text."
+foundry campaign edit <name> --formation-prompt-bytes 131072 --reason "The mission lists every endpoint."
 foundry campaign complete <name> --reason "Production evidence confirms the mission shipped."
 foundry campaign cancel <name> --reason "Superseded." [--now] [--discard-work]
 foundry campaign resume <name> [--add-cycles N]
@@ -368,7 +369,15 @@ Codex by default and enforce one writable repository. Declare
 rejected. Claude and Codex both enforce this scope. Standalone tasks retain
 their existing provider behaviour.
 
-Campaign `budget.stages.formation_prompt_bytes` defaults to 32768 bytes.
+Campaign `budget.stages.formation_prompt_bytes` defaults to 65536 bytes. A stored
+campaign keeps its own limit; `campaign show` prints it. A formation prompt over
+the limit starts no agent and records an `unmet_precondition` recovery that names
+the size, the limit and the fix. With the owner's go-ahead, run
+`foundry campaign edit <name> --formation-prompt-bytes <n> --reason "<text>"`,
+then `foundry campaign recover <name> --recovery <id> --evidence "<what changed>"`.
+The edit appends one owner decision and changes nothing else: an escalated
+campaign stays escalated and no gate runs. It takes either this option or
+`--done-evidence`, never both.
 Campaign agents have no clock deadline. Legacy stage time fields are ignored.
 `campaign report --json` includes per-formation session and decision records,
 transcript links, command/output observations, and separate partial native usage.

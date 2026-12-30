@@ -236,6 +236,7 @@ foundry campaign pause <name>
 foundry campaign decide <name> --decision "Use the generated tonic client path."
 foundry campaign decide <name> --decision "Keep the current design." --add-cycles 1
 foundry campaign edit <name> --done-evidence <evidence.json> --reason "The grep matched a timeout class name."
+foundry campaign edit <name> --formation-prompt-bytes 131072 --reason "The mission lists every endpoint."
 foundry campaign complete <name> --reason "Production evidence confirms the mission shipped."
 foundry campaign cancel <name> --reason "Superseded by the new architecture."
 foundry campaign cancel <name> --reason "Wrong approach." --now
@@ -252,7 +253,7 @@ foundry campaign resume <name> --add-cycles 2
 | `advance`  | Yes                    | Re-evaluate done evidence and dispatch one next task, complete, or escalate. `--origin <text>` records a free-text note, beside this machine's hostname, on the work item of the cycle it dispatches |
 | `pause`    | Yes unless `--offline` | Halt future automatic and manual advancement                                |
 | `decide`   | Yes unless `--offline` | Record a binding owner decision on an active, paused or escalated campaign. An escalated campaign also returns to active, and `--add-cycles <n>` extends its budget |
-| `edit`     | Yes unless `--offline` | Replace an authorized campaign's done evidence with a JSON array, as an auditable owner decision. An escalated campaign returns to active. The new gates run once against trunk and print |
+| `edit`     | Yes unless `--offline` | Replace an authorized campaign's done evidence with a JSON array, as an auditable owner decision. An escalated campaign returns to active. The new gates run once against trunk and print. Or, with `--formation-prompt-bytes <n>`, change only the largest formation prompt; the status stays and no gate runs |
 | `complete` | Yes unless `--offline` | Mark an authorized campaign complete with an auditable owner reason         |
 | `cancel`   | Yes unless `--offline` | Stop a campaign permanently, optionally killing the in-flight cycle         |
 | `resume`   | Yes unless `--offline` | Return an authorized paused or escalated campaign to active state           |

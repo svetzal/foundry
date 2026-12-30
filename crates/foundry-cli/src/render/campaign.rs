@@ -43,6 +43,9 @@ pub fn campaign_detail_proto(detail: &crate::proto::CampaignDetail) -> String {
         "Cycles:     {}/{} ({} landed)",
         detail.cycles_completed, detail.max_cycles, detail.cycles_landed
     );
+    if let Some(bytes) = detail.formation_prompt_bytes {
+        let _ = writeln!(out, "Formation prompt limit: {bytes} bytes");
+    }
     let _ = writeln!(out, "Mission:    {}", detail.mission);
     let _ = writeln!(out, "Intent:     {}", detail.intent_refs.join(", "));
     let _ = writeln!(out, "Context:    {}", detail.context_paths.join(", "));
@@ -383,6 +386,8 @@ struct JsonCampaignShow<'a> {
     cycles_completed: u64,
     cycles_landed: u64,
     max_cycles: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    formation_prompt_bytes: Option<u64>,
     intent_refs: &'a [String],
     context_paths: &'a [String],
     done_evidence: Vec<JsonDoneEvidence<'a>>,
@@ -432,6 +437,7 @@ pub fn campaign_show_json(
         cycles_completed: detail.cycles_completed,
         cycles_landed: detail.cycles_landed,
         max_cycles: detail.max_cycles,
+        formation_prompt_bytes: detail.formation_prompt_bytes,
         intent_refs: &detail.intent_refs,
         context_paths: &detail.context_paths,
         done_evidence: json_done_evidence(&detail.done_evidence),
@@ -566,6 +572,11 @@ pub fn campaign_detail(campaign: &Campaign) -> String {
         out,
         "Cycles:     {}/{} ({} landed)",
         campaign.cycles_completed, campaign.budget.max_cycles, campaign.cycles_landed
+    );
+    let _ = writeln!(
+        out,
+        "Formation prompt limit: {} bytes",
+        campaign.budget.stages.formation_prompt_bytes
     );
     let _ = writeln!(out, "Mission:    {}", campaign.mission);
     let _ = writeln!(out, "Intent:     {}", campaign.intent_refs.join(", "));
@@ -860,6 +871,7 @@ mod tests {
             cycles_completed: 2,
             cycles_landed: 1,
             max_cycles: 5,
+            formation_prompt_bytes: Some(65_536),
             authorized_by: "stacey".to_string(),
             agent_provider: String::new(),
             providers: None,
@@ -872,6 +884,24 @@ mod tests {
             owner_decisions: vec![],
             open_escalation: None,
         }
+    }
+
+    #[test]
+    fn the_prompt_limit_shows_in_both_forms_and_an_older_daemon_shows_none() {
+        let mut detail = proto_detail_fixture();
+        let json = |detail: &crate::proto::CampaignDetail| -> serde_json::Value {
+            serde_json::from_str(&campaign_show_json(detail, &[])).unwrap()
+        };
+        assert!(campaign_detail_proto(&detail).contains("Formation prompt limit: 65536 bytes\n"));
+        assert_eq!(json(&detail)["formation_prompt_bytes"], 65_536);
+
+        detail.formation_prompt_bytes = None;
+        assert!(!campaign_detail_proto(&detail).contains("prompt limit"));
+        assert!(json(&detail).get("formation_prompt_bytes").is_none());
+
+        assert!(
+            campaign_detail(&campaign_fixture()).contains("Formation prompt limit: 65536 bytes\n")
+        );
     }
 
     // -- campaign_table --

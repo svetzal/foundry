@@ -131,7 +131,7 @@ active campaign outside an initiative, the next step depends on the kind:
 | Kind | What the executive does |
 |------|-------------------------|
 | `runner_unavailable`, `environment_unavailable`, `capability_unavailable`, `access_unavailable` | These can pass without anyone doing something. It checks again 15 minutes after the campaign stopped. If the campaign is still blocked, it checks once more an hour after that. Then it asks you |
-| `missing_evidence`, `unmet_precondition` | Only you can say when this is fixed. It asks you straight away |
+| `missing_evidence`, `unmet_precondition` | Only you can say when this is fixed. It asks you straight away. A planning prompt over the campaign's [limit](./campaigns.md#changing-the-prompt-limit) is an `unmet_precondition` |
 
 A check resolves the recovery and advances the campaign, as
 `foundry campaign recover` followed by `foundry campaign advance` would. It

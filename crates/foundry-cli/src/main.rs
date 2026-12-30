@@ -435,22 +435,32 @@ enum CampaignCommands {
         #[arg(long, default_value_t = 0)]
         add_cycles: u64,
     },
-    /// Replace a campaign's done evidence with an auditable owner reason
-    /// \[mutates\]
+    /// Change a campaign's done evidence or formation prompt limit with an
+    /// auditable owner reason \[mutates\]
     ///
-    /// The file holds a JSON array in the shape of a definition's
+    /// Give exactly one of `--done-evidence` and `--formation-prompt-bytes`.
+    ///
+    /// `--done-evidence`: the file holds a JSON array in the shape of a definition's
     /// `done_evidence`. The change is recorded as an owner decision that keeps
     /// the previous and the new evidence. An escalated campaign returns to
     /// active, so its next advance re-forms against the new gates. Online, the
     /// new gates run once against trunk and their results are printed
     /// (example: `foundry campaign edit atlas --done-evidence gates.json --reason "grep matched README text"`)
+    ///
+    /// `--formation-prompt-bytes`: changes only the limit. The status stays, so
+    /// an escalated campaign still waits for its answer, and a campaign that
+    /// stopped on the limit plans again after `foundry campaign recover`
+    /// (example: `foundry campaign edit atlas --formation-prompt-bytes 131072 --reason "long mission"`)
+    #[command(group = clap::ArgGroup::new("change").required(true).args(["done_evidence", "formation_prompt_bytes"]))]
     Edit {
         name: String,
         /// JSON file with the replacement done-evidence array
         #[arg(long, value_name = "FILE")]
-        done_evidence: std::path::PathBuf,
-        /// Why the evidence changes; formation reads it as a binding owner
-        /// decision
+        done_evidence: Option<std::path::PathBuf>,
+        /// Largest formation prompt, in bytes
+        #[arg(long, value_name = "N")]
+        formation_prompt_bytes: Option<usize>,
+        /// Why it changes; formation reads it as a binding owner decision
         #[arg(long)]
         reason: String,
     },
@@ -1061,11 +1071,25 @@ async fn handle_campaign_command(
         CampaignCommands::Edit {
             name,
             done_evidence,
+            formation_prompt_bytes,
             reason,
-        } => {
-            campaign_commands::edit(campaigns_path, addr, offline, &name, &done_evidence, &reason)
+        } => match (done_evidence, formation_prompt_bytes) {
+            (Some(file), None) => {
+                campaign_commands::edit(campaigns_path, addr, offline, &name, &file, &reason).await
+            }
+            (None, Some(bytes)) => {
+                campaign_commands::edit_prompt_limit(
+                    campaigns_path,
+                    addr,
+                    offline,
+                    &name,
+                    bytes,
+                    &reason,
+                )
                 .await
-        }
+            }
+            _ => unreachable!("clap's `change` group admits exactly one of the two"),
+        },
         CampaignCommands::Complete { name, reason } => {
             campaign_commands::complete(campaigns_path, addr, offline, &name, &reason).await
         }
@@ -1286,7 +1310,7 @@ mod cli_surface_tests {
     }
 
     #[test]
-    fn campaign_edit_requires_a_done_evidence_file_and_a_reason() {
+    fn campaign_edit_requires_exactly_one_change_and_a_reason() {
         let cli = Cli::try_parse_from([
             "foundry",
             "campaign",
@@ -1302,14 +1326,42 @@ mod cli_surface_tests {
             Commands::Campaign(CampaignCommands::Edit {
                 name,
                 done_evidence,
+                formation_prompt_bytes,
                 reason,
             }) => {
                 assert_eq!(name, "atlas");
-                assert_eq!(done_evidence, std::path::PathBuf::from("gates.json"));
+                assert_eq!(done_evidence, Some(std::path::PathBuf::from("gates.json")));
+                assert_eq!(formation_prompt_bytes, None);
                 assert_eq!(reason, "the grep matched README text");
             }
             _ => panic!("expected the campaign edit subcommand"),
         }
+        let edit = |args: &[&str]| {
+            Cli::try_parse_from(["foundry", "campaign", "edit", "atlas"].iter().chain(args))
+        };
+        assert!(matches!(
+            edit(&["--formation-prompt-bytes", "65536", "--reason", "why"])
+                .expect("parse")
+                .command,
+            Commands::Campaign(CampaignCommands::Edit {
+                done_evidence: None,
+                formation_prompt_bytes: Some(65_536),
+                ..
+            })
+        ));
+        assert!(edit(&["--formation-prompt-bytes", "65536"]).is_err(), "no reason");
+        assert!(
+            edit(&[
+                "--formation-prompt-bytes",
+                "65536",
+                "--done-evidence",
+                "gates.json",
+                "--reason",
+                "why",
+            ])
+            .is_err(),
+            "both changes"
+        );
         for missing in [
             vec!["foundry", "campaign", "edit", "atlas", "--reason", "why"],
             vec![

@@ -437,7 +437,7 @@ message OwnerDecision {
     string decision = 1;
     string authorized_by = 2;
     string decided_at = 3;
-    // Set only on the record EditCampaign appends.
+    // Set only on the record EditCampaign appends for new done evidence.
     DoneEvidenceAmendment done_evidence_amendment = 4;
 }
 
@@ -470,6 +470,9 @@ message CampaignDetail {
     optional string initiative = 17;
     StageProviders providers = 18;
     RecoveryState recovery = 19;
+    // Largest formation prompt, in bytes (budget.stages.formation_prompt_bytes).
+    // Absent when the daemon predates the field.
+    optional uint64 formation_prompt_bytes = 20;
 }
 
 // Stage overrides inherit the campaign's agent_provider when omitted.
@@ -815,7 +818,12 @@ message DecideCampaignResponse {
     CampaignDetail campaign = 1;
 }
 
-// Replace a campaign's done evidence on its owner's authority.
+// Change one thing about a campaign on its owner's authority: its done
+// evidence or its formation prompt limit. Exactly one of done_evidence_json
+// and formation_prompt_bytes must be set (INVALID_ARGUMENT otherwise). A
+// daemon that predates formation_prompt_bytes sees empty done evidence JSON
+// and refuses the request.
+//
 // done_evidence_json holds a JSON array of done-evidence items, the shape of a
 // definition's done_evidence. The replacement must pass the same validation as
 // AddCampaign (at least one item, runnable required gates; INVALID_ARGUMENT
@@ -827,16 +835,24 @@ message DecideCampaignResponse {
 // keeps the previous and replacement evidence. An escalated campaign returns
 // to active so its next advance re-forms against the new gates; other statuses
 // keep their status. No event is emitted: the store carries the record.
+//
+// formation_prompt_bytes is the new largest formation prompt. The same reason,
+// owner and status rules apply. Zero is INVALID_ARGUMENT, and the current limit
+// is refused (FAILED_PRECONDITION). The daemon appends an owner decision
+// `Formation prompt limit changed from <old> to <new> bytes: <reason>` and
+// changes nothing else: an escalated campaign stays escalated, and a pending
+// recovery stays pending until RecoverCampaign. No gate runs.
 message EditCampaignRequest {
     string name = 1;
     string done_evidence_json = 2;
     string reason = 3;
+    optional uint64 formation_prompt_bytes = 4;
 }
 
 message EditCampaignResponse {
     CampaignDetail campaign = 1;
     // The new done evidence's gates run against the trunk checkout, as
-    // AddCampaign returns them.
+    // AddCampaign returns them. Empty for a new formation prompt limit.
     repeated CampaignGateProbe gate_probes = 2;
     optional string gate_probe_error = 3;
 }

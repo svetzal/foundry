@@ -19,7 +19,9 @@ obligation has one record:
   continues, or that a failed advance left standing still.
 - It rechecks a standalone campaign blocked by one of the four `*_unavailable`
   kinds after 15 minutes and again after an hour, then asks. For
-  `missing_evidence` and `unmet_precondition` it asks at once.
+  `missing_evidence` and `unmet_precondition` it asks at once. A formation prompt
+  over the campaign's limit is an `unmet_precondition`: raise the limit with
+  `campaign edit --formation-prompt-bytes`, then `campaign recover`.
 - It closes a failed run that a later run of the same kind has done again.
 - It asks about a failed release or remediation, and about any other failed run
   that may change a repository and that no schedule repeats. It never repeats one

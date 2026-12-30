@@ -8,7 +8,7 @@ use std::time::Duration;
 use foundry_sdk::campaign::escalation::REESCALATION_REASON;
 use foundry_sdk::campaign::{
     Campaign, CampaignEscalation, CampaignStatus, CampaignStore, CampaignStoreGuard, CycleOutcome,
-    DoneEvidence,
+    DoneEvidence, FormationPromptOverLimit,
 };
 use foundry_sdk::event::{Event, EventType};
 use foundry_sdk::gateway::{AgentStage, StageProviders};
@@ -379,8 +379,8 @@ fn condense(text: &str) -> String {
 /// `git push` whose pre-push hook ran a whole validation stored a 420 KB
 /// summary, and every later formation prompt exceeded its budget. The run
 /// event is immutable, so formation must bound what it reads, not only what
-/// new runs write. 4 KiB leaves a 32 KiB default budget room for the mission,
-/// owner decisions, history, gates and snapshot.
+/// new runs write. 4 KiB leaves the default budget room for the mission, owner
+/// decisions, history, gates and snapshot.
 const LAST_RUN_SUMMARY_BYTES: usize = 4 * 1024;
 
 /// The last run's summary, bounded to [`LAST_RUN_SUMMARY_BYTES`].
@@ -1658,13 +1658,7 @@ async fn derive_advance_outcome(
         provider: formation_provider,
         timeout: Duration::ZERO,
     };
-    if decision_request.prompt.len() > campaign.budget.stages.formation_prompt_bytes {
-        anyhow::bail!(
-            "formation prompt is {} bytes, above its {} byte stage budget; shorten mission/owner decisions or raise budget.stages.formation_prompt_bytes",
-            decision_request.prompt.len(),
-            campaign.budget.stages.formation_prompt_bytes
-        );
-    }
+    campaign.check_formation_prompt(decision_request.prompt.len())?;
     let outcome = ask_decision_agent(agent, &decision_request, &campaign.project).await?;
     let record = FormationRecord {
         prompt: Some(decision_request.prompt),
@@ -1892,6 +1886,25 @@ fn redispatch_events(
     ]
 }
 
+/// The recovery a failed formation records.
+///
+/// A prompt over its limit stays over it until someone changes the campaign,
+/// so it is an unmet precondition, which the executive asks about at once.
+/// Every other failure may pass, and is rechecked.
+fn formation_failure(error: &anyhow::Error) -> AdvanceOutcome {
+    use foundry_sdk::recovery::RecoveryKind;
+    match error.downcast_ref::<FormationPromptOverLimit>() {
+        Some(over) => AdvanceOutcome::Recovery {
+            kind: RecoveryKind::UnmetPrecondition,
+            detail: over.to_string(),
+        },
+        None => AdvanceOutcome::Recovery {
+            kind: RecoveryKind::RunnerUnavailable,
+            detail: format!("campaign formation failed: {error}"),
+        },
+    }
+}
+
 async fn choose_advance_outcome(
     execution: &AdvanceExecution,
     campaign: &Campaign,
@@ -1910,26 +1923,12 @@ async fn choose_advance_outcome(
     let entry = match entry {
         Ok(entry) => entry,
         Err(error) => {
-            return (
-                AdvanceOutcome::Recovery {
-                    kind: foundry_sdk::recovery::RecoveryKind::RunnerUnavailable,
-                    detail: format!("campaign formation failed: {error}"),
-                },
-                FormationRecord::default(),
-            );
+            return (formation_failure(&error), FormationRecord::default());
         }
     };
     derive_advance_outcome(execution, &entry, campaign)
         .await
-        .unwrap_or_else(|error| {
-            (
-                AdvanceOutcome::Recovery {
-                    kind: foundry_sdk::recovery::RecoveryKind::RunnerUnavailable,
-                    detail: format!("campaign formation failed: {error}"),
-                },
-                FormationRecord::default(),
-            )
-        })
+        .unwrap_or_else(|error| (formation_failure(&error), FormationRecord::default()))
 }
 
 /// The advance to actually form from.
@@ -2918,7 +2917,7 @@ mod tests {
 
     use foundry_sdk::campaign::{
         Campaign, CampaignBudget, CampaignCycle, CampaignStatus, CampaignStore, CycleOutcome,
-        DoneEvidence, OwnerDecision,
+        DEFAULT_FORMATION_PROMPT_BYTES, DoneEvidence, OwnerDecision,
     };
     use foundry_sdk::event::{Event, EventType};
     use foundry_sdk::payload::{
@@ -5894,9 +5893,66 @@ mod tests {
         let block = advance_block(agent.clone(), FakeShellGateway::success(), registry, store_path);
         let result = block.execute(&manual_advance_trigger()).await.unwrap();
         assert!(agent.invocations().is_empty());
-        assert!(
-            terminal_reason(&result, &EventType::CampaignRecoveryRecorded).contains("stage budget")
-        );
+        let recorded = result
+            .events
+            .iter()
+            .find(|event| event.event_type == EventType::CampaignRecoveryRecorded)
+            .expect("a typed recovery");
+        assert_eq!(recorded.payload["recovery"]["kind"], "unmet_precondition");
+        let detail = terminal_reason(&result, &EventType::CampaignRecoveryRecorded);
+        assert!(detail.contains("its limit is 128 bytes"), "{detail}");
+        assert!(detail.contains("foundry campaign edit c --formation-prompt-bytes "), "{detail}");
+        assert!(detail.contains("foundry campaign recover c --recovery "), "{detail}");
+    }
+
+    /// The way out of an over-limit prompt: raise the limit, then recover. It
+    /// also works for a recovery an older build recorded as
+    /// `runner_unavailable`. Raising the limit alone starts nothing.
+    #[tokio::test]
+    async fn raising_the_prompt_limit_and_recovering_plans_again() {
+        use foundry_sdk::recovery::RecoveryKind;
+        use foundry_sdk::time::UtcDateTime;
+        for recorded_as in [
+            RecoveryKind::UnmetPrecondition,
+            RecoveryKind::RunnerUnavailable,
+        ] {
+            let dir = foundry_sdk::test_support::MemoryDir::new();
+            let (store_path, registry) = staged_active_campaign(dir.path());
+            let mut store = CampaignStore::load(&store_path).unwrap();
+            store.campaigns[0].budget.stages.formation_prompt_bytes = 128;
+            store.save(&store_path).unwrap();
+            let agent = FakeAgentGateway::success_with(
+                "```json\n{\"decision\":\"advance\",\"objective\":\"Ship it.\",\"reason\":\"next\"}\n```",
+            );
+            let block = advance_block(
+                agent.clone(),
+                FakeShellGateway::success(),
+                registry,
+                store_path.clone(),
+            );
+            block.execute(&manual_advance_trigger()).await.unwrap();
+
+            let mut store = CampaignStore::load(&store_path).unwrap();
+            let campaign = store.find_mut("c").unwrap();
+            let recovery = campaign.recovery.as_mut().unwrap();
+            recovery.kind = recorded_as;
+            let id = recovery.id.clone();
+            campaign
+                .change_formation_prompt_limit(65_536, "the prompt is larger", UtcDateTime::now())
+                .unwrap();
+            store.save(&store_path).unwrap();
+            block.execute(&manual_advance_trigger()).await.unwrap();
+            assert!(agent.invocations().is_empty(), "{recorded_as}: still waiting for a recheck");
+
+            let mut store = CampaignStore::load(&store_path).unwrap();
+            store
+                .recover_campaign("c", &id, &["limit raised".to_string()], UtcDateTime::now())
+                .unwrap();
+            store.save(&store_path).unwrap();
+            let planned = block.execute(&manual_advance_trigger()).await.unwrap();
+            assert_eq!(agent.invocations().len(), 1, "{recorded_as}: {}", planned.summary);
+            assert_eq!(dispatched(&planned).payload["prompt"], "Ship it.");
+        }
     }
 
     /// A stored run summary as large as the one from 2026-10-25: a failed
@@ -5936,7 +5992,11 @@ mod tests {
         let invocations = agent.invocations();
         assert_eq!(invocations.len(), 1, "formation must run: {}", result.summary);
         let prompt = &invocations[0].prompt;
-        assert!(prompt.len() < 32 * 1024, "prompt is {} bytes", prompt.len());
+        assert!(
+            prompt.len() < DEFAULT_FORMATION_PROMPT_BYTES,
+            "prompt is {} bytes",
+            prompt.len()
+        );
         assert!(prompt.contains("fatal: the remote end hung up unexpectedly"));
         assert!(prompt.contains("client_loop: send disconnect: Broken pipe"));
         assert!(prompt.contains("bytes omitted"), "the cut must be visible to formation");

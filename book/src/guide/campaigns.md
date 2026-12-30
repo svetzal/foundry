@@ -395,8 +395,10 @@ hide the stdout line that names the failure. Full results remain in
 `CampaignAdvanceCompleted`, and a failed gate's `logs` field names the files
 that hold its complete output (see
 [Gate output and full logs](iteration-workflow.md#gate-output-and-full-logs)).
-An oversized packet fails before an agent starts. Binding declarations are
-never silently truncated to fit the packet.
+An oversized packet stops before an agent starts, and the campaign records an
+`unmet_precondition` recovery (see
+[Changing the prompt limit](#changing-the-prompt-limit)). Binding declarations
+are never silently truncated to fit the packet.
 
 ### Stage limits and repository scope
 
@@ -408,13 +410,15 @@ Campaign definitions accept these limits. Older definitions use these defaults:
   "budget": {
     "max_cycles": 4,
     "stages": {
-      "formation_prompt_bytes": 32768
+      "formation_prompt_bytes": 65536
     }
   }
 }
 ```
 
-The prompt byte limit must be positive. Campaign formation, execution, and
+The prompt byte limit must be positive. Its default is 65536 (64 KiB). A stored
+campaign keeps the limit it was saved with, also when the default changes. To
+change it, see [Changing the prompt limit](#changing-the-prompt-limit). Campaign formation, execution, and
 review have no clock deadline, including the project's agent timeout. Legacy
 stage time fields are ignored when reading existing definitions. The byte limit
 applies to the rendered Foundry prompt, not provider instructions or files read
@@ -778,6 +782,8 @@ foundry campaign resume parite-phase-2d --add-cycles 1
 foundry campaign decide parite-phase-2d --decision "Keep the current design." --add-cycles 1
 # Replace done evidence whose gate matched harmless code:
 foundry campaign edit parite-phase-2d --done-evidence ./gates.json --reason "The grep matched README text."
+# Allow a larger formation prompt:
+foundry campaign edit parite-phase-2d --formation-prompt-bytes 131072 --reason "The mission lists every endpoint."
 ```
 
 `foundry campaign show <name>` prints the campaign, then its cycles as the
@@ -790,7 +796,8 @@ through the `ListWorkItems` source filter (`campaign:<name>`), the same list
 from traces. A campaign whose cycles predate the typed source, or that never
 advanced, prints `(none recorded)`.
 
-`--json` prints the same data as one object: the campaign's fields,
+`--json` prints the same data as one object: the campaign's fields
+(`formation_prompt_bytes` is the formation prompt limit),
 `open_escalation`, `owner_options` and `cycles` (the ledger records
 `foundry queue --json` would print).
 
@@ -880,7 +887,9 @@ Every rule governing which control is legal from which status lives in exactly
 one place: `foundry_sdk::campaign::transition`. The daemon's gRPC handlers, the
 CLI's `--offline` recovery path, and the `AdvanceCampaign` formation block all
 delegate to the same `Campaign` methods (`pause`, `resume`,
-`record_owner_decision`, `complete`, `cancel`, `check_advanceable`) rather than
+`record_owner_decision`, `amend_done_evidence`,
+`change_formation_prompt_limit`, `complete`, `cancel`, `check_advanceable`)
+rather than
 re-deriving the rules independently — `--offline` differs from the online path
 only in transport and event emission, never in legality. The table below is
 generated from that module's exhaustive state-machine test and is the
@@ -908,9 +917,10 @@ known open question, not a decision this table is asserting is correct.
 the status. It refuses `--add-cycles` there, and refuses a decision whose text
 and owner repeat the campaign's latest decision.
 
-§ On a `staged`, `active` or `paused` campaign, `edit` replaces the done
-evidence and keeps the status. Only an escalated campaign returns to `active`.
-`edit` refuses evidence equal to the current evidence in every status.
+§ On a `staged`, `active` or `paused` campaign, `edit --done-evidence` replaces
+the done evidence and keeps the status. Only an escalated campaign returns to
+`active`. `edit --formation-prompt-bytes` keeps the status in every case, also
+`escalated`. `edit` refuses a value equal to the current one in every status.
 
 A `done` decision made while a required done-evidence gate is red is rewritten
 into an `advance`. The synthesized objective carries the campaign mission and
@@ -1266,6 +1276,44 @@ Online, the daemon then runs the new gates against trunk, the same as `add`
 does, and the command prints their results. `--offline` applies the same
 change without a gate run and says so.
 
+## Changing the prompt limit
+
+Before Foundry asks an agent to plan the next cycle, it compares the size of the
+formation prompt with the campaign's limit, `budget.stages.formation_prompt_bytes`.
+The prompt grows with the mission, the owner decisions and the cycle history. When
+it is over the limit, no agent starts. The campaign records an
+`unmet_precondition` recovery that states the size, the limit and the commands
+below. Waiting does not help, so the [executive](executive.md#blocked-campaigns)
+does not try again by itself. It asks you at once.
+
+Raise the limit, then plan again:
+
+```bash
+foundry campaign edit ort-test-data --formation-prompt-bytes 131072 --reason "The mission lists every endpoint."
+foundry campaign show ort-test-data   # prints the limit and the recovery id
+foundry campaign recover ort-test-data --recovery <id> --evidence "The prompt limit is 131072 bytes now."
+```
+
+`edit` takes `--formation-prompt-bytes` or `--done-evidence`, never both. The
+rules are these:
+
+- The reason must not be empty.
+- The campaign must have an `authorized_by` owner.
+- A completed or cancelled campaign refuses the edit.
+- The limit must be more than zero. There is no upper limit: agents receive the
+  prompt on standard input. A larger prompt uses more tokens in every formation.
+- Foundry refuses the limit that the campaign already has, so a retry after a
+  success records nothing a second time.
+
+Foundry appends the owner decision `Formation prompt limit changed from <old> to
+<new> bytes: <reason>`. Nothing else changes: not the cycle budget, a pending
+recovery, a pending run result or the status. An escalated campaign stays
+escalated, because a larger prompt answers no question. A member of an
+initiative takes the edit too, because the initiative owns only the cycle
+budget. No gate runs. `--offline` applies the same change.
+
+A daemon older than this option refuses the request and changes nothing.
+
 ## External Completion
 
 When production or other owner-reviewed evidence proves the mission shipped
@@ -1405,9 +1453,10 @@ By default, every campaign control command is daemon-authoritative:
   watches the workflow, and then renders the trace from that daemon-owned event.
 - `pause`, `resume`, `decide`, and `complete` render the typed `CampaignDetail`
   returned by their respective RPCs.
-- `edit` sends the replacement done evidence through `EditCampaign`. It renders
-  the returned `CampaignDetail`, then the trunk gate probes. `add` also prints
-  the gate probes that `AddCampaign` returns.
+- `edit` sends the replacement done evidence or the new prompt limit through
+  `EditCampaign`. It renders the returned `CampaignDetail`, then, for done
+  evidence, the trunk gate probes. `add` also prints the gate probes that
+  `AddCampaign` returns.
 
 Without `--offline`, an unreachable daemon is always an error. The CLI does not
 warn and fall back to direct file mutation automatically.
@@ -1424,6 +1473,7 @@ foundry campaign resume parite-phase-2d --add-cycles 1 --offline
 foundry campaign decide parite-phase-2d --decision "Keep the daemon boundary." --offline
 foundry campaign complete parite-phase-2d --reason "Production verification confirms every required outcome shipped." --offline
 foundry campaign edit parite-phase-2d --done-evidence ./gates.json --reason "The grep matched README text." --offline
+foundry campaign edit parite-phase-2d --formation-prompt-bytes 131072 --reason "The mission lists every endpoint." --offline
 ```
 
 The offline path reads or mutates the file directly and cannot emit workflow

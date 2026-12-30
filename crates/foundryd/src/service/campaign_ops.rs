@@ -177,6 +177,7 @@ fn campaign_to_detail(campaign: &foundry_sdk::campaign::Campaign) -> CampaignDet
         cycles_completed: campaign.cycles_completed,
         cycles_landed: campaign.cycles_landed,
         max_cycles: campaign.budget.max_cycles,
+        formation_prompt_bytes: u64::try_from(campaign.budget.stages.formation_prompt_bytes).ok(),
         authorized_by: campaign.authorized_by.clone().unwrap_or_default(),
         agent_provider: campaign.agent_provider.clone().unwrap_or_default(),
         last_run_event_id: campaign.last_run_event_id.clone().unwrap_or_default(),
@@ -390,13 +391,44 @@ pub(super) fn add(
     Ok((detail, target))
 }
 
-/// Replace a campaign's done evidence on its owner's authority, and return
-/// what to probe.
+/// The one thing an `EditCampaign` request changes.
+enum CampaignChange {
+    DoneEvidence(Vec<DoneEvidence>),
+    FormationPromptBytes(usize),
+}
+
+impl CampaignChange {
+    /// Read the change from `request`, which must name exactly one.
+    fn from_request(request: &EditCampaignRequest) -> Result<Self, Status> {
+        let evidence = Some(request.done_evidence_json.as_str()).filter(|json| !json.is_empty());
+        match (evidence, request.formation_prompt_bytes) {
+            (Some(json), None) => {
+                serde_json::from_str(json).map(Self::DoneEvidence).map_err(|source| {
+                    invalid_argument(format!("done evidence JSON is invalid: {source}"))
+                })
+            }
+            (None, Some(bytes)) => {
+                usize::try_from(bytes).map(Self::FormationPromptBytes).map_err(|_| {
+                    invalid_argument(format!("formation_prompt_bytes {bytes} is too large"))
+                })
+            }
+            (Some(_), Some(_)) => Err(invalid_argument(
+                "edit changes either done evidence or formation_prompt_bytes, not both",
+            )),
+            (None, None) => {
+                Err(invalid_argument("edit needs done evidence or formation_prompt_bytes"))
+            }
+        }
+    }
+}
+
+/// Change a campaign's done evidence or formation prompt limit on its owner's
+/// authority, and return what to probe: the new gates, or nothing for a limit.
 ///
-/// The rules live in [`foundry_sdk::campaign::Campaign::amend_done_evidence`].
-/// Replacement evidence a definition could not declare is `INVALID_ARGUMENT`,
-/// as it is for add; every other refusal is `FAILED_PRECONDITION` and saves
-/// nothing. `now` is the time the owner decision records. No event is
+/// The rules live in [`foundry_sdk::campaign::Campaign::amend_done_evidence`]
+/// and [`foundry_sdk::campaign::Campaign::change_formation_prompt_limit`].
+/// A value a definition could not declare is `INVALID_ARGUMENT`, as it is for
+/// add; every other refusal is `FAILED_PRECONDITION` and saves nothing. `now` is the time the owner decision records. No event is
 /// emitted: like `decide`, this is a non-terminal owner action whose
 /// auditable record is the append-only owner decision on the campaign.
 pub(super) fn edit(
@@ -409,8 +441,7 @@ pub(super) fn edit(
     if reason.is_empty() {
         return Err(Status::invalid_argument("reason must be non-empty"));
     }
-    let evidence: Vec<DoneEvidence> = serde_json::from_str(&request.done_evidence_json)
-        .map_err(|source| invalid_argument(format!("done evidence JSON is invalid: {source}")))?;
+    let change = CampaignChange::from_request(&request)?;
     let name = request.name;
 
     let mut guard = lock_store_exclusive(campaigns_path)?;
@@ -418,12 +449,21 @@ pub(super) fn edit(
         .store
         .find_mut(&name)
         .ok_or_else(|| Status::not_found(format!("campaign '{name}' not found")))?;
-    campaign
-        .amend_done_evidence(evidence.clone(), &reason, now)
-        .map_err(|error| match error {
-            TransitionError::InvalidDoneEvidence { .. } => invalid_argument(error.to_string()),
-            other => map_transition_error(&other),
-        })?;
+    let evidence = match change {
+        CampaignChange::DoneEvidence(evidence) => {
+            campaign.amend_done_evidence(evidence.clone(), &reason, now).map(|()| evidence)
+        }
+        CampaignChange::FormationPromptBytes(bytes) => {
+            campaign.change_formation_prompt_limit(bytes, &reason, now).map(|()| Vec::new())
+        }
+    }
+    .map_err(|error| match error {
+        TransitionError::InvalidDoneEvidence { .. }
+        | TransitionError::InvalidFormationPromptLimit { .. } => {
+            invalid_argument(error.to_string())
+        }
+        other => map_transition_error(&other),
+    })?;
     let detail = campaign_to_detail(campaign);
     let project = campaign.project.clone();
     guard.save().map_err(map_save_error)?;

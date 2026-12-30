@@ -130,6 +130,7 @@ pub async fn edit_with<T: DaemonTransport>(
             name: name.to_string(),
             done_evidence_json,
             reason: reason.to_string(),
+            formation_prompt_bytes: None,
         })
         .await
         .map_err(status_to_anyhow)?
@@ -158,6 +159,75 @@ pub async fn edit(
     let output = edit_and_render(store_path, addr, offline, name, file, reason).await?;
     print!("{output}");
     Ok(())
+}
+
+/// Change a campaign's formation prompt limit, recording `reason` as an owner
+/// decision. No gate runs, online or offline.
+pub async fn edit_prompt_limit(
+    store_path: &Path,
+    addr: &str,
+    offline: bool,
+    name: &str,
+    bytes: usize,
+    reason: &str,
+) -> Result<()> {
+    let output = if offline {
+        edit_prompt_limit_offline(store_path, name, bytes, reason)?
+    } else {
+        let hint = format!("edit {name} --formation-prompt-bytes <n> --reason <text>");
+        let mut client = connect_daemon_required(addr, &campaign_offline_hint(&hint)).await?;
+        edit_prompt_limit_with(&mut client, name, bytes, reason).await?
+    };
+    print!("{output}");
+    Ok(())
+}
+
+/// The request that changes a formation prompt limit. It leaves
+/// `done_evidence_json` empty, which a daemon that predates the limit refuses
+/// as invalid JSON.
+fn prompt_limit_request(name: &str, bytes: usize, reason: &str) -> Result<EditCampaignRequest> {
+    Ok(EditCampaignRequest {
+        name: name.to_string(),
+        done_evidence_json: String::new(),
+        reason: reason.to_string(),
+        formation_prompt_bytes: Some(u64::try_from(bytes)?),
+    })
+}
+
+/// Change a campaign's formation prompt limit through the daemon behind
+/// `client`.
+pub async fn edit_prompt_limit_with<T: DaemonTransport>(
+    client: &mut FoundryClient<T>,
+    name: &str,
+    bytes: usize,
+    reason: &str,
+) -> Result<String> {
+    let detail = client
+        .edit_campaign(prompt_limit_request(name, bytes, reason)?)
+        .await
+        .map_err(status_to_anyhow)?
+        .into_inner()
+        .campaign
+        .ok_or_else(|| anyhow::anyhow!("daemon returned no campaign in EditCampaignResponse"))?;
+    Ok(render::campaign::campaign_detail_proto(&detail))
+}
+
+/// Change a campaign's formation prompt limit in the store at `store_path`.
+pub fn edit_prompt_limit_offline(
+    store_path: &Path,
+    name: &str,
+    bytes: usize,
+    reason: &str,
+) -> Result<String> {
+    let mut guard = CampaignStore::lock_exclusive(store_path)?;
+    let campaign = guard
+        .store
+        .find_mut(name)
+        .ok_or_else(|| anyhow::anyhow!("campaign '{name}' not found"))?;
+    campaign.change_formation_prompt_limit(bytes, reason, UtcDateTime::now())?;
+    let rendered = render::campaign::campaign_detail_proto(&detail_to_proto(campaign));
+    guard.save()?;
+    Ok(rendered)
 }
 
 pub async fn list(store_path: &Path, addr: &str, offline: bool) -> Result<()> {
@@ -350,6 +420,7 @@ pub(crate) fn detail_to_proto(campaign: &Campaign) -> crate::proto::CampaignDeta
         cycles_completed: campaign.cycles_completed,
         cycles_landed: campaign.cycles_landed,
         max_cycles: campaign.budget.max_cycles,
+        formation_prompt_bytes: u64::try_from(campaign.budget.stages.formation_prompt_bytes).ok(),
         authorized_by: campaign.authorized_by.clone().unwrap_or_default(),
         agent_provider: campaign.agent_provider.clone().unwrap_or_default(),
         last_run_event_id: campaign.last_run_event_id.clone().unwrap_or_default(),
@@ -1141,6 +1212,15 @@ mod tests {
 
     use super::*;
     use foundry_sdk::registry::{ActionFlags, ProjectEntry, Registry, Stack};
+
+    /// A daemon that predates the prompt limit ignores the new field and
+    /// parses `done_evidence_json`, so what that field holds must not parse.
+    #[test]
+    fn an_older_daemon_refuses_a_prompt_limit_request() {
+        let request = prompt_limit_request("atlas", 65_536, "why").unwrap();
+        assert_eq!(request.formation_prompt_bytes, Some(65_536));
+        assert!(serde_json::from_str::<Vec<DoneEvidence>>(&request.done_evidence_json).is_err());
+    }
 
     fn write_registry(dir: &std::path::Path, project: &str, repo: &Path) -> std::path::PathBuf {
         let registry_path = dir.join("registry.json");

@@ -406,6 +406,34 @@ impl Campaign {
             && self.objective_history.last().is_some_and(|cycle| cycle.outcome.is_none())
     }
 
+    /// Check a rendered formation prompt of `bytes` bytes against this
+    /// campaign's limit.
+    ///
+    /// ```
+    /// # let campaign: foundry_sdk::campaign::Campaign = serde_json::from_value(
+    /// #     serde_json::json!({"name": "atlas", "project": "p", "mission": "ship"}),
+    /// # ).unwrap();
+    /// assert!(campaign.check_formation_prompt(65_536).is_ok());
+    /// let over = campaign.check_formation_prompt(65_537).unwrap_err();
+    /// assert_eq!((over.bytes, over.limit), (65_537, 65_536));
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FormationPromptOverLimit`] when the prompt is larger than
+    /// `budget.stages.formation_prompt_bytes`.
+    pub fn check_formation_prompt(&self, bytes: usize) -> Result<(), FormationPromptOverLimit> {
+        let limit = self.budget.stages.formation_prompt_bytes;
+        if bytes > limit {
+            return Err(FormationPromptOverLimit {
+                campaign: self.name.clone(),
+                bytes,
+                limit,
+            });
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         if self.name.trim().is_empty()
             || self.project.trim().is_empty()
@@ -480,6 +508,12 @@ impl Default for CampaignBudget {
     }
 }
 
+/// The formation prompt limit, in bytes, of a campaign that names none.
+///
+/// A campaign's record keeps the limit it was saved with, so a change here
+/// reaches only definitions that do not set `budget.stages.formation_prompt_bytes`.
+pub const DEFAULT_FORMATION_PROMPT_BYTES: usize = 65_536;
+
 /// Content limits for campaign stages. Legacy clock limits are ignored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -490,7 +524,7 @@ pub struct StageBudget {
 impl Default for StageBudget {
     fn default() -> Self {
         Self {
-            formation_prompt_bytes: 32768,
+            formation_prompt_bytes: DEFAULT_FORMATION_PROMPT_BYTES,
         }
     }
 }
@@ -504,6 +538,52 @@ impl StageBudget {
         Ok(())
     }
 }
+
+/// A rendered formation prompt is over its campaign's limit, so no agent was
+/// asked.
+///
+/// Nothing changes this by waiting: someone has to raise the limit or shorten
+/// what the prompt carries. The message states the size, the limit and the
+/// commands that raise the limit and plan again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormationPromptOverLimit {
+    pub campaign: String,
+    pub bytes: usize,
+    pub limit: usize,
+}
+
+impl FormationPromptOverLimit {
+    /// A limit that fits this prompt and leaves a quarter of its size for
+    /// growth, never less than the default.
+    fn suggested_limit(&self) -> usize {
+        self.bytes
+            .saturating_add(self.bytes / 4)
+            .checked_next_power_of_two()
+            .unwrap_or(usize::MAX)
+            .max(DEFAULT_FORMATION_PROMPT_BYTES)
+    }
+}
+
+impl std::fmt::Display for FormationPromptOverLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            campaign,
+            bytes,
+            limit,
+        } = self;
+        write!(
+            f,
+            "Planning did not start: the planning prompt of campaign '{campaign}' is {bytes} bytes \
+             and its limit is {limit} bytes. Raise the limit with `foundry campaign edit {campaign} \
+             --formation-prompt-bytes {} --reason \"<why>\"`, then plan again with `foundry campaign \
+             recover {campaign} --recovery <id> --evidence \"<what changed>\"`. `foundry campaign \
+             show {campaign}` prints the recovery id.",
+            self.suggested_limit()
+        )
+    }
+}
+
+impl std::error::Error for FormationPromptOverLimit {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -1226,6 +1306,50 @@ mod context_role_tests {
         campaign.budget.stages.formation_prompt_bytes = 0;
         assert!(campaign.validate().is_err());
     }
+    /// The default reaches only a record that names no limit. A stored limit
+    /// is kept exactly, including one equal to the former default of 32768.
+    #[test]
+    fn loading_keeps_a_stored_prompt_limit_and_defaults_only_an_absent_one() {
+        let load = |budget: serde_json::Value| {
+            let text = serde_json::json!({"version": 1, "campaigns": [{
+                "name": "c", "project": "p", "mission": "ship", "budget": budget
+            }]})
+            .to_string();
+            let store = super::CampaignStore::from_json(&text).unwrap();
+            let saved = super::CampaignStore::from_json(&store.to_json().unwrap()).unwrap();
+            saved.campaigns[0].budget.stages.formation_prompt_bytes
+        };
+        for stored in [32_768, 49_152, 65_536] {
+            assert_eq!(
+                load(serde_json::json!({"stages": {"formation_prompt_bytes": stored}})),
+                stored
+            );
+        }
+        assert_eq!(load(serde_json::json!({"max_cycles": 4})), 65_536);
+        assert_eq!(super::DEFAULT_FORMATION_PROMPT_BYTES, 65_536);
+    }
+
+    #[test]
+    fn an_over_limit_prompt_names_its_size_the_limit_and_the_commands_that_fix_it() {
+        let over = |bytes, limit| super::FormationPromptOverLimit {
+            campaign: "ort".into(),
+            bytes,
+            limit,
+        };
+        assert_eq!(
+            over(33_244, 32_768).to_string(),
+            "Planning did not start: the planning prompt of campaign 'ort' is 33244 bytes and its \
+             limit is 32768 bytes. Raise the limit with `foundry campaign edit ort \
+             --formation-prompt-bytes 65536 --reason \"<why>\"`, then plan again with `foundry \
+             campaign recover ort --recovery <id> --evidence \"<what changed>\"`. `foundry campaign \
+             show ort` prints the recovery id."
+        );
+        // The suggestion always fits the prompt, with room to grow.
+        assert_eq!(over(65_537, 65_536).suggested_limit(), 131_072);
+        assert_eq!(over(60_000, 32_768).suggested_limit(), 131_072);
+        assert_eq!(over(usize::MAX, 1).suggested_limit(), usize::MAX);
+    }
+
     #[test]
     fn legacy_clock_limits_are_ignored() {
         let limits: super::StageBudget = serde_json::from_value(serde_json::json!({

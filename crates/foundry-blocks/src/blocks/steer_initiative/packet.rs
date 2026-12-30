@@ -2,7 +2,7 @@ use foundry_sdk::files::FileProbe as _;
 use std::path::{Component, Path, PathBuf};
 
 use crate::gateway::ShellGateway;
-use foundry_sdk::campaign::CampaignStore;
+use foundry_sdk::campaign::{CampaignStore, DEFAULT_FORMATION_PROMPT_BYTES};
 use foundry_sdk::initiative::{
     AuditEvidence, SteeringDecision, SteeringPrecheck, SteeringSnapshot,
 };
@@ -10,7 +10,8 @@ use foundry_sdk::registry::Registry;
 use serde::Deserialize;
 
 pub(super) const PACKET_BYTES: usize = 65_536;
-const STAGE_ACTION_EXAMPLE: &str = r#"{"decision":"stage","campaign":{"name":"new-scoped-campaign","project":"registered initiative project","mission":"specific uncovered work","intent_refs":[],"after":[],"context_paths":[],"writable_repositories":[],"done_evidence":[{"kind":"review","statement":"observable behavior"},{"kind":"gate","command":"repository-local mechanical probe","required":true,"artifacts":["existing repository-relative probe"]}],"budget":{"max_cycles":2,"stages":{"formation_prompt_bytes":32768}},"providers":{"formation":null,"execution":null,"review":null},"agent_provider":null},"member":null}"#;
+/// The `stage` action shown to the agent, before its default limit is filled in.
+const STAGE_ACTION_EXAMPLE: &str = r#"{"decision":"stage","campaign":{"name":"new-scoped-campaign","project":"registered initiative project","mission":"specific uncovered work","intent_refs":[],"after":[],"context_paths":[],"writable_repositories":[],"done_evidence":[{"kind":"review","statement":"observable behavior"},{"kind":"gate","command":"repository-local mechanical probe","required":true,"artifacts":["existing repository-relative probe"]}],"budget":{"max_cycles":2,"stages":{"formation_prompt_bytes":DEFAULT_BYTES}},"providers":{"formation":null,"execution":null,"review":null},"agent_provider":null},"member":null}"#;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -114,6 +115,8 @@ pub(super) fn prompt(
 fn render_prompt(packet: &str) -> String {
     let contract_guidance = super::super::agent_helpers::INITIATIVE_CONTRACT_GUIDANCE;
     let test_design_guidance = super::super::agent_helpers::TEST_DESIGN_GUIDANCE;
+    let stage_example =
+        STAGE_ACTION_EXAMPLE.replace("DEFAULT_BYTES", &DEFAULT_FORMATION_PROMPT_BYTES.to_string());
     let text = format!(
         r#"Choose exactly one next initiative action from current intent and live repository evidence. Take one step, then reassess. You are read-only; do not modify repositories, Foundry state, or Tracker. Foundry has executed integration gates and retained bounded capture evidence in this packet. When integration_skipped is set, Foundry did not integrate this pass, for the reason given, and integration_results predate the current trunks. Inspect the registered repository paths and Foundry-owned brief yourself. All owner decisions are binding. Status notes are observations, not binding instructions; they do not answer questions or authorize scope, budget, or scheduling changes. An explicit requested_member restricts advance to that member, but never overrides audit, budget, dependencies, questions, repository ownership, or terminal state.
 
@@ -136,7 +139,7 @@ ask: {{"decision":"ask","question":"one question","members":["member"]}}
 escalate: {{"decision":"escalate","reason":"reason"}}
 recover: {{"decision":"recover","kind":"capability_unavailable|access_unavailable|environment_unavailable|missing_evidence|unmet_precondition|runner_unavailable","detail":"exact operational prerequisite"}}
 wait: {{"decision":"wait","reason":"what the initiative waits for"}}
-stage: {STAGE_ACTION_EXAMPLE}
+stage: {stage_example}
 done: {{"decision":"done","reviews":[{{"statement":"exact initiative review statement","affirmed":true,"evidence":["checked project-relative path or gate result id"]}}]}}
 Assign a project on advance only to activate an existing intent candidate as a campaign; set dispatch.member only to activate an existing candidate as a task. Stage adds one campaign when uncovered outcome work requires it, and starts no execution. Done requires every required gate to have passed on current trunk identities and every initiative review statement affirmed from checked evidence. A done decision proposes completion for the owner's initiative complete confirmation; it never completes the initiative or closes Tracker itself. If evidence is missing, choose bounded authorized work, stage it, or record typed recovery with the exact prerequisite. If the acceptance criterion itself requires an impossible guarantee or unauthorized scope, ask the owner for an explicit bounded amendment instead; do not stage more work or treat the limitation as satisfied. Use recover for operational prerequisites that need rechecking, never ask the owner merely because a worker or prerequisite has not settled. Recover records no policy, grants no authority and does not rerun itself. Use existing exact finding records for relay. Audits are records {{"intent_ref":"et:interaction:id","classification":"realised|partial|absent|misplaced","project":"registered project","paths":["relative/path"],"explanation":"checked evidence"}}.
 
@@ -357,7 +360,7 @@ mod tests {
             panic!("stage example must parse as staging")
         };
         assert_eq!(campaign.budget.max_cycles, 2);
-        assert_eq!(campaign.budget.stages.formation_prompt_bytes, 32768);
+        assert_eq!(campaign.budget.stages.formation_prompt_bytes, DEFAULT_FORMATION_PROMPT_BYTES);
         assert!(member.is_none());
         let value: serde_json::Value = serde_json::from_str(example).unwrap();
         for field in [

@@ -14,7 +14,9 @@
 
 use crate::time::UtcDateTime;
 
-use super::{Campaign, CampaignStatus, DoneEvidence, DoneEvidenceAmendment, OwnerDecision};
+use super::{
+    Campaign, CampaignStatus, DoneEvidence, DoneEvidenceAmendment, OwnerDecision, StageBudget,
+};
 
 /// Who the daemon's executive says it is when it acts without being asked.
 ///
@@ -97,6 +99,14 @@ pub enum TransitionError {
     /// `edit` named the done evidence the campaign already has. This is how a
     /// retried edit is refused once the first one succeeded.
     UnchangedDoneEvidence { name: String },
+    /// `edit` gave no reason for a new formation prompt limit.
+    BlankEditReason { name: String },
+    /// `edit` named a formation prompt limit that a definition could not
+    /// declare: [`StageBudget::validate`] refuses it.
+    InvalidFormationPromptLimit { name: String, detail: String },
+    /// `edit` named the formation prompt limit the campaign already has. This
+    /// is how a retried edit is refused once the first one succeeded.
+    UnchangedFormationPromptLimit { name: String, bytes: usize },
     /// `complete` was requested while the campaign's project has open trunk
     /// CI follow-ups: its branch's CI is red.
     TrunkCiRed {
@@ -174,6 +184,16 @@ impl std::fmt::Display for TransitionError {
             Self::UnchangedDoneEvidence { name } => {
                 write!(f, "campaign '{name}' already has this done evidence; nothing to apply")
             }
+            Self::BlankEditReason { name } => {
+                write!(f, "editing campaign '{name}' needs a non-empty reason")
+            }
+            Self::InvalidFormationPromptLimit { name, detail } => {
+                write!(f, "campaign '{name}' cannot take this formation prompt limit: {detail}")
+            }
+            Self::UnchangedFormationPromptLimit { name, bytes } => write!(
+                f,
+                "campaign '{name}' already has a formation prompt limit of {bytes} bytes; nothing to apply"
+            ),
             Self::TrunkCiRed { name, follow_ups } => write!(
                 f,
                 "campaign '{name}' cannot complete while its trunk CI is red: open trunk CI \
@@ -481,19 +501,7 @@ impl Campaign {
         reason: &str,
         at: UtcDateTime,
     ) -> Result<(), TransitionError> {
-        let authorized_by =
-            self.authorized_by.clone().ok_or_else(|| TransitionError::Unauthorized {
-                name: self.name.clone(),
-                detail: "edit requires authorized_by",
-            })?;
-        if self.status.is_terminal() {
-            return Err(TransitionError::WrongStatus {
-                name: self.name.clone(),
-                status: self.status,
-                op: "edit",
-                requires: "Staged, Active, Paused or Escalated",
-            });
-        }
+        let authorized_by = self.edit_authority()?;
         let mut candidate = self.clone();
         candidate.done_evidence.clone_from(&replacement);
         candidate.validate().map_err(|error| TransitionError::InvalidDoneEvidence {
@@ -520,6 +528,97 @@ impl Campaign {
             self.open_escalation = None;
         }
         Ok(())
+    }
+
+    /// Change how large a formation prompt may be, on the owner's authority.
+    ///
+    /// The change is appended to `owner_decisions` as `Formation prompt limit
+    /// changed from <old> to <new> bytes: <reason>`. Nothing else changes: the
+    /// status, cycle budget and counts, `open_escalation`, `recovery` and
+    /// `pending_run_result` stay as they are. An escalated campaign therefore
+    /// stays escalated, unlike after [`Self::amend_done_evidence`]: a larger
+    /// prompt answers no question.
+    ///
+    /// An initiative owns its members' cycle budget but not this limit, so a
+    /// member accepts the edit.
+    ///
+    /// ```
+    /// # let mut campaign: foundry_sdk::campaign::Campaign = serde_json::from_value(
+    /// #     serde_json::json!({"name": "atlas", "project": "p", "mission": "ship",
+    /// #                        "authorized_by": "owner"}),
+    /// # ).unwrap();
+    /// let now = "2026-12-29T09:00:00Z".parse().unwrap();
+    /// campaign.change_formation_prompt_limit(131_072, "long mission", now).unwrap();
+    /// assert_eq!(campaign.budget.stages.formation_prompt_bytes, 131_072);
+    /// assert_eq!(
+    ///     campaign.owner_decisions[0].decision,
+    ///     "Formation prompt limit changed from 65536 to 131072 bytes: long mission"
+    /// );
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransitionError`] when the campaign is unauthorized or
+    /// terminal, the reason is blank, or the limit is invalid or unchanged. A
+    /// refusal records nothing.
+    pub fn change_formation_prompt_limit(
+        &mut self,
+        bytes: usize,
+        reason: &str,
+        at: UtcDateTime,
+    ) -> Result<(), TransitionError> {
+        let authorized_by = self.edit_authority()?;
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return Err(TransitionError::BlankEditReason {
+                name: self.name.clone(),
+            });
+        }
+        let stages = StageBudget {
+            formation_prompt_bytes: bytes,
+        };
+        stages
+            .validate()
+            .map_err(|error| TransitionError::InvalidFormationPromptLimit {
+                name: self.name.clone(),
+                detail: error.to_string(),
+            })?;
+        let previous = self.budget.stages.formation_prompt_bytes;
+        if previous == bytes {
+            return Err(TransitionError::UnchangedFormationPromptLimit {
+                name: self.name.clone(),
+                bytes,
+            });
+        }
+        self.budget.stages = stages;
+        self.owner_decisions.push(OwnerDecision {
+            decision: format!(
+                "Formation prompt limit changed from {previous} to {bytes} bytes: {reason}"
+            ),
+            authorized_by,
+            decided_at: at,
+            done_evidence_amendment: None,
+        });
+        Ok(())
+    }
+
+    /// The owner an edit is recorded under, when this campaign takes edits:
+    /// it has an owner and is not completed or cancelled.
+    fn edit_authority(&self) -> Result<String, TransitionError> {
+        let authorized_by =
+            self.authorized_by.clone().ok_or_else(|| TransitionError::Unauthorized {
+                name: self.name.clone(),
+                detail: "edit requires authorized_by",
+            })?;
+        if self.status.is_terminal() {
+            return Err(TransitionError::WrongStatus {
+                name: self.name.clone(),
+                status: self.status,
+                op: "edit",
+                requires: "Staged, Active, Paused or Escalated",
+            });
+        }
+        Ok(authorized_by)
     }
 
     /// Mark an authorized campaign complete outside the formation loop.
@@ -1656,6 +1755,121 @@ mod tests {
             from_event_log: false,
         });
         c
+    }
+
+    /// A campaign with everything a prompt limit edit must leave alone.
+    fn campaign_with_history(status: CampaignStatus) -> Campaign {
+        let mut c = campaign(status, true);
+        c.budget.stages.formation_prompt_bytes = 32_768;
+        c.cycles_completed = 2;
+        c.cycles_landed = 1;
+        c.owner_decisions.push(OwnerDecision {
+            decision: "earlier".to_string(),
+            authorized_by: "owner".to_string(),
+            decided_at: at(),
+            done_evidence_amendment: None,
+        });
+        c.open_escalation = escalated_with_record().open_escalation;
+        c.recovery = Some(crate::recovery::RecoveryState {
+            id: "r1".to_string(),
+            kind: crate::recovery::RecoveryKind::RunnerUnavailable,
+            detail: "formation prompt is 33244 bytes".to_string(),
+            recorded_at: at(),
+            resolution: None,
+        });
+        c.pending_run_result = Some(landed_run_result());
+        c
+    }
+
+    /// Every live status takes a new prompt limit and keeps its status, an
+    /// escalated one included. Only the limit and one appended owner decision
+    /// change.
+    #[test]
+    fn prompt_limit_table() {
+        for status in ALL_STATUSES {
+            let mut c = campaign_with_history(status);
+            let mut expected = serde_json::to_value(&c).unwrap();
+            let later = at() + crate::time::SignedDuration::from_hours(1);
+            let result = c.change_formation_prompt_limit(65_536, "  prompt is 33244 bytes ", later);
+            if status.is_terminal() {
+                assert_eq!(
+                    result,
+                    Err(TransitionError::WrongStatus {
+                        name: "c".to_string(),
+                        status,
+                        op: "edit",
+                        requires: "Staged, Active, Paused or Escalated",
+                    })
+                );
+            } else {
+                assert_eq!(result, Ok(()), "{status}");
+                expected["budget"]["stages"]["formation_prompt_bytes"] = 65_536.into();
+                let decision = OwnerDecision {
+                    decision:
+                        "Formation prompt limit changed from 32768 to 65536 bytes: prompt is \
+                               33244 bytes"
+                            .to_string(),
+                    authorized_by: "owner".to_string(),
+                    decided_at: later,
+                    done_evidence_amendment: None,
+                };
+                expected["owner_decisions"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(serde_json::to_value(decision).unwrap());
+            }
+            assert_eq!(serde_json::to_value(&c).unwrap(), expected, "{status}");
+        }
+    }
+
+    /// The initiative owns the cycle budget only, so a member takes the edit.
+    #[test]
+    fn an_initiative_member_takes_a_prompt_limit() {
+        let mut c = campaign(CampaignStatus::Active, true);
+        c.initiative = Some("big".to_string());
+        c.change_formation_prompt_limit(131_072, "why", at()).unwrap();
+        assert_eq!(c.budget.stages.formation_prompt_bytes, 131_072);
+    }
+
+    #[test]
+    fn prompt_limit_refusals_change_nothing() {
+        let refused = |mut c: Campaign, bytes: usize, reason: &str| {
+            let before = serde_json::to_value(&c).unwrap();
+            let error = c.change_formation_prompt_limit(bytes, reason, at()).unwrap_err();
+            assert_eq!(serde_json::to_value(&c).unwrap(), before, "{error}");
+            error
+        };
+        let live = || campaign_with_history(CampaignStatus::Active);
+        let name = || "c".to_string();
+        assert_eq!(
+            refused(campaign(CampaignStatus::Active, false), 131_072, "why"),
+            TransitionError::Unauthorized {
+                name: name(),
+                detail: "edit requires authorized_by",
+            }
+        );
+        assert_eq!(
+            refused(live(), 65_536, " \n"),
+            TransitionError::BlankEditReason { name: name() }
+        );
+        assert!(matches!(
+            refused(live(), 0, "why"),
+            TransitionError::InvalidFormationPromptLimit { .. }
+        ));
+        assert_eq!(
+            refused(live(), 32_768, "why"),
+            TransitionError::UnchangedFormationPromptLimit {
+                name: name(),
+                bytes: 32_768,
+            }
+        );
+
+        let mut retried = live();
+        retried.change_formation_prompt_limit(65_536, "why", at()).unwrap();
+        assert!(matches!(
+            refused(retried, 65_536, "why"),
+            TransitionError::UnchangedFormationPromptLimit { bytes: 65_536, .. }
+        ));
     }
 
     /// The record describes the question the owner has not answered yet, so

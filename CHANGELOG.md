@@ -7,8 +7,26 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.72.0] - 2026-12-29
+
+### Added
+
+- `foundry campaign edit <name> --formation-prompt-bytes <n> --reason "<text>"`
+  changes how large a campaign's formation prompt may be, online or with
+  `--offline`. It is recorded as an owner decision and changes nothing else.
+  `campaign show` prints the limit; `--json` has it as `formation_prompt_bytes`.
+
+### Fixed
+
+- A formation prompt over the campaign's limit records an `unmet_precondition`
+  recovery instead of `runner_unavailable`. The executive asks the owner at once
+  instead of trying again, and the recovery states the size, the limit and the
+  commands that fix it.
+
 ### Changed
 
+- The default formation prompt limit is 64 KiB, up from 32 KiB. Stored campaigns
+  keep the limit they were saved with.
 - Tests of the build suite that started processes, opened sockets or used
   real directories now run in memory: every CLI command against the real
   service in process, and task landing, disposal and reconciliation against

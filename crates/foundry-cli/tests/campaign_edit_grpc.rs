@@ -7,7 +7,10 @@ mod support;
 
 use std::sync::Arc;
 
-use foundry_cli::campaign_commands::{add_with, edit_with};
+use foundry_cli::campaign_commands::{
+    ShowPaths, add_with, edit_prompt_limit_offline, edit_prompt_limit_with, edit_with,
+    show_offline, show_with,
+};
 use foundry_sdk::campaign::CampaignStatus;
 use foundry_sdk::gateway::fakes::FakeShellGateway;
 use foundry_sdk::registry::{ActionFlags, ProjectEntry, Registry, Stack};
@@ -121,4 +124,61 @@ async fn edit_of_an_unknown_campaign_reports_not_found() {
     .await
     .expect_err("unknown campaign");
     assert!(error.to_string().contains("campaign 'missing' not found"), "{error}");
+}
+
+/// Online and offline apply the same rule, and `show` prints the new limit
+/// from either.
+#[tokio::test]
+async fn a_prompt_limit_changes_and_shows_alike_online_and_offline() {
+    let shell = FakeShellGateway::success();
+    let mut daemon = daemon_with_gates(shell.clone());
+    let definition = serde_json::json!({
+        "name": "atlas",
+        "project": "test-project",
+        "mission": "Ship it",
+        "authorized_by": "owner",
+        "done_evidence": [{"kind": "review", "statement": "shipped"}]
+    });
+    add_with(&mut daemon.client, definition.to_string()).await.expect("add");
+
+    let edited = edit_prompt_limit_with(&mut daemon.client, "atlas", 131_072, "long mission")
+        .await
+        .expect("edit succeeds");
+    let line = "Formation prompt limit: 131072 bytes\n";
+    assert!(edited.contains(line), "{edited}");
+    assert!(edited.contains("changed from 65536 to 131072 bytes: long mission"), "{edited}");
+    assert!(!edited.contains("Done gates"), "{edited}");
+    assert!(shell.invocations().is_empty());
+    assert!(show_with(&mut daemon.client, "atlas", false).await.unwrap().contains(line));
+    let shown = show_with(&mut daemon.client, "atlas", true).await.unwrap();
+    let shown: serde_json::Value = serde_json::from_str(&shown).unwrap();
+    assert_eq!(shown["formation_prompt_bytes"], 131_072);
+    let error = edit_prompt_limit_with(&mut daemon.client, "atlas", 131_072, "long mission")
+        .await
+        .expect_err("a retry is refused");
+    assert!(error.to_string().contains("nothing to apply"), "{error}");
+
+    let home = foundry_sdk::test_support::MemoryDir::new();
+    let path = home.path().join("campaigns.json");
+    daemon.campaigns().save(&path).unwrap();
+    let edited = edit_prompt_limit_offline(&path, "atlas", 262_144, "longer").expect("offline");
+    assert!(edited.contains("changed from 131072 to 262144 bytes: longer"), "{edited}");
+    let before = foundry_sdk::files::read(&path).unwrap();
+    for (bytes, reason, message) in [
+        (262_144, "longer", "nothing to apply"),
+        (0, "why", "greater than zero"),
+        (65_536, " ", "non-empty reason"),
+    ] {
+        let error = edit_prompt_limit_offline(&path, "atlas", bytes, reason).unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
+    }
+    assert_eq!(foundry_sdk::files::read(&path).unwrap(), before, "a refusal saves nothing");
+    let paths = ShowPaths {
+        campaigns: &path,
+        work_items: &home.path().join("work-items.json"),
+        events_dir: &home.path().join("events"),
+    };
+    let shown = show_offline(paths, "atlas", true).unwrap();
+    let shown: serde_json::Value = serde_json::from_str(&shown).unwrap();
+    assert_eq!(shown["formation_prompt_bytes"], 262_144);
 }

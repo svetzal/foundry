@@ -161,6 +161,34 @@ async fn an_unmet_condition_is_asked_about_at_once_and_again_after_a_failed_try(
     assert_eq!(advances(&service).len(), 1);
 }
 
+/// Waiting never shortens a prompt, so there is no recheck: the owner is asked
+/// at once, in words that say what to run.
+#[tokio::test(start_paused = true)]
+async fn an_over_limit_prompt_is_asked_about_at_once_and_never_retried() {
+    let home = foundry_sdk::test_support::MemoryDir::new();
+    let service = open(home.path());
+    let detail = foundry_sdk::campaign::FormationPromptOverLimit {
+        campaign: "ship".into(),
+        bytes: 33_244,
+        limit: 32_768,
+    }
+    .to_string();
+    write_ledger(&service.work_items_path, vec![landed("wi_formation", 10)]);
+    let state = recovery("r1", RecoveryKind::UnmetPrecondition, &detail, 50);
+    save(&service, vec![blocked(state)]);
+
+    pass(&service).await;
+    pass(&open(home.path())).await;
+
+    assert_eq!(advances(&service).len(), 0, "long past every recheck wait");
+    let asked = only(&service).await;
+    assert_eq!(asked.state, "needs_attention");
+    assert!(asked.updates.iter().all(|update| !update.detail.contains("pass by itself")));
+    let question = asked.question.unwrap();
+    assert_eq!(question.text, "Is what blocks the campaign ship fixed?");
+    assert_eq!(question.background, detail, "the owner reads every word");
+}
+
 #[test]
 fn a_recheck_waits_a_quarter_of_an_hour_and_then_an_hour_unless_the_owner_asked() {
     let need = |state| Need::Recover {

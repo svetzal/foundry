@@ -135,6 +135,16 @@ fn edit(name: &str, evidence: &str, reason: &str) -> EditCampaignRequest {
         name: name.to_string(),
         done_evidence_json: evidence.to_string(),
         reason: reason.to_string(),
+        formation_prompt_bytes: None,
+    }
+}
+
+fn prompt_limit(name: &str, bytes: u64, reason: &str) -> EditCampaignRequest {
+    EditCampaignRequest {
+        name: name.to_string(),
+        done_evidence_json: String::new(),
+        reason: reason.to_string(),
+        formation_prompt_bytes: Some(bytes),
     }
 }
 
@@ -342,4 +352,119 @@ async fn edit_of_an_unregistered_project_applies_and_reports_the_probe_was_not_r
         response.gate_probe_error
     );
     assert!(daemon.shell.invocations().is_empty());
+}
+
+/// The production case: a campaign blocked by its prompt limit, recorded by an
+/// older build as `runner_unavailable`. The owner raises the limit, which
+/// leaves the recovery pending, and the recovery then dispatches planning.
+#[tokio::test]
+async fn a_raised_prompt_limit_keeps_the_recovery_until_recover_dispatches_planning() {
+    let mut blocked = campaign("ort", "active", true);
+    blocked.budget.max_cycles = 5;
+    blocked.budget.stages.formation_prompt_bytes = 32_768;
+    blocked.recovery = Some(foundry_sdk::recovery::RecoveryState {
+        id: "r1".into(),
+        kind: foundry_sdk::recovery::RecoveryKind::RunnerUnavailable,
+        detail: "formation prompt is 33244 bytes, above its 32768 byte stage budget".into(),
+        recorded_at: "2026-12-29T09:00:00Z".parse().unwrap(),
+        resolution: None,
+    });
+    let daemon = start(
+        registry_with_project(foundry_sdk::test_support::MemoryDir::new().path()),
+        vec![blocked],
+        FakeShellGateway::success(),
+    );
+    let mut client = in_process::connect(daemon.addr.clone());
+
+    let response = client
+        .edit_campaign(prompt_limit("ort", 65_536, "the prompt is 33244 bytes"))
+        .await
+        .expect("edit succeeds")
+        .into_inner();
+
+    assert!(response.gate_probes.is_empty() && response.gate_probe_error.is_none());
+    assert!(daemon.shell.invocations().is_empty(), "a limit has no gate to probe");
+    let detail = response.campaign.expect("detail");
+    assert_eq!(detail.formation_prompt_bytes, Some(65_536));
+    assert_eq!(
+        detail.owner_decisions.last().expect("owner decision").decision,
+        "Formation prompt limit changed from 32768 to 65536 bytes: the prompt is 33244 bytes"
+    );
+    let recovery = detail.recovery.expect("recovery");
+    assert_eq!((recovery.id.as_str(), recovery.resolution.is_none()), ("r1", true));
+
+    let rechecked = client
+        .recover_campaign(foundryd::proto::RecoverRequest {
+            name: "ort".into(),
+            recovery_id: "r1".into(),
+            evidence: vec!["The prompt limit is 65536 bytes now.".into()],
+        })
+        .await
+        .expect("recover succeeds")
+        .into_inner();
+    assert_ne!(rechecked.event_id, "", "planning is dispatched");
+    assert_eq!(rechecked.waiting_reason, "");
+}
+
+/// A larger prompt answers no question, so an escalated campaign stays
+/// escalated. Every refusal saves nothing.
+#[tokio::test]
+async fn a_prompt_limit_never_reactivates_and_its_refusals_change_nothing() {
+    let daemon = start(
+        registry_with_project(foundry_sdk::test_support::MemoryDir::new().path()),
+        vec![
+            campaign("escalated", "escalated", true),
+            campaign("unowned", "active", false),
+            campaign("completed", "completed", true),
+        ],
+        FakeShellGateway::success(),
+    );
+    let mut client = in_process::connect(daemon.addr.clone());
+    let detail = client
+        .edit_campaign(prompt_limit("escalated", 131_072, "long mission"))
+        .await
+        .expect("edit succeeds")
+        .into_inner()
+        .campaign
+        .expect("detail");
+    assert_eq!(detail.status, "escalated");
+    assert!(detail.open_escalation.is_some());
+
+    let before = foundry_sdk::files::read(daemon.campaigns.path()).expect("read store");
+    let both = EditCampaignRequest {
+        done_evidence_json: REPLACEMENT.to_string(),
+        ..prompt_limit("escalated", 65_536, "why")
+    };
+    for (request, code, message) in [
+        (both, Code::InvalidArgument, "not both"),
+        (
+            edit("escalated", "", "why"),
+            Code::InvalidArgument,
+            "edit needs done evidence or",
+        ),
+        (prompt_limit("escalated", 65_536, " "), Code::InvalidArgument, "reason must be"),
+        (prompt_limit("escalated", 0, "why"), Code::InvalidArgument, "greater than zero"),
+        (
+            prompt_limit("escalated", 131_072, "long mission"),
+            Code::FailedPrecondition,
+            "already has a formation prompt limit of 131072 bytes",
+        ),
+        (
+            prompt_limit("unowned", 131_072, "why"),
+            Code::FailedPrecondition,
+            "edit requires authorized_by",
+        ),
+        (
+            prompt_limit("completed", 131_072, "why"),
+            Code::FailedPrecondition,
+            "edit requires Staged, Active, Paused or Escalated",
+        ),
+        (prompt_limit("missing", 131_072, "why"), Code::NotFound, "not found"),
+    ] {
+        let label = format!("{request:?}");
+        let err = client.edit_campaign(request).await.expect_err("edit is refused");
+        assert_eq!(err.code(), code, "{label}: {}", err.message());
+        assert!(err.message().contains(message), "{label}: {}", err.message());
+    }
+    assert_eq!(foundry_sdk::files::read(daemon.campaigns.path()).expect("read store"), before);
 }
