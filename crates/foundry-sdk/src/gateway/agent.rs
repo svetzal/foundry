@@ -989,6 +989,16 @@ impl AgentOutcome {
 /// Abstracts over AI agent runtimes so that blocks can be tested without
 /// invoking real agent processes.
 pub trait AgentGateway: Send + Sync {
+    /// One read-only executive assessment. The handle belongs to one investigation.
+    /// Stateless gateways receive the same complete evidence on every turn.
+    fn assess<'a>(
+        &'a self,
+        request: &'a AgentRequest,
+        _conversation: &'a mut Option<String>,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<AgentResponse>> + Send + 'a>> {
+        self.invoke(request)
+    }
+
     fn invoke<'a>(
         &'a self,
         request: &'a AgentRequest,

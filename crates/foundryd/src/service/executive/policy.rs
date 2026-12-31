@@ -7,6 +7,8 @@ use tonic::Status;
 #[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct ExecutivePolicy {
+    /// Provider for new investigations. Existing cases keep their provider.
+    pub assessment_provider: foundry_sdk::gateway::AgentProvider,
     /// Repair work and decide escalations under standing authority.
     pub self_heal: bool,
     pub self_heal_excluded_projects: Vec<String>,
@@ -22,6 +24,7 @@ pub(super) struct ExecutivePolicy {
 impl Default for ExecutivePolicy {
     fn default() -> Self {
         Self {
+            assessment_provider: foundry_sdk::gateway::AgentProvider::Codex,
             self_heal: true,
             self_heal_excluded_projects: Vec::new(),
             max_active_repairs: 2,

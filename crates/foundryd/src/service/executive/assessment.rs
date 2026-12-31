@@ -26,14 +26,14 @@ struct Assessment {
 
 impl Assessment {
     async fn request(
-        record: &Record,
+        record: &mut Record,
         facts: &Value,
         agent: &dyn AgentGateway,
         request: &mut AgentRequest,
         action_review: Option<&str>,
     ) -> Result<Self, Status> {
         request.prompt = format!(
-            "{GUIDANCE}\nInstruction and recorded history: {}\nCurrent daemon evidence: {facts}",
+            "{GUIDANCE}\nThis snapshot supersedes earlier evidence. Only recorded actions happened.\nInstruction and recorded history: {}\nCurrent daemon evidence: {facts}",
             json!({"investigation":record.view,"provider_probe":record.probe})
         );
         if let Some(finding) = action_review {
@@ -43,12 +43,14 @@ impl Assessment {
                 "\nYour previous assessment was {finding}. The operator selected a delegated work type. If the requested work can proceed, choose dispatch. If matching work is already running or landed, watch its exact scoped item. If blocked, identify the specific missing prerequisite with attention. A report alone cannot complete a work request."
             );
         }
-        let response =
-            agent.invoke(request).await.map_err(|e| Status::unavailable(e.to_string()))?;
+        let response = agent
+            .assess(request, &mut record.conversation_id)
+            .await
+            .map_err(|e| Status::unavailable(e.to_string()))?;
         if !response.success {
             return Err(Status::unavailable(
                 failure_detail(&response.stderr)
-                    .unwrap_or_else(|| format!("Codex exited {}", response.exit_code)),
+                    .unwrap_or_else(|| format!("Executive provider exited {}", response.exit_code)),
             ));
         }
         Self::parse(&response.stdout)
@@ -62,10 +64,10 @@ impl Assessment {
             .unwrap_or(raw)
             .trim();
         let assessment: Assessment = serde_json::from_str(raw).map_err(|e| {
-            Status::unavailable(format!("Codex returned an unreadable assessment: {e}"))
+            Status::unavailable(format!("Executive returned an unreadable assessment: {e}"))
         })?;
         if assessment.detail.trim().is_empty() {
-            return Err(Status::unavailable("Codex returned an empty finding"));
+            return Err(Status::unavailable("Executive returned an empty finding"));
         }
         Ok(assessment)
     }
@@ -165,6 +167,7 @@ impl FoundryService {
     ) -> Result<(), Status> {
         let facts = self.executive_evidence(&record.view.project).await?;
         let mut request = self.executive_request(&record.view.id).await?;
+        request.provider = record.assessment_provider;
         let mut action_review = None;
         loop {
             let assessment =
@@ -178,6 +181,7 @@ impl FoundryService {
                         && record.view.target_id.is_empty() =>
                 {
                     if action_review.is_none() {
+                        self.persist_executive(record).await?;
                         action_review = Some(detail);
                         continue;
                     }
@@ -225,6 +229,11 @@ impl FoundryService {
                         "investigating",
                         format!("Checking {provider} on the daemon host. {detail}"),
                     );
+                    // Reserve the one probe before invoking it. After a crash we cannot
+                    // infer whether the provider received it or what it returned.
+                    record.probe = Some(format!(
+                        "{provider} probe reserved. No result recorded. Do not repeat it or infer an outcome."
+                    ));
                     self.persist_executive(record).await?;
                     let result = self.provider_probe(provider, agent, &request).await;
                     record.probe = Some(result.clone());
@@ -250,6 +259,7 @@ impl FoundryService {
     ) -> String {
         let result = if provider == "codex" {
             let mut probe = request.clone();
+            probe.provider = Some(AgentProvider::Codex);
             probe.prompt = "Reply with exactly OK.".into();
             probe.requires_json = false;
             agent.invoke(&probe).await.map(|r| (r.success, r.stdout, r.stderr))

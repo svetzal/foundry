@@ -284,13 +284,126 @@ fn bounded_audit_prompt(prompt: &str) -> String {
     format!("{prompt}\n\n{AUDIT_POLICY}\n\n{EVIDENCE_POLICY}")
 }
 
+fn assessment_invocation(
+    provider: AgentProvider,
+    handle: Option<&str>,
+    request: &AgentRequest,
+    model: &str,
+    effort: &str,
+    id: &str,
+    logs: &Path,
+) -> Result<Invocation> {
+    if let Some(saved) = handle {
+        Uuid::parse_str(saved)?;
+    }
+    match provider {
+        AgentProvider::Codex => {
+            let mut inv =
+                super::codex::CodexAdapter.build_invocation(request, model, effort, id, logs)?;
+            inv.args.retain(|arg| arg != "--ephemeral");
+            if let Some(saved) = handle {
+                let end = inv.args.len() - 1;
+                inv.args.splice(end..end, ["resume".into(), saved.into()]);
+            }
+            Ok(inv)
+        }
+        AgentProvider::Claude => {
+            let args = [
+                "-p",
+                "--verbose",
+                "--output-format",
+                "stream-json",
+                "--model",
+                model,
+                "--effort",
+                effort,
+                "--tools",
+                "",
+                "--strict-mcp-config",
+                "--mcp-config",
+                r#"{"mcpServers":{}}"#,
+                "--setting-sources",
+                "",
+                "--disable-slash-commands",
+                "--permission-mode",
+                "dontAsk",
+                if handle.is_some() {
+                    "--resume"
+                } else {
+                    "--session-id"
+                },
+                handle.unwrap_or(id),
+            ];
+            Ok(Invocation {
+                args: args.into_iter().map(str::to_owned).collect(),
+                env: vec![("CLAUDECODE".into(), String::new())],
+                stdin: Some(request.prompt.as_bytes().to_vec()),
+                last_message_path: None,
+                _run_files: None,
+            })
+        }
+    }
+}
+
+fn remember_conversation(
+    provider: AgentProvider,
+    handle: &mut Option<String>,
+    result: &AgentStreamOutcome,
+) {
+    if !result.success {
+        let missing = |line: &str| {
+            line.contains("No conversation found with session ID")
+                || line.contains("no rollout found for thread id")
+                || line.contains("No session found with ID")
+        };
+        if missing(&result.stderr) || result.lines.iter().any(|line| missing(&line.raw)) {
+            *handle = None;
+        }
+        return;
+    }
+    let (kind, key) = match provider {
+        AgentProvider::Codex => ("thread.started", "thread_id"),
+        AgentProvider::Claude => ("result", "session_id"),
+    };
+    for line in &result.lines {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line.raw)
+            && value["type"] == kind
+            && let Some(id) = value[key].as_str()
+            && Uuid::parse_str(id).is_ok()
+        {
+            *handle = Some(id.to_owned());
+            return;
+        }
+    }
+}
+
 impl<A: CliAgentAdapter + Send + Sync + 'static> AgentGateway for CliAgentGateway<A> {
     fn invoke<'a>(
         &'a self,
         request: &'a AgentRequest,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<AgentResponse>> + Send + 'a>> {
+        self.run_turn(request, None)
+    }
+    fn assess<'a>(
+        &'a self,
+        request: &'a AgentRequest,
+        conversation: &'a mut Option<String>,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<AgentResponse>> + Send + 'a>> {
+        self.run_turn(request, Some(conversation))
+    }
+}
+
+impl<A: CliAgentAdapter + Send + Sync + 'static> CliAgentGateway<A> {
+    fn run_turn<'a>(
+        &'a self,
+        request: &'a AgentRequest,
+        conversation: Option<&'a mut Option<String>>,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<AgentResponse>> + Send + 'a>> {
         Box::pin(async move {
             let mut bounded_request = request.clone();
+            if conversation.is_some() {
+                bounded_request.requires_json = false;
+            }
             bounded_request.prompt = bounded_audit_prompt(&request.prompt);
             let request = &bounded_request;
             if request.env.iter().any(|(k, _)| k == "FOUNDRY_WRITABLE_ROOT")
@@ -306,16 +419,36 @@ impl<A: CliAgentAdapter + Send + Sync + 'static> AgentGateway for CliAgentGatewa
             let effective_effort = self.models.effective_effort(request.tier, request.effort);
             let effort = self.models.effort_token(effective_effort, provider);
 
-            let inv = with_request_environment(
+            let invocation = if let Some(handle) = &conversation {
+                anyhow::ensure!(
+                    request.access == super::AgentAccess::ReadOnly
+                        && request.provider == Some(provider)
+                        && request
+                            .env
+                            .iter()
+                            .any(|(k, v)| k == "FOUNDRY_AGENT_STAGE" && v == "executive"),
+                    "invalid executive assessment"
+                );
+                // Only the executive parses this verdict. Never launch a separate JSON repair turn.
+                assessment_invocation(
+                    provider,
+                    handle.as_deref(),
+                    request,
+                    &model,
+                    &effort,
+                    &session_id,
+                    &self.session_log_dir,
+                )?
+            } else {
                 self.adapter.build_invocation(
                     request,
                     &model,
                     &effort,
                     &session_id,
                     &self.session_log_dir,
-                )?,
-                request,
-            );
+                )?
+            };
+            let inv = with_request_environment(invocation, request);
             let arg_refs: Vec<&str> = inv.args.iter().map(String::as_str).collect();
             let env_opt = (!inv.env.is_empty()).then_some(inv.env.as_slice());
 
@@ -342,6 +475,9 @@ impl<A: CliAgentAdapter + Send + Sync + 'static> AgentGateway for CliAgentGatewa
                 })
                 .await;
 
+            if let (Some(handle), Ok(result)) = (conversation, &outcome) {
+                remember_conversation(provider, handle, result);
+            }
             let run = self.settle(outcome, &session_id, provider, &log_path, &inv, request).await;
 
             emit_session_ended(

@@ -53,6 +53,10 @@ campaign or through the queue CLI completes the question too.
 `self_heal_excluded_projects` and `max_active_repairs`. A file that cannot be
 read stops every action the executive would take on its own.
 
+Set `assessment_provider` to `codex` (default) or `claude` in that file.
+Each investigation keeps its original provider and resumes its conversation
+when another assessment is due, including after a daemon restart.
+
 The Executive page also queues an operator instruction with a stable request ID.
 Retries return its original receipt. An operator can authorize one task, a
 campaign with two cycles, or an initiative with a shared two-cycle budget. An

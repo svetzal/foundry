@@ -416,3 +416,63 @@ async fn pending_decision_reaches_the_assessor_after_newer_work_lands() {
 }
 
 mod healing;
+
+/// Interrupt the daemon after the diagnostic reservation, before the CLI replies.
+struct InterruptedProbe(tokio::sync::Notify);
+
+impl AgentGateway for InterruptedProbe {
+    fn invoke<'a>(
+        &'a self,
+        request: &'a foundry_sdk::gateway::AgentRequest,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = anyhow::Result<AgentResponse>> + Send + 'a>,
+    > {
+        assert_eq!(request.provider, Some(foundry_sdk::gateway::AgentProvider::Codex));
+        self.0.notify_one();
+        Box::pin(std::future::pending())
+    }
+
+    fn assess<'a>(
+        &'a self,
+        request: &'a foundry_sdk::gateway::AgentRequest,
+        id: &'a mut Option<String>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = anyhow::Result<AgentResponse>> + Send + 'a>,
+    > {
+        assert_eq!(request.provider, Some(foundry_sdk::gateway::AgentProvider::Claude));
+        Box::pin(async move {
+            if let Some(saved) = id {
+                assert_eq!(saved, "case-session");
+                assert!(request.prompt.contains("No result recorded"));
+                Ok(assessment("report", "", "The diagnostic outcome is unknown."))
+            } else {
+                *id = Some("case-session".into());
+                Ok(assessment("probe", "codex", "Check Codex"))
+            }
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn restarted_investigation_keeps_provider_and_session_without_repeating_a_probe() {
+    let home = foundry_sdk::test_support::MemoryDir::new();
+    set_policy(home.path(), r#"{"assessment_provider":"claude"}"#);
+    let service = scoped_service(home.path());
+    service.submit_instruction(request("investigate")).await.unwrap();
+    let agent = InterruptedProbe(tokio::sync::Notify::new());
+    tokio::select! {
+        result=service.executive_pass(&agent)=>panic!("expected an interrupted probe: {result:?}"),
+        ()=agent.0.notified()=>{}
+    }
+    drop(service);
+    set_policy(home.path(), r#"{"assessment_provider":"codex"}"#);
+    let restored = scoped_service(home.path());
+    tokio::select! {
+        result=restored.executive_pass(&agent)=>result.unwrap(),
+        ()=agent.0.notified()=>panic!("repeated the diagnostic"),
+    }
+    let views = restored.executive.list().await.unwrap();
+    assert_eq!(views.len(), 1);
+    assert_eq!(views[0].state, "completed");
+    assert!(views[0].updates.last().unwrap().detail.contains("unknown"));
+}

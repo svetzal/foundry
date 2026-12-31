@@ -54,6 +54,14 @@ macro_rules! cli_agent_gateway {
         }
 
         impl AgentGateway for $name {
+            fn assess<'a>(
+                &'a self,
+                request: &'a AgentRequest,
+                conversation: &'a mut Option<String>,
+            ) -> Pin<Box<dyn std::future::Future<Output = Result<AgentResponse>> + Send + 'a>> {
+                self.0.assess(request, conversation)
+            }
+
             fn invoke<'a>(
                 &'a self,
                 request: &'a AgentRequest,

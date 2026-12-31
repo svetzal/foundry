@@ -115,10 +115,29 @@ impl AgentGateway for RoutingAgentGateway {
         &'a self,
         request: &'a AgentRequest,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<AgentResponse>> + Send + 'a>> {
+        self.run_turn(request, None)
+    }
+    fn assess<'a>(
+        &'a self,
+        request: &'a AgentRequest,
+        conversation: &'a mut Option<String>,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<AgentResponse>> + Send + 'a>> {
+        self.run_turn(request, Some(conversation))
+    }
+}
+
+impl RoutingAgentGateway {
+    fn run_turn<'a>(
+        &'a self,
+        request: &'a AgentRequest,
+        conversation: Option<&'a mut Option<String>>,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<AgentResponse>> + Send + 'a>> {
         let requested = self.resolve(request);
         // Fall back to the default backend if the requested one isn't registered.
         let (provider, gateway) = if let Some(g) = self.gateways.get(&requested) {
             (requested, Some(Arc::clone(g)))
+        } else if conversation.is_some() {
+            return Box::pin(async move { Err(anyhow!("missing executive provider {requested}")) });
         } else {
             tracing::warn!(
                 requested = %requested,
@@ -154,7 +173,10 @@ impl AgentGateway for RoutingAgentGateway {
                     }
 
                     tracing::debug!(provider = %provider, project = %request.project, "routing agent invocation");
-                    let response = gateway.invoke(request).await?;
+                    let response = match conversation {
+                        Some(handle) => gateway.assess(request, handle).await?,
+                        None => gateway.invoke(request).await?,
+                    };
                     if let Some(ref failure) = response.failure {
                         self.open_breaker(provider, failure, Instant::now());
                     }
@@ -434,5 +456,63 @@ mod tests {
             Some(AgentFailureKind::AccountLimit),
             "open_breaker must record through a poisoned lock, not silently no-op"
         );
+    }
+
+    #[tokio::test]
+    async fn assessment_never_falls_back_to_another_account() {
+        let claude = FakeAgentGateway::success_with("wrong account");
+        let router = router_over(claude.clone());
+        let request = request_with(Some(AgentProvider::Codex));
+        assert!(router.assess(&request, &mut None).await.is_err());
+        assert!(claude.invocations().is_empty());
+    }
+
+    struct FailedTurn(&'static str);
+    impl crate::agent_stream::AgentStreamRunner for FailedTurn {
+        fn run<'a>(
+            &'a self,
+            _: crate::agent_stream::StreamRun<'a>,
+        ) -> Pin<
+            Box<
+                dyn std::future::Future<Output = Result<crate::agent_stream::AgentStreamOutcome>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                Ok(crate::agent_stream::AgentStreamOutcome {
+                    exit_code: 1,
+                    success: false,
+                    stderr: self.0.into(),
+                    lines: vec![],
+                    bytes_written: 0,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_history_starts_fresh_but_a_login_failure_preserves_context() {
+        use crate::gateway::{ClaudeAgentGateway, fakes::FakeShellGateway};
+        let home = foundry_sdk::test_support::MemoryDir::new();
+        let mut request = request_with(Some(AgentProvider::Claude));
+        request.env.push(("FOUNDRY_AGENT_STAGE".into(), "executive".into()));
+        for (error, keep) in [
+            ("authentication failed", true),
+            ("No conversation found with session ID", false),
+        ] {
+            let gateway = ClaudeAgentGateway::new_with_streaming(
+                FakeShellGateway::success(),
+                Arc::new(FailedTurn(error)),
+                home.path().into(),
+                tokio::sync::broadcast::channel(8).0,
+            );
+            let mut id = Some("23a9d102-cbad-4b2c-af0e-87135d365fab".into());
+            request.access = AgentAccess::Full;
+            assert!(gateway.assess(&request, &mut id).await.is_err());
+            request.access = AgentAccess::ReadOnly;
+            assert!(!gateway.assess(&request, &mut id).await.unwrap().success);
+            assert_eq!(id.is_some(), keep);
+        }
     }
 }

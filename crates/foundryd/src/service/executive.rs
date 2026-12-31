@@ -145,6 +145,8 @@ impl FoundryService {
                     ));
                 }
                 let changed = existing.view != record.view
+                    || existing.assessment_provider != record.assessment_provider
+                    || existing.conversation_id != record.conversation_id
                     || existing.standing != record.standing
                     || existing.answer != record.answer
                     || existing.dispatch_ready != record.dispatch_ready
@@ -549,7 +551,12 @@ impl FoundryService {
             return Ok(());
         }
         if !record.dispatch_ready {
-            record.update("investigating", "Checking Foundry evidence with Codex.".into());
+            let provider = match record.assessment_provider {
+                Some(provider) => provider,
+                None => self.executive_policy().await?.assessment_provider,
+            };
+            record.assessment_provider = Some(provider);
+            record.update("investigating", format!("Checking Foundry evidence with {provider}."));
             self.persist_executive(record).await?;
             self.assess_executive(record, agent).await?;
         }

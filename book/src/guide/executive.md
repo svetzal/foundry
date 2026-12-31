@@ -7,8 +7,30 @@ out instructions you give it.
 Use the Executive page in ops-visualizer to read its records, answer its
 questions and submit instructions. You can also answer with
 [`foundry queue answer`](./work-queue.md#answer-a-question). Foundry keeps every record when you close the
-browser. The daemon runs assessments and decisions through its local Codex CLI.
-Check the login with `codex login status` under the account that runs the daemon.
+browser. The daemon uses Codex by default. Check `codex login status` or
+`claude auth status` under the account that runs the daemon.
+
+## Investigation sessions
+
+For instructions and observations, Foundry saves the assessment provider and
+conversation ID in the investigation journal. Each assessment starts a new CLI
+process. The provider keeps the conversation on the daemon host. Each turn
+has its own session log and usage record.
+
+After a restart, Foundry reads the journal and checks the current work state.
+When another assessment is due, it resumes the saved conversation with the
+current evidence. If the provider reports that the conversation is missing,
+Foundry can start a fresh conversation with the journal and current evidence.
+An interrupted first turn can also start fresh. A login failure keeps the
+saved ID for retry.
+
+Only Foundry acts on an assessment. If a diagnostic was reserved but its
+result was lost, Foundry reports an unknown outcome and does not repeat it.
+A pending dispatch keeps its original admission ID.
+
+To use Claude for new assessments, set `assessment_provider` to `claude`.
+Existing investigations keep their provider. Campaign decisions and recovery
+checks keep their separate Codex calls.
 
 ## What Foundry settles itself
 
@@ -254,6 +276,7 @@ work-item ledger. Every field is optional:
 
 ```json
 {
+  "assessment_provider": "codex",
   "self_heal": true,
   "self_heal_excluded_projects": ["foundry"],
   "max_active_repairs": 2,

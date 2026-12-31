@@ -33,6 +33,10 @@ pub(in crate::service) struct Executive {
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Record {
     pub view: ExecutiveInvestigation,
+    #[serde(default)]
+    pub assessment_provider: Option<foundry_sdk::gateway::AgentProvider>,
+    #[serde(default)]
+    pub conversation_id: Option<String>,
     /// What Foundry has done about an obligation it found itself.
     #[serde(default)]
     pub standing: Standing,

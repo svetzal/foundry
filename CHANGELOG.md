@@ -7,6 +7,12 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Executive investigations resume their Codex or Claude conversation after
+  a daemon restart. Set `assessment_provider` in `executive-policy.json`
+  to select the provider for new investigations. The default is Codex.
+
 ## [0.72.0] - 2026-12-29
 
 ### Added
