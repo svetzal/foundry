@@ -1,7 +1,7 @@
 use super::*;
 use crate::service::tests::{ledger_item, test_service_with_work_items_path, write_ledger};
 use foundry_sdk::files::FileProbe as _;
-use foundry_sdk::gateway::{AgentResponse, fakes::FakeAgentGateway};
+use foundry_sdk::gateway::{AgentProvider, AgentResponse, ModelTier, fakes::FakeAgentGateway};
 use foundry_sdk::work_item::{WorkItemKind, WorkItemState};
 use serde_json::json;
 
@@ -51,6 +51,15 @@ async fn anomaly_deliveries_share_one_probe_and_a_verified_maintenance_outcome()
         ),
     ]);
     service.executive_pass(agent.as_ref()).await.unwrap();
+    let calls = agent.invocations();
+    assert_eq!(
+        calls.iter().map(|c| (c.provider, c.tier)).collect::<Vec<_>>(),
+        [
+            (Some(AgentProvider::Codex), ModelTier::Deep),
+            (Some(AgentProvider::Codex), ModelTier::Balanced),
+            (Some(AgentProvider::Codex), ModelTier::Deep)
+        ]
+    );
     let views = service.executive.list().await.unwrap();
     assert_eq!(views.len(), 1);
     assert_eq!(views[0].state, "waiting");
@@ -364,6 +373,7 @@ async fn campaign_recovery_uses_settled_evidence_only_once_across_restarts() {
     assert_eq!(v.state, "needs_attention", "{:?}", v.updates);
     assert!(v.updates.last().unwrap().detail.contains("New evidence"));
     assert_eq!(agent.invocations().len(), 1);
+    assert_eq!(agent.invocations()[0].tier, foundry_sdk::gateway::ModelTier::Deep);
     assert!(
         CampaignStore::load(&restored.campaigns_path)
             .unwrap()
@@ -440,6 +450,7 @@ impl AgentGateway for InterruptedProbe {
         Box<dyn std::future::Future<Output = anyhow::Result<AgentResponse>> + Send + 'a>,
     > {
         assert_eq!(request.provider, Some(foundry_sdk::gateway::AgentProvider::Claude));
+        assert_eq!(request.tier, foundry_sdk::gateway::ModelTier::Balanced);
         Box::pin(async move {
             if let Some(saved) = id {
                 assert_eq!(saved, "case-session");

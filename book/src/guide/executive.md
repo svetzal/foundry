@@ -12,6 +12,10 @@ browser. The daemon uses Codex by default. Check `codex login status` or
 
 ## Investigation sessions
 
+The executive uses the Codex `deep` model in `agents.json` for assessments,
+campaign decisions and recovery checks. Claude assessments and Codex login
+probes use their provider's `balanced` model.
+
 For instructions and observations, Foundry saves the assessment provider and
 conversation ID in the investigation journal. Each assessment starts a new CLI
 process. The provider keeps the conversation on the daemon host. Each turn

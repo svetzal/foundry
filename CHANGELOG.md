@@ -7,6 +7,13 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.73.0] - 2026-12-31
+
+### Changed
+
+- The executive uses the configured Codex deep model for assessments,
+  recovery checks and campaign decisions.
+
 ### Added
 
 - Executive investigations resume their Codex or Claude conversation after

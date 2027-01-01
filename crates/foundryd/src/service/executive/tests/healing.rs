@@ -658,6 +658,7 @@ async fn a_clear_escalation_is_decided_under_standing_authority_and_advanced() {
         ("completed", "Chose streaming for the exporter.")
     );
     let call = &agent.invocations()[0];
+    assert_eq!(call.tier, foundry_sdk::gateway::ModelTier::Deep);
     assert_eq!(call.access, foundry_sdk::gateway::AgentAccess::ReadOnly);
     assert_eq!(std::path::Path::new(&call.working_dir), home.path());
     assert!(call.prompt.contains("Keep the buffer or stream the rows?"));

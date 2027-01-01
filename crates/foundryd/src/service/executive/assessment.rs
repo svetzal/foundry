@@ -149,7 +149,7 @@ impl FoundryService {
             project: "system".into(),
             working_dir: self.executive_agent_dir().await?,
             access: AgentAccess::ReadOnly,
-            tier: ModelTier::Balanced,
+            tier: ModelTier::Deep,
             effort: ReasoningEffort::Low,
             agent_file: None,
             provider: Some(AgentProvider::Codex),
@@ -168,6 +168,9 @@ impl FoundryService {
         let facts = self.executive_evidence(&record.view.project).await?;
         let mut request = self.executive_request(&record.view.id).await?;
         request.provider = record.assessment_provider;
+        if request.provider == Some(AgentProvider::Claude) {
+            request.tier = ModelTier::Balanced;
+        }
         let mut action_review = None;
         loop {
             let assessment =
@@ -260,6 +263,7 @@ impl FoundryService {
         let result = if provider == "codex" {
             let mut probe = request.clone();
             probe.provider = Some(AgentProvider::Codex);
+            probe.tier = ModelTier::Balanced;
             probe.prompt = "Reply with exactly OK.".into();
             probe.requires_json = false;
             agent.invoke(&probe).await.map(|r| (r.success, r.stdout, r.stderr))
