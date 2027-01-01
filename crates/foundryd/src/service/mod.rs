@@ -386,6 +386,16 @@ pub(crate) fn spawn_workflow(event: Event, ctx: &RuntimeContext) {
 
 #[tonic::async_trait]
 impl Foundry for FoundryService {
+    async fn ask_executive(
+        &self,
+        request: Request<crate::proto::AskExecutiveRequest>,
+    ) -> Result<Response<crate::proto::SubmitExecutiveInstructionResponse>, Status> {
+        let investigation = self.queue_question(request.into_inner()).await?;
+        Ok(Response::new(crate::proto::SubmitExecutiveInstructionResponse {
+            investigation: Some(investigation),
+        }))
+    }
+
     async fn submit_executive_instruction(
         &self,
         request: Request<crate::proto::SubmitExecutiveInstructionRequest>,

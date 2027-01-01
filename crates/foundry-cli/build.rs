@@ -3,6 +3,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for message in [
         ".foundry.StageProviders",
         ".foundry.ExecutiveInvestigation",
+        ".foundry.ExecutiveExchange",
         ".foundry.ExecutiveUpdate",
         ".foundry.ExecutiveQuestion",
         ".foundry.ExecutiveOption",

@@ -7,6 +7,13 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.74.0] - 2026-12-31
+
+### Added
+
+- Ask follow-up questions in an executive investigation. Foundry saves
+  questions and answers without changing decisions or starting work.
+
 ## [0.73.0] - 2026-12-31
 
 ### Changed

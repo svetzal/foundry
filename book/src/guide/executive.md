@@ -10,6 +10,14 @@ questions and submit instructions. You can also answer with
 browser. The daemon uses Codex by default. Check `codex login status` or
 `claude auth status` under the account that runs the daemon.
 
+## Ask a follow-up
+
+Open a conversation on the Executive page to ask about an investigation.
+Foundry saves the question before calling the agent. If the daemon restarts
+before it saves the answer, it asks again. Only one question can wait for an
+answer per investigation. Questions cannot approve decisions or start work.
+Use the decision controls to give an answer that authorizes work.
+
 ## Investigation sessions
 
 The executive uses the Codex `deep` model in `agents.json` for assessments,

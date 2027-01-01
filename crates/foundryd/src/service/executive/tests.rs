@@ -487,3 +487,47 @@ async fn restarted_investigation_keeps_provider_and_session_without_repeating_a_
     assert_eq!(views[0].state, "completed");
     assert!(views[0].updates.last().unwrap().detail.contains("unknown"));
 }
+
+#[tokio::test(start_paused = true)]
+async fn questions_survive_restart_and_never_authorize_actions() {
+    let home = foundry_sdk::test_support::MemoryDir::new();
+    let service = scoped_service(home.path());
+    let view = service.submit_instruction(request("investigate")).await.unwrap();
+    service
+        .executive_pass(FakeAgentGateway::always(assessment("report", "", "All clear")).as_ref())
+        .await
+        .unwrap();
+    let original = service.executive.list().await.unwrap().remove(0);
+    let ask = crate::proto::AskExecutiveRequest {
+        investigation_id: view.id,
+        request_id: "3b05c374-760f-4ad9-9e8a-15187a1dc716".into(),
+        question: "Why was this stopped?".into(),
+    };
+    let mut stale = service.executive.records().await.unwrap().remove(0);
+    let queued = service.queue_question(ask.clone()).await.unwrap();
+    assert_eq!(service.queue_question(ask.clone()).await.unwrap(), queued);
+    let mut other = ask.clone();
+    other.question = "What next?".into();
+    assert!(service.queue_question(other.clone()).await.is_err());
+    other.request_id = "3b05c374-760f-4ad9-9e8a-15187a1dc717".into();
+    assert!(service.queue_question(other.clone()).await.is_err());
+    stale.retry_count = 1;
+    service.persist_executive(&stale).await.unwrap();
+    drop(service);
+    let restored = scoped_service(home.path());
+    let answer = FakeAgentGateway::success_with(r#"{"action":"dispatch"}"#);
+    restored.executive_pass(answer.as_ref()).await.unwrap();
+    let mut answered = restored.queue_question(ask).await.unwrap();
+    assert_eq!(answered.exchanges.remove(0).answer, r#"{"action":"dispatch"}"#);
+    assert_eq!(answered, original);
+    assert!(!restored.work_items_path.present());
+    assert!(answer.invocations()[0].prompt.contains("Why was this stopped?"));
+    restored.queue_question(other).await.unwrap();
+    restored
+        .executive_pass(FakeAgentGateway::unavailable("offline").as_ref())
+        .await
+        .unwrap();
+    let turns = &restored.executive.list().await.unwrap()[0].exchanges;
+    assert_eq!(turns.len(), 2);
+    assert_ne!(turns[1].error, "");
+}

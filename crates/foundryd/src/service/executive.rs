@@ -2,6 +2,7 @@
 //! itself share one durable journal.
 mod assessment;
 mod care;
+mod conversation;
 mod decisions;
 mod heal;
 mod maintenance;
@@ -158,7 +159,10 @@ impl FoundryService {
                     || existing.retry_count != record.retry_count
                     || existing.maintenance_project != record.maintenance_project;
                 if changed {
+                    // A question can arrive while this assessment is in flight.
+                    let exchanges = std::mem::take(&mut existing.view.exchanges);
                     *existing = record.clone();
+                    existing.view.exchanges = exchanges;
                 }
                 Ok((changed, changed))
             })
@@ -274,6 +278,7 @@ impl FoundryService {
     }
 
     async fn executive_pass(&self, agent: &dyn AgentGateway) -> Result<(), Status> {
+        self.answer_questions(agent).await?;
         self.carry_out_answers().await?;
         let policy = match self.executive_policy().await {
             Ok(policy) => policy,
