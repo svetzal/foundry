@@ -7,6 +7,14 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.75.0] - 2027-01-01
+
+### Added
+
+- Executive investigations and follow-up questions can now retrieve work
+  history, traces, agent reports, Git revisions, GitHub Actions data and
+  runner documentation. An authorized repair can use the latest findings.
+
 ## [0.74.0] - 2026-12-31
 
 ### Added

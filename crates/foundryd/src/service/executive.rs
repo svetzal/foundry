@@ -4,7 +4,9 @@ mod assessment;
 mod care;
 mod conversation;
 mod decisions;
+mod github;
 mod heal;
+mod investigation;
 mod maintenance;
 mod obligations;
 mod observations;
@@ -12,6 +14,7 @@ mod placement;
 mod policy;
 mod recovery;
 mod reply;
+mod repository;
 mod store;
 mod wording;
 

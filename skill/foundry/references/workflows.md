@@ -62,6 +62,13 @@ Retries return its original receipt. An operator can authorize one task, a
 campaign with two cycles, or an initiative with a shared two-cycle budget. An
 urgent anomaly in the ops digest opens an investigation with read-only authority.
 
+For missing evidence, ask a follow-up in the investigation. The daemon can
+read older work by project, trace summaries, linked agent reports, tracked
+files at preserved refs and GitHub Actions metadata. For runner access,
+compare visible runner groups with the Operations policy and image files.
+An HTTP denial leaves the question open. A follow-up cannot approve work.
+An authorized repair retry includes the latest reply as evidence to verify.
+
 The campaign settlement recheck pattern defaults to a recommendation. The
 daemon can submit matching cycle evidence only for projects listed in
 `campaign_settlement_recheck_projects` in its `executive-policy.json`.

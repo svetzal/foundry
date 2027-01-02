@@ -20,7 +20,7 @@ compatibility:
   Requires foundryd daemon running locally (Rust binary, gRPC on
   127.0.0.1:50051)
 metadata:
-  version: "0.74.0"
+  version: "0.75.0"
   author: Stacey Vetzal
 ---
 
@@ -77,7 +77,10 @@ says `Held by: Foundry`, leave the work to Foundry.
 Open Executive in ops-visualizer to answer a question (or use `foundry queue
 answer`), submit an instruction or follow its evidence. For an instruction, choose investigation access for
 diagnosis, or select a registered project and the type of work the executive may
-start. See the
+start. Ask the executive to check prior work, trace summaries, agent reports,
+preserved Git refs, Actions runs and runner access. On a repair question,
+the latest answer accompanies an authorized retry as evidence. Only use
+the decision controls when you intend to authorize work. See the
 [workflow reference](references/workflows.md#executive-investigations).
 
 ## Common Workflows

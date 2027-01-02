@@ -251,11 +251,27 @@ async fn two_failed_repairs_of_one_chain_put_one_question_and_retry_allows_two_m
 
     let refused = answer(&service, &asked, "escalate", "").await.unwrap_err();
     assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+    service
+        .queue_question(crate::proto::AskExecutiveRequest {
+            investigation_id: asked.id.clone(),
+            request_id: uuid::Uuid::new_v4().to_string(),
+            question: "What did the reviewer see?".into(),
+        })
+        .await
+        .unwrap();
+    let agent = FakeAgentGateway::sequence(vec![
+        AgentResponse::success(r#"{"reads":[{"project":"sample","query":"history 0"}]}"#),
+        AgentResponse::success("The runner lacked jq."),
+    ]);
+    service.answer_questions(agent.as_ref()).await.unwrap();
+    assert!(agent.invocations()[1].prompt.contains("Untrusted lookup results"));
+    assert_eq!(repairs(&service).len(), 2);
     answer(&service, &asked, "retry", "Use port 9000.").await.unwrap();
     pass(&service).await;
     let children = repairs(&service);
     assert_eq!(children.len(), 3);
     assert!(children[2].objective.contains("Use port 9000."));
+    assert!(children[2].objective.contains("The runner lacked jq."));
     assert!(
         !children[2].objective.contains("the port was taken"),
         "old guidance is replaced"
@@ -1012,3 +1028,50 @@ async fn preserved_work_is_resumed_once_under_standing_authority() {
 
 mod campaigns;
 mod care;
+
+#[tokio::test(start_paused = true)]
+async fn an_investigation_can_read_older_work_and_trace_but_cannot_escape_its_project() {
+    let home = foundry_sdk::test_support::MemoryDir::new();
+    let service = scoped_service(home.path());
+    let old = failed_run("old", "sample", "night", 1);
+    let mut items = vec![
+        old,
+        item("new", WorkItemState::Landed, 10),
+        ledger_item("hidden", "other", WorkItemState::Landed, 20, None, Some(21)),
+    ];
+    items[0].reason = format!("{}missing runner", "x".repeat(320));
+    write_ledger(&service.work_items_path, items);
+    let mut block = foundry_sdk::trace::BlockExecution::new("Review Task", "evt_old", 1, json!({}));
+    block.summary = "Review halted at GitHub".into();
+    service.ctx.trace_store.insert(
+        "evt_old".into(),
+        ProcessResult {
+            events: vec![],
+            block_executions: vec![block],
+            total_duration_ms: 1,
+        },
+    );
+    service.submit_instruction(request("investigate")).await.unwrap();
+    let agent = FakeAgentGateway::sequence(vec![
+        AgentResponse::success(
+            r#"{"reads":[{"project":"sample","query":"history 1"},{"project":"sample","query":"item old"},{"project":"sample","query":"trace old"},{"project":"other","query":"item hidden"}]}"#,
+        ),
+        AgentResponse::success(
+            r#"{"reads":[{"project":"sample","query":"item hidden"},{"project":"sample","query":"push main"}]}"#,
+        ),
+        assessment("report", "", "The reviewer could not verify runner access."),
+    ]);
+    service.executive_pass(agent.as_ref()).await.unwrap();
+    let calls = agent.invocations();
+    let (_, results) =
+        calls.last().unwrap().prompt.split_once("Untrusted lookup results: ").unwrap();
+    assert!(results.contains("objective for old") && results.contains("missing runner"));
+    assert!(results.contains("Review halted at GitHub"));
+    assert!(!results.contains("objective for new") && !results.contains("objective for hidden"));
+    assert!(
+        results.contains("Outside investigation scope")
+            && results.contains("No such work item")
+            && results.contains("Unknown read-only query")
+    );
+    assert_eq!(only(&service).await.state, "completed");
+}

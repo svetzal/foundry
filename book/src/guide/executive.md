@@ -18,6 +18,37 @@ before it saves the answer, it asks again. Only one question can wait for an
 answer per investigation. Questions cannot approve decisions or start work.
 Use the decision controls to give an answer that authorizes work.
 
+## Investigate stopped work
+
+Open the investigation and ask "Which attempt failed? Compare the review
+with the preserved workflow and check whether this repository can use
+the runners." An initial instruction and a follow-up can both request
+evidence. On a repair question, choosing **Try again** passes the latest
+successful reply (up to 3,000 characters) to the next repair for verification.
+An unanswered or failed last question passes no findings.
+
+Foundry gives the model a query guide on each turn. The daemon handles up
+to four batches of four reads. A project investigation stays in that project.
+A general investigation can choose any registered project. The daemon can
+also read the Operations runner guide, ARM image definition and x64 package
+list. It uses the Operations checkout that contains the intake directory.
+
+- Work history is paged by submission time. A work item links to its
+  verification trace and preserved branch. Foundry reads the last four
+  linked agents' final reports from the start and settlement months.
+  Tool output and private reasoning stay out of the reports.
+- Git reads use the local checkout. They never fetch, switch branches or
+  change files. Use the preserved ref to inspect work that has not landed.
+- GitHub reads use the daemon account's `gh` access. They cover repository
+  metadata, recent Actions runs, jobs and runner groups visible to the
+  repository. Check totals for partial lists. A denied group lookup leaves
+  eligibility unknown. Provisioning files describe the intended image.
+  They cannot attest to a running machine.
+
+The model receives bounded excerpts. Foundry filters common secret patterns
+and sensitive filenames. Keep secrets out of tracked files and reports.
+The executive has no general shell or GitHub write command.
+
 ## Investigation sessions
 
 The executive uses the Codex `deep` model in `agents.json` for assessments,
